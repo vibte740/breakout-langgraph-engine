@@ -357,6 +357,49 @@ class MarketService:
         """Return initialized CCXT client for `exchange_id`."""
         return self._exchanges.get(exchange_id.lower()) or self._exchange
 
+    async def fetch_account_balance_usdt(self, exchange_id: str) -> float | None:
+        """Best-effort account total/wallet balance in USDT for the 50% margin cap."""
+        client = self.get_exchange_client(exchange_id)
+        if client is None:
+            return None
+        try:
+            bal = await client.fetch_balance()
+            total = (bal.get("total") or {}).get("USDT")
+            if total is None:
+                total = (bal.get("USDT") or {}).get("total")
+            return float(total) if total is not None else None
+        except Exception as e:
+            logger.warning(f"[{exchange_id}] fetch_account_balance_usdt failed: {e}")
+            return None
+
+    async def fetch_used_initial_margin_usdt(self, exchange_id: str) -> float:
+        """Best-effort sum of initial margin for open positions (used margin)."""
+        client = self.get_exchange_client(exchange_id)
+        if client is None:
+            return 0.0
+        try:
+            positions = await client.fetch_positions()
+            used = 0.0
+            for p in positions or []:
+                try:
+                    contracts = abs(float(p.get("contracts") or 0))
+                except (TypeError, ValueError):
+                    contracts = 0.0
+                if contracts <= 0:
+                    continue
+                im = p.get("initialMargin")
+                if im is None:
+                    info = p.get("info") or {}
+                    im = info.get("positionIM") or info.get("initialMargin") or 0
+                try:
+                    used += abs(float(im or 0))
+                except (TypeError, ValueError):
+                    pass
+            return used
+        except Exception as e:
+            logger.warning(f"[{exchange_id}] fetch_used_initial_margin_usdt failed: {e}")
+            return 0.0
+
     async def place_protective_orders(
         self,
         *,

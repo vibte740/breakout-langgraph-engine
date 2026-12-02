@@ -426,7 +426,17 @@ class StrategyService:
         SHORT: macd crosses below signal with downward histogram momentum
                (macd_cross_down and (histB_IsDown or histA_IsDown)).
         """
-        df = market_data.ohlcv_to_dataframe(market_data.ohlcv)  # type: ignore[attr-defined]
+        # MarketData is a Pydantic model; build the DataFrame from its OHLCV list.
+        raw = [
+            [c.timestamp, c.open, c.high, c.low, c.close, c.volume]
+            for c in market_data.ohlcv
+        ]
+        df = pd.DataFrame(
+            raw, columns=["timestamp", "open", "high", "low", "close", "volume"]
+        )
+        if not df.empty:
+            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
+            df.set_index("timestamp", inplace=True)
         if df.empty or len(df) < 30:
             if diagnostics is not None:
                 diagnostics.update(reason="insufficient_data")

@@ -46,7 +46,7 @@ def _signal(symbol: str, direction: str = "long") -> BreakoutSignal:
         symbol=symbol,
         direction=direction,
         entry_price=60_100.0,
-        breakout_price=60_000.0,
+        breakout_price=60_100.0,
         atr=200.0,
         atr_pct=0.33,
         volume_ratio=2.4,
@@ -168,6 +168,12 @@ async def test_cooldown_blocks_same_symbol_flip():
 
     with patch("graph.nodes.get_webhook_service", return_value=webhook), patch(
         "services.position_monitor_service.get_position_monitor", return_value=monitor
+    ), patch(
+        "graph.nodes.get_market_service",
+        AsyncMock(return_value=SimpleNamespace(
+            fetch_account_balance_usdt=AsyncMock(return_value=None),
+            fetch_used_initial_margin_usdt=AsyncMock(return_value=0.0),
+        )),
     ):
         result = await execute_trade_node(state)
 
@@ -194,6 +200,12 @@ async def test_max_concurrent_positions_still_enforced():
 
     with patch("graph.nodes.get_webhook_service", return_value=webhook), patch(
         "services.position_monitor_service.get_position_monitor", return_value=monitor
+    ), patch(
+        "graph.nodes.get_market_service",
+        AsyncMock(return_value=SimpleNamespace(
+            fetch_account_balance_usdt=AsyncMock(return_value=None),
+            fetch_used_initial_margin_usdt=AsyncMock(return_value=0.0),
+        )),
     ):
         result = await execute_trade_node(state)
 

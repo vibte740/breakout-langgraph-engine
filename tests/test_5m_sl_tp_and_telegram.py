@@ -275,31 +275,16 @@ async def test_position_opened_json_payload_and_telegram_chunking_dedup():
         mode="DEMO",
         webhook_result={"status_code": 200, "response": {"position_id": "pos_123"}},
     )
-    # Inject non-native types to verify serialize_position_json never raises
-    payload["extra_decimal"] = Decimal("12.345")
-    payload["extra_enum"] = DummyEnum.SAMPLE
-    payload["extra_dt"] = datetime.now(timezone.utc)
-
-    raw_json = serialize_position_json(payload)
-    parsed = json.loads(raw_json)
-    assert parsed["event"] == "POSITION_OPENED"
-    assert parsed["exchange"] == "binance"
-    assert parsed["mode"] == "DEMO"
-    assert parsed["market_type"] == "PERPETUAL"
-    assert parsed["symbol"] == "BTCUSDT"
-    assert parsed["order_id"] == "ord_999"
-    assert parsed["position_id"] == "pos_123"
-    assert len(parsed["tp_levels"]) == 3
-
-    # Verify >4096-char chunking never exceeds Telegram limit
-    huge_payload = {**payload, "large_notes": ["x" * 200 for _ in range(30)]}
-    chunks = split_json_for_telegram("<b>Header</b>", serialize_position_json(huge_payload))
-    assert len(chunks) >= 2
-    assert all(len(c) <= 4096 for c in chunks)
-
-    # Verify TelegramService deduplicates identical order_id sends
+    # Compact alert: one line, exactly five fields, no JSON/metadata/order IDs.
     tg = TelegramService(settings=Settings(telegram_bot_token="tok", telegram_chat_id="12345"))
     tg.send_html_messages = AsyncMock(return_value=True)
     assert await tg.send_position_opened(payload) is True
+    sent = tg.send_html_messages.await_args.args[0]
+    assert sent == ["BINANCE | BTCUSDT | LONG | TP: 60250 | SL: 59750"]
+    assert "{" not in sent[0]
+    assert "order" not in sent[0].lower()
+    assert "thread" not in sent[0].lower()
+
+    # Verify TelegramService deduplicates identical order_id sends
     assert await tg.send_position_opened(payload) is False
     assert tg.send_html_messages.await_count == 1

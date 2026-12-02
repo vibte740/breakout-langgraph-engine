@@ -138,8 +138,10 @@ class TelegramService:
         return all_ok
 
     async def send_position_opened(self, payload: dict[str, Any]) -> bool:
-        """
-        Format and send a newly opened position's trade alert + complete JSON payload to Telegram.
+        """Send an ultra-compact single-line trade alert to Telegram.
+
+        Format: ``{BROKER} | {TICKER} | {SIDE} | TP: {TP} | SL: {SL}``
+        No JSON, metadata, thread IDs, order IDs, or AI reasoning is forwarded.
         Deduplicates by order_id / position key and never raises.
         """
         try:
@@ -148,25 +150,34 @@ class TelegramService:
                 logger.info(f"Skipping duplicate POSITION_OPENED Telegram alert for {key}")
                 return False
 
-            side = str(payload.get("side", "")).upper()
-            emoji = "🟢" if side in ("LONG", "BUY") else "🔴"
-            sym = html.escape(str(payload.get("symbol", "")))
-            exch = html.escape(str(payload.get("exchange", "")).upper())
-            mode = html.escape(str(payload.get("mode", "DEMO")).upper())
-            entry = payload.get("entry_price")
-            sl = payload.get("stop_loss")
-            tp1 = payload.get("tp1") or payload.get("take_profit")
-            tp2 = payload.get("tp2")
-            tp3 = payload.get("tp3")
-
-            header = (
-                f"{emoji} <b>POSITION OPENED [{mode}] — {exch} {sym} ({side})</b>\n"
-                f"Entry: <code>{entry}</code> | SL: <code>{sl}</code>\n"
-                f"TP1: <code>{tp1}</code> | TP2: <code>{tp2}</code> | TP3: <code>{tp3}</code>"
+            exchange = str(payload.get("exchange") or payload.get("broker") or "").upper()
+            raw_symbol = str(
+                payload.get("symbol")
+                or payload.get("perp_ticker")
+                or payload.get("ccxt_symbol")
+                or ""
             )
-            json_str = serialize_position_json(payload)
-            messages = split_json_for_telegram(header, json_str)
-            return await self.send_html_messages(messages)
+            ticker = raw_symbol.replace("/USDT:USDT", "USDT").replace("/", "").upper()
+            side = str(payload.get("side", "")).upper()
+            if side in ("BUY", "LONG"):
+                side = "LONG"
+            elif side in ("SELL", "SHORT"):
+                side = "SHORT"
+
+            tp = payload.get("tp1") or payload.get("take_profit")
+            sl = payload.get("stop_loss")
+
+            def _fmt(value: Any) -> str:
+                try:
+                    return f"{float(value):.8g}"
+                except (TypeError, ValueError):
+                    return str(value)
+
+            compact = (
+                f"{exchange} | {ticker} | {side} | "
+                f"TP: {_fmt(tp)} | SL: {_fmt(sl)}"
+            )
+            return await self.send_html_messages([html.escape(compact)])
         except Exception as e:
             logger.warning(f"send_position_opened failed (non-blocking): {e}")
             return False

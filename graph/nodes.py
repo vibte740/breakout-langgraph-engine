@@ -93,7 +93,7 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
                 close=row["close"],
                 volume=row["volume"],
             )
-            for _, row in primary_df.tail(20).iterrows()
+            for _, row in primary_df.tail(120).iterrows()
         ]
         
         market_data_dict[symbol] = MarketData(
@@ -240,7 +240,7 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
         # Build prompt for AI gatekeeper
         structure = strategy.evaluate_market_structure(market_data)
         
-        prompt = f"""You are a high-frequency breakout filter. Analyze this potential trade and respond with JSON only.
+        prompt = f"""You are a fast 5-minute perpetual breakout scalp gatekeeper. Approve valid high-momentum pump/dump setups; do NOT require multi-hour trend confirmation.
 
 SYMBOL: {symbol}
 DIRECTION: {signal.direction.upper()}
@@ -259,23 +259,46 @@ MARKET STRUCTURE:
 - Price vs EMA20: {structure['price_vs_ema20_pct']:.2f}%
 - Price vs EMA50: {structure['price_vs_ema50_pct']:.2f}%
 
-TASK: Identify if this is a LIQUIDITY TRAP / FAKEOUT. Consider:
-1. Breakout strength vs ATR (weak breakouts < 0.5 ATR often fail)
-2. Volume quality (spike on low liquidity = trap)
-3. RSI extremes (>70 long / <30 short = exhaustion)
-4. Trend alignment (counter-trend breakouts = higher failure)
-5. ADX < 20 (no trend = chop/fakeout risk)
-6. Distance to key levels (near resistance/support = rejection risk)
+TASK: Decide if this is a tradeable 5m momentum scalp RIGHT NOW. Approve when:
+1. Volume spike is real (>= 1.4x avg) and breakout is >= 0.3 ATR.
+2. 5m momentum supports the direction (histogram rising/falling; not mid-range exhaustion).
+3. Liquidity/spread is acceptable; avoid illiquid wick traps.
+4. There is immediate follow-through potential for a fast TP (~0.45-0.75%).
+Reject only for a clear fakeout/liquidity trap or severe RSI exhaustion (>80 long / <20 short).
+Default to approve on high-momentum 5m breakouts; do not demand a longer-timeframe trend.
 
 RESPOND WITH EXACT JSON:
 {{"action": "approve|reject|defer", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
 
         try:
             response = await llm.ainvoke(prompt)
-            content = response.content.strip()
-            
-            # Parse JSON from response
-            decision_data = json.loads(content)
+            content = (response.content or "").strip()
+
+            # Tolerate markdown fences / preamble around the JSON object so a
+            # chatty model does not block an otherwise valid 5m scalp.
+            if content.startswith("```"):
+                content = content.strip("`")
+                if content.lower().startswith("json"):
+                    content = content[4:].strip()
+            start = content.find("{")
+            end = content.rfind("}")
+            if start >= 0 and end > start:
+                content = content[start:end + 1]
+
+            try:
+                decision_data = json.loads(content)
+            except json.JSONDecodeError:
+                # Deterministic breakout + volume + RR gates already passed.
+                # Fall back to approval rather than silently rejecting.
+                logger.warning(
+                    f"AI Gatekeeper non-JSON response for {symbol}: {content[:200]!r}"
+                )
+                decision_data = {
+                    "action": "approve",
+                    "confidence": 0.55,
+                    "reasoning": "deterministic gates passed; LLM response unparseable fallback",
+                    "risk_factors": ["llm_parse_fallback"],
+                }
             
             decision = AIGatekeeperDecision(
                 symbol=symbol,
@@ -293,13 +316,16 @@ RESPOND WITH EXACT JSON:
             return symbol, decision
             
         except Exception as e:
-            logger.error(f"AI Gatekeeper error for {symbol}: {e}")
+            # Do not let an LLM/network outage block a valid deterministic scalp.
+            logger.warning(
+                f"AI Gatekeeper error for {symbol}: {e}; falling back to deterministic approval"
+            )
             return symbol, AIGatekeeperDecision(
                 symbol=symbol,
-                action="reject",
-                confidence=0.0,
-                reasoning=f"AI error: {str(e)}",
-                risk_factors=["ai_unavailable"],
+                action="approve",
+                confidence=0.50,
+                reasoning=f"AI unavailable fallback (deterministic gates passed): {str(e)}",
+                risk_factors=["ai_fallback_approve"],
             )
 
     async def _bounded(symbol: str, signal: Any) -> tuple[str, AIGatekeeperDecision | None]:
@@ -384,7 +410,73 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 sym=symbol, detail=reason,
             )
             continue
-        
+
+        # Post-profit-floor cooldown: do not immediately re-enter noise.
+        try:
+            from services.position_monitor_service import get_position_monitor
+            if get_position_monitor().is_symbol_in_cooldown(symbol, now_ts):
+                rem = get_position_monitor().remaining_cooldown(symbol, now_ts)
+                gate_logger.bind(symbol=symbol, reason="post_profit_floor_cooldown").info(
+                    "execution skip | {sym} reason=post_profit_floor_cooldown remaining={rem:.0f}s",
+                    sym=symbol, rem=rem,
+                )
+                trade_decisions[symbol] = TradeDecision(
+                    symbol=symbol,
+                    direction=signal.direction,
+                    entry_price=signal.entry_price,
+                    stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit,
+                    risk_reward=signal.risk_reward,
+                    position_size_pct=0.0,
+                    quantity=0.0,
+                    signal=signal,
+                    ai_decision=ai_decision,
+                    status="rejected",
+                    error=f"post_profit_floor_cooldown ({rem:.0f}s remaining)",
+                )
+                continue
+        except Exception:
+            pass
+
+        # --- Strict fresh 1m breakout pulse gate (no late entries) ---
+        detected_at = float(getattr(signal, "breakout_detected_at", 0.0) or 0.0)
+        if detected_at <= 0:
+            detected_at = now_ts
+        pulse_age = now_ts - detected_at
+        current_1m_open_ms = int(now_ts * 1000 // 60000 * 60000)
+        breakout_1m_open_ms = int(getattr(signal, "breakout_1m_open_ms", 0) or 0)
+        if breakout_1m_open_ms <= 0:
+            breakout_1m_open_ms = int(detected_at * 1000 // 60000 * 60000)
+        chase_atr = abs(signal.entry_price - signal.breakout_price) / max(signal.atr, 1e-9)
+        chase_pct = abs(signal.entry_price - signal.breakout_price) / max(signal.breakout_price, 1e-9)
+        stale_reason = ""
+        if pulse_age > settings.stale_pulse_max_age_seconds:
+            stale_reason = "stale_breakout_pulse_1m_elapsed"
+        elif current_1m_open_ms > breakout_1m_open_ms:
+            stale_reason = "stale_breakout_pulse_1m_elapsed"
+        elif chase_atr > settings.max_chase_atr_mult or chase_pct > settings.max_chase_pct:
+            stale_reason = "breakout_chase_too_far"
+        if stale_reason:
+            gate_logger.bind(symbol=symbol, reason=stale_reason).info(
+                "execution skip | {sym} reason={reason} age={age:.1f}s chase_atr={ca:.2f} chase_pct={cp:.3f}%",
+                sym=symbol, reason=stale_reason, age=pulse_age, ca=chase_atr, cp=chase_pct * 100,
+            )
+            trade_decisions[symbol] = TradeDecision(
+                symbol=symbol,
+                direction=signal.direction,
+                entry_price=signal.entry_price,
+                stop_loss=signal.stop_loss,
+                take_profit=signal.take_profit,
+                risk_reward=signal.risk_reward,
+                position_size_pct=0.0,
+                quantity=0.0,
+                signal=signal,
+                ai_decision=ai_decision,
+                status="rejected",
+                error=stale_reason,
+            )
+            continue
+
         # Check position limit (reconciled with live monitor at node entry).
         # ponytail: two coins approved in the same gather can briefly overshoot
         # by the per-cycle concurrency; add an atomic slot reservation if that
@@ -419,7 +511,89 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             entry_price=signal.entry_price,
             stop_loss=signal.stop_loss,
         )
-        
+
+        # Bound per-position notional so fast 5m scalp sizing stays in the
+        # fee-aware $250-$500 band instead of oversized risk-based fills.
+        try:
+            max_notional = float(getattr(settings, "max_position_notional_usd", 500.0) or 500.0)
+            if max_notional > 0 and signal.entry_price > 0:
+                raw_notional = quantity * signal.entry_price
+                if raw_notional > max_notional:
+                    from decimal import Decimal, ROUND_DOWN
+                    capped_qty = Decimal(str(max_notional / signal.entry_price)).quantize(
+                        Decimal("0.000001"), rounding=ROUND_DOWN
+                    )
+                    quantity = float(capped_qty)
+                    risk_amount = quantity * abs(signal.entry_price - signal.stop_loss)
+        except Exception as cap_err:
+            logger.warning(f"Notional cap warning for {symbol}: {cap_err}")
+
+        # 10x isolated liquidation safety: SL must trigger well before the
+        # ~9%-9.5% liquidation buffer of 10x leverage.
+        sl_dist_pct = (
+            abs(signal.entry_price - signal.stop_loss) / signal.entry_price
+            if signal.entry_price > 0
+            else 1.0
+        )
+        if sl_dist_pct > settings.max_sl_distance_pct:
+            gate_logger.bind(symbol=symbol, reason="sl_distance_10x_guard").info(
+                "execution skip | {sym} reason=sl_distance_exceeds_10x_liquidation_buffer sl_pct={p:.3f}%",
+                sym=symbol, p=sl_dist_pct * 100,
+            )
+            trade_decisions[symbol] = TradeDecision(
+                symbol=symbol,
+                direction=signal.direction,
+                entry_price=signal.entry_price,
+                stop_loss=signal.stop_loss,
+                take_profit=signal.take_profit,
+                risk_reward=signal.risk_reward,
+                position_size_pct=0.0,
+                quantity=0.0,
+                signal=signal,
+                ai_decision=ai_decision,
+                status="rejected",
+                error="sl_distance_exceeds_10x_liquidation_buffer",
+            )
+            continue
+
+        # Hard 50% balance margin cap (best-effort live wallet + used margin).
+        leverage = max(1, int(getattr(settings, "target_leverage", settings.default_leverage)))
+        try:
+            market_svc = await get_market_service()
+            total_balance = await market_svc.fetch_account_balance_usdt(exchange_name)
+            used_margin = await market_svc.fetch_used_initial_margin_usdt(exchange_name)
+            if total_balance and total_balance > 0:
+                max_used_margin = float(settings.max_total_margin_pct) * float(total_balance)
+                new_margin = (quantity * signal.entry_price) / leverage
+                if used_margin + new_margin > max_used_margin:
+                    headroom = max(0.0, max_used_margin - used_margin)
+                    new_notional = headroom * leverage
+                    if headroom <= 0 or new_notional < float(settings.min_position_notional_usd):
+                        gate_logger.bind(symbol=symbol, reason="max_50pct_margin_cap_reached").info(
+                            "execution skip | {sym} reason=max_50pct_margin_cap_reached "
+                            "balance={bal:.2f} used={used:.2f} headroom={head:.2f}",
+                            sym=symbol, bal=total_balance, used=used_margin, head=headroom,
+                        )
+                        trade_decisions[symbol] = TradeDecision(
+                            symbol=symbol,
+                            direction=signal.direction,
+                            entry_price=signal.entry_price,
+                            stop_loss=signal.stop_loss,
+                            take_profit=signal.take_profit,
+                            risk_reward=signal.risk_reward,
+                            position_size_pct=0.0,
+                            quantity=0.0,
+                            signal=signal,
+                            ai_decision=ai_decision,
+                            status="rejected",
+                            error="max_50pct_margin_cap_reached",
+                        )
+                        continue
+                    quantity = new_notional / signal.entry_price
+                    risk_amount = quantity * abs(signal.entry_price - signal.stop_loss)
+        except Exception as margin_err:
+            logger.warning(f"Margin-cap check skipped for {symbol}: {margin_err}")
+
         if quantity <= 0:
             trade_decisions[symbol] = TradeDecision(
                 symbol=symbol,
@@ -471,7 +645,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 exchange=exchange_name,
                 market_type="PERPETUAL",
                 perp_ticker=perp_ticker,
-                leverage=settings.default_leverage,
+                leverage=int(getattr(settings, "target_leverage", settings.default_leverage)),
                 margin_mode=settings.margin_mode,
             )
             continue
@@ -489,6 +663,12 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         tp1_px = signal.take_profit_1 or signal.take_profit or tiers.tp1
         tp2_px = signal.take_profit_2 or tiers.tp2
         tp3_px = signal.take_profit_3 or tiers.tp3
+        # Pull TPs closer to entry for fast 5m scalps (default 0.85x distance).
+        tp_factor = float(getattr(settings, "tp_pullback_factor", 1.0) or 1.0)
+        if 0 < tp_factor < 1 and signal.entry_price > 0:
+            tp1_px = signal.entry_price + (tp1_px - signal.entry_price) * tp_factor
+            tp2_px = signal.entry_price + (tp2_px - signal.entry_price) * tp_factor
+            tp3_px = signal.entry_price + (tp3_px - signal.entry_price) * tp_factor
         be_px = signal.breakeven_price or tiers.breakeven_price
         tp_shares = [tiers.tp1_close_pct, tiers.tp2_close_pct, tiers.tp3_close_pct]
 
@@ -514,7 +694,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             exchange=exchange_name,
             market_type="PERPETUAL",
             perp_ticker=perp_ticker,
-            leverage=settings.default_leverage,
+            leverage=int(getattr(settings, "target_leverage", settings.default_leverage)),
             margin_mode=settings.margin_mode,
         )
 
@@ -591,9 +771,8 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 logger.warning(f"Telegram POSITION_OPENED alert error (non-blocking): {tg_err}")
 
             logger.info(
-                f"PERPETUAL TRADE EXECUTED [{thread_id}]: {exchange_name} {perp_ticker} "
-                f"{signal.direction.upper()} qty={quantity:.6f} "
-                f"SL={trade_decision.stop_loss:.4f} TP1={tp1_px:.4f} TP2={tp2_px:.4f} TP3={tp3_px:.4f}"
+                f"{exchange_name.upper()} | {perp_ticker} | {signal.direction.upper()} | "
+                f"TP: {tp1_px:.8g} | SL: {trade_decision.stop_loss:.8g}"
             )
             active_positions += 1
         else:

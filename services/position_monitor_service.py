@@ -47,6 +47,9 @@ class TrackedPosition:
     breakeven_set: bool = False
     sl_order_id: str | None = None
     tp_order_ids: list[str] = field(default_factory=list)
+    # Profit high-water mark / $0.80 floor state
+    peak_pnl_usdt: float = 0.0
+    profit_floor_armed: bool = False
 
 
 class PositionMonitorService:
@@ -61,6 +64,17 @@ class PositionMonitorService:
     def __init__(self, settings=None):
         self.settings = settings or get_settings()
         self._positions: dict[str, TrackedPosition] = {}
+        # symbol -> epoch seconds until which re-entry is blocked after a
+        # profit-floor close (POST_PROFIT_FLOOR_COOLDOWN_SECONDS).
+        self._cooldown_until: dict[str, float] = {}
+
+    def is_symbol_in_cooldown(self, symbol: str, now_ts: float | None = None) -> bool:
+        now = now_ts if now_ts is not None else time.time()
+        return self._cooldown_until.get(symbol, 0.0) > now
+
+    def remaining_cooldown(self, symbol: str, now_ts: float | None = None) -> float:
+        now = now_ts if now_ts is not None else time.time()
+        return max(0.0, self._cooldown_until.get(symbol, 0.0) - now)
 
     @property
     def active_positions(self) -> dict[str, TrackedPosition]:
@@ -101,6 +115,48 @@ class PositionMonitorService:
 
                 mark = float(df_5m["close"].iloc[-1])
                 is_long = pos.direction == "long"
+
+                # 0. High-water-mark profit floor ($0.80): let winners run above
+                # the floor, but once armed, close immediately if PnL dips below it.
+                qty_for_pnl = max(pos.remaining_qty, 0.0)
+                if is_long:
+                    gross_pnl = (mark - pos.entry_price) * qty_for_pnl
+                else:
+                    gross_pnl = (pos.entry_price - mark) * qty_for_pnl
+                if getattr(self.settings, "use_net_pnl", True):
+                    fee_rate = float(self.settings.taker_fee_rate)
+                    gross_pnl -= (pos.entry_price + mark) * qty_for_pnl * fee_rate
+                current_pnl = gross_pnl
+                pos.peak_pnl_usdt = max(pos.peak_pnl_usdt, current_pnl)
+                profit_floor = float(getattr(self.settings, "profit_floor_usdt", 0.80))
+                if pos.peak_pnl_usdt >= profit_floor:
+                    pos.profit_floor_armed = True
+                if pos.profit_floor_armed and current_pnl < profit_floor:
+                    await market_service.close_position_reduce_only(
+                        exchange_id=pos.exchange,
+                        symbol=pos.symbol,
+                        direction=pos.direction,
+                        qty=pos.remaining_qty,
+                    )
+                    self._positions.pop(key, None)
+                    cooldown = float(getattr(self.settings, "post_profit_floor_cooldown_seconds", 180))
+                    self._cooldown_until[pos.symbol] = now + cooldown
+                    events.append(
+                        {
+                            "key": key,
+                            "action": "CLOSED",
+                            "reason": "PROFIT_FLOOR_BREACH",
+                            "price": mark,
+                            "peak_pnl_usdt": pos.peak_pnl_usdt,
+                            "current_pnl_usdt": current_pnl,
+                        }
+                    )
+                    logger.info(
+                        f"[{key}] PROFIT_FLOOR_BREACH at {mark:.6f} "
+                        f"(peak={pos.peak_pnl_usdt:+.4f} -> now={current_pnl:+.4f} USDT); "
+                        f"closed reduce_only, cooldown={cooldown:.0f}s"
+                    )
+                    continue
 
                 # 1. Check full SL or TP3 completion
                 sl_triggered = (mark <= pos.stop_loss) if is_long else (mark >= pos.stop_loss)

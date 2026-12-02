@@ -202,7 +202,7 @@ async def test_execute_trade_node_dispatches_perpetual_and_enforces_cooldown():
         symbol=sym,
         direction="long",
         entry_price=60100.0,
-        breakout_price=60000.0,
+        breakout_price=60100.0,
         atr=200.0,
         atr_pct=0.33,
         volume_ratio=2.4,
@@ -225,7 +225,13 @@ async def test_execute_trade_node_dispatches_perpetual_and_enforces_cooldown():
     mock_webhook = AsyncMock()
     mock_webhook.send_signal = AsyncMock(return_value={"success": True, "status_code": 200})
 
-    with patch("graph.nodes.get_webhook_service", return_value=mock_webhook):
+    with patch("graph.nodes.get_webhook_service", return_value=mock_webhook), patch(
+        "graph.nodes.get_market_service",
+        AsyncMock(return_value=SimpleNamespace(
+            fetch_account_balance_usdt=AsyncMock(return_value=None),
+            fetch_used_initial_margin_usdt=AsyncMock(return_value=0.0),
+        )),
+    ):
         cmd1 = await execute_trade_node(state)
 
     assert mock_webhook.send_signal.await_count == 1
@@ -238,13 +244,19 @@ async def test_execute_trade_node_dispatches_perpetual_and_enforces_cooldown():
     assert sent_payload["side"] == "LONG"
     assert sent_payload["entry"] == 60100.0
     assert sent_payload["stop_loss"] == 59800.0
-    assert sent_payload["take_profit"] == 60700.0
+    assert sent_payload["take_profit"] == 60610.0
     assert sent_payload["confidence"] == 0.88
     assert "timestamp" in sent_payload
 
     # Second immediate call with persisted cooldown state should NOT dispatch duplicate webhook
     state2 = cmd1
-    with patch("graph.nodes.get_webhook_service", return_value=mock_webhook):
+    with patch("graph.nodes.get_webhook_service", return_value=mock_webhook), patch(
+        "graph.nodes.get_market_service",
+        AsyncMock(return_value=SimpleNamespace(
+            fetch_account_balance_usdt=AsyncMock(return_value=None),
+            fetch_used_initial_margin_usdt=AsyncMock(return_value=0.0),
+        )),
+    ):
         cmd2 = await execute_trade_node(state2)
 
     assert mock_webhook.send_signal.await_count == 1

@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
+import time
 from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field, field_validator
@@ -63,6 +64,11 @@ class BreakoutSignal(BaseModel):
     donchian_low: float
     confirmed: bool = False
     confirmation_candle_close: bool = False
+    # Fresh-pulse gate: epoch seconds when the breakout was detected and the
+    # 1m candle bucket (ms) that was open at that moment. A signal is stale once
+    # a newer 1m candle has opened (or age > STALE_PULSE_MAX_AGE_SECONDS).
+    breakout_detected_at: float = Field(default_factory=time.time)
+    breakout_1m_open_ms: int = 0
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
     @field_validator("risk_reward")

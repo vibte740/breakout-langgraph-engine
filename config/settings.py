@@ -65,13 +65,14 @@ class Settings(BaseSettings):
     webhook_timeout: float = Field(default=3.0, description="Webhook request timeout (seconds)")
     webhook_max_retries: int = Field(default=3, description="Max webhook retry attempts")
     webhook_retry_delay: float = Field(default=0.5, description="Base retry delay (seconds)")
+    webhook_margin_usdt: float = Field(default=75.0, description="Per-trade margin USDT sent to receiver (=> ~$375 notional at 5x)")
 
     # Risk Parameters (5m Calibrated SL & Multi-Tier TP1/TP2/TP3)
     risk_per_trade_pct: float = Field(default=1.0, description="Risk per trade as % of equity")
     atr_period: int = Field(default=14, description="ATR calculation period")
     atr_multiplier_sl: float = Field(default=1.35, description="ATR(5m) multiplier for Stop Loss (1.2x-1.5x)")
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(5m) multiplier for runner TP3")
-    min_risk_reward: float = Field(default=1.5, description="Minimum blended risk:reward ratio")
+    min_risk_reward: float = Field(default=1.2, description="Minimum blended risk:reward ratio (fast 5m scalping)")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
     tp3_r_mult: float = Field(default=2.8, description="TP3 R-multiple target (~2.8R)")
@@ -90,9 +91,27 @@ class Settings(BaseSettings):
     reversal_grace_seconds: int = Field(default=300, description="Post-entry grace window before 5m reversal exit (1-2 bars)")
     trailing_atr_mult_5m: float = Field(default=0.75, description="5m ATR trailing distance when momentum weakens post-TP1")
     exchange_order_sync_enabled: bool = Field(default=True, description="Sync reduceOnly SL/TP orders on active demo exchange")
-    breakout_lookback: int = Field(default=20, description="Donchian channel lookback period")
-    volume_spike_multiplier: float = Field(default=1.75, description="Volume spike threshold multiplier (closed-candle volume)")
+    breakout_lookback: int = Field(default=10, description="Donchian channel lookback period (fast 5m scalp)")
+    volume_spike_multiplier: float = Field(default=1.4, description="Volume spike threshold multiplier (closed-candle volume)")
     max_concurrent_positions: int = Field(default=5, description="Max concurrent open positions")
+    max_position_notional_usd: float = Field(default=500.0, description="Hard cap per-position notional in USD (demo/scalp sizing)")
+    min_position_notional_usd: float = Field(default=250.0, description="Minimum viable per-position notional in USD (fee-aware scalping)")
+
+    # Fresh 1m breakout pulse gate (no late entries)
+    stale_pulse_max_age_seconds: int = Field(default=55, description="Max age of breakout pulse before entry is stale")
+    max_chase_atr_mult: float = Field(default=0.25, description="Max entry distance past breakout level in ATR(5m)")
+    max_chase_pct: float = Field(default=0.0015, description="Max entry distance past breakout level as fraction (0.15%)")
+    tp_pullback_factor: float = Field(default=0.85, description="Pull TP1 closer to entry (0.85 = 15% tighter)")
+
+    # Step-down profit floor monitor
+    profit_floor_usdt: float = Field(default=0.80, description="Profit high-water floor (USDT)")
+    use_net_pnl: bool = Field(default=True, description="Use net-of-fees PnL for profit floor")
+    post_profit_floor_cooldown_seconds: int = Field(default=180, description="Cooldown after profit-floor close")
+
+    # 50% balance margin cap + 10x isolated leverage guard
+    target_leverage: int = Field(default=10, description="Target isolated leverage for perpetual scalps")
+    max_total_margin_pct: float = Field(default=0.50, description="Max total used margin as fraction of account balance")
+    max_sl_distance_pct: float = Field(default=0.045, description="Max SL distance from entry for 10x safety (4.5%)")
 
     # Scanner Configuration
     scan_interval_minutes: int = Field(default=60, description="Hourly trending scan interval")
@@ -104,7 +123,7 @@ class Settings(BaseSettings):
     ai_gatekeeper_max_concurrency: int = Field(default=3, description="Max concurrent AI gatekeeper calls")
     webhook_cooldown_seconds: int = Field(default=600, description="Per-symbol cooldown between webhook dispatches (any direction)")
     use_closed_candles: bool = Field(default=True, description="Evaluate only fully closed candles (excludes forming candle)")
-    default_leverage: int = Field(default=5, description="Default perpetual leverage")
+    default_leverage: int = Field(default=10, description="Default perpetual leverage (10x isolated target)")
     margin_mode: str = Field(default="isolated", description="Perpetual margin mode (isolated/cross)")
     top_trending_limit: int = Field(default=20, description="Number of trending coins to monitor")
     min_24h_volume_usd: float = Field(default=5_000_000, description="Minimum 24h volume in USD")

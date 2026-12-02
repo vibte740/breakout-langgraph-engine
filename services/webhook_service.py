@@ -76,6 +76,17 @@ class WebhookService:
         if not self.settings.webhook_url:
             return {"success": False, "error": "Webhook URL not configured"}
 
+        # Inject the shared webhook secret into the JSON body — the execution
+        # receiver validates payload["secret"] (not just the HMAC header).
+        if isinstance(payload, dict):
+            if self.settings.webhook_secret:
+                payload = {**payload, "secret": self.settings.webhook_secret}
+            # Receiver uses balance_pct sizing; pass an explicit margin so the
+            # resulting notional stays in the $250-$500 fast-scalp band.
+            margin = float(getattr(self.settings, "webhook_margin_usdt", 0.0) or 0.0)
+            if margin > 0 and "margin_usdt" not in payload and "margin_pct" not in payload:
+                payload = {**payload, "margin_usdt": margin}
+
         # Add signature if secret configured
         headers = {"Content-Type": "application/json"}
         signature = self._generate_signature(payload)
