@@ -411,6 +411,36 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             )
             continue
 
+        # Cross-broker global symbol lock: never hold the same symbol on two
+        # brokers simultaneously (e.g. JSTUSDT on binance + bybit).
+        try:
+            from services.position_monitor_service import get_position_monitor
+            if (
+                getattr(settings, "cross_broker_symbol_lock_enabled", True)
+                and get_position_monitor().is_symbol_active_on_other_broker(symbol, exchange_name)
+            ):
+                gate_logger.bind(symbol=symbol, reason="cross_broker_duplicate_symbol").info(
+                    "execution skip | {sym} reason=cross_broker_duplicate_symbol",
+                    sym=symbol,
+                )
+                trade_decisions[symbol] = TradeDecision(
+                    symbol=symbol,
+                    direction=signal.direction,
+                    entry_price=signal.entry_price,
+                    stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit,
+                    risk_reward=signal.risk_reward,
+                    position_size_pct=0.0,
+                    quantity=0.0,
+                    signal=signal,
+                    ai_decision=ai_decision,
+                    status="rejected",
+                    error="cross_broker_duplicate_symbol",
+                )
+                continue
+        except Exception:
+            pass
+
         # Post-profit-floor cooldown: do not immediately re-enter noise.
         try:
             from services.position_monitor_service import get_position_monitor
@@ -698,7 +728,8 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             margin_mode=settings.margin_mode,
         )
 
-        # Immediately dispatch PERPETUAL signal to WEBHOOK_URL
+        # Immediately dispatch PERPETUAL signal to WEBHOOK_URL (the receiver
+        # enforces the cross-broker single-symbol lock before fan-out).
         payload = trade_decision.to_webhook_payload()
         result = await webhook_service.send_signal(payload)
 

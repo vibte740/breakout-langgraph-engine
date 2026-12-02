@@ -107,6 +107,19 @@ class Settings(BaseSettings):
     profit_floor_usdt: float = Field(default=0.80, description="Profit high-water floor (USDT)")
     use_net_pnl: bool = Field(default=True, description="Use net-of-fees PnL for profit floor")
     post_profit_floor_cooldown_seconds: int = Field(default=180, description="Cooldown after profit-floor close")
+    profit_floor_db: str = Field(default="", description="SQLite path for persistent peak-PnL state (defaults next to checkpoint DB)")
+    profit_floor_check_seconds: float = Field(default=1.0, description="Fast profit-floor monitor tick interval (seconds)")
+    post_sl_cooldown_seconds: int = Field(default=180, description="Per-symbol cooldown after an exchange SL/close")
+    protect_missing_tp_sl: bool = Field(default=True, description="Attach missing exchange-side TP/SL legs to live positions")
+    cross_broker_symbol_lock_enabled: bool = Field(default=True, description="Never hold the same symbol on two brokers at once")
+
+    # Full-market live discovery (every universe_refresh_seconds)
+    enable_live_market_discovery: bool = Field(default=True, description="Merge live exchange perpetual tickers beyond local DBs")
+    min_live_quote_volume_usd: float = Field(default=50_000_000.0, description="Min 24h quote volume for live-only discovery ($50M)")
+    max_spread_pct: float = Field(default=0.0004, description="Max live bid-ask spread for discovery (0.04%)")
+    min_orderbook_depth_usd: float = Field(default=100_000.0, description="Min top-5 orderbook notional for live-only discovery")
+    live_discovery_max_depth_checks: int = Field(default=20, description="Max orderbook depth checks per discovery refresh")
+    live_discovery_max_candidates: int = Field(default=120, description="Cap on live-discovered candidates per refresh")
 
     # 50% balance margin cap + 10x isolated leverage guard
     target_leverage: int = Field(default=10, description="Target isolated leverage for perpetual scalps")

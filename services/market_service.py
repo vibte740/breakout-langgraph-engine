@@ -400,6 +400,231 @@ class MarketService:
             logger.warning(f"[{exchange_id}] fetch_used_initial_margin_usdt failed: {e}")
             return 0.0
 
+    @staticmethod
+    def _normalize_perp_ticker(symbol: str) -> str:
+        """Normalize an exchange symbol to a compact ticker (BTC/USDT:USDT -> BTCUSDT)."""
+        raw = str(symbol or "").strip().upper()
+        raw = raw.replace("-USDT-SWAP", "USDT").replace("-USDT", "USDT")
+        return raw.replace("/USDT:USDT", "USDT").replace("/", "").replace(":USDT", "")
+
+    async def fetch_open_positions(
+        self,
+        exchange_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch and normalize every open linear perpetual position across brokers.
+
+        Returns dicts with a stable schema used by the profit-floor monitor:
+        ``broker``, ``symbol`` (ccxt unified), ``perp_ticker``, ``side``
+        (long/short), ``qty``, ``entry_price``, ``mark_price``,
+        ``unrealized_pnl``, ``initial_margin``, ``leverage``, ``stop_loss``,
+        ``take_profit`` and ``tp_count``.
+        """
+        ex_ids = exchange_ids or list(self._exchanges.keys())
+
+        async def _one(ex_id: str) -> list[dict[str, Any]]:
+            client = self._exchanges.get(ex_id)
+            if client is None:
+                return []
+            async with self._rate_limited():
+                try:
+                    raw_positions = await client.fetch_positions()
+                except Exception as e:
+                    logger.warning(f"[{ex_id}] fetch_open_positions failed: {e}")
+                    return []
+            out: list[dict[str, Any]] = []
+            for p in raw_positions or []:
+                try:
+                    qty = abs(float(p.get("contracts") or p.get("contractSize") or 0.0))
+                except (TypeError, ValueError):
+                    qty = 0.0
+                if qty <= 0:
+                    continue
+                info = p.get("info") or {}
+                symbol = (
+                    p.get("symbol")
+                    or info.get("symbol")
+                    or info.get("instId")
+                    or ""
+                )
+                symbol = str(symbol).strip()
+                if not symbol:
+                    continue
+                side_raw = str(p.get("side") or info.get("side") or "").strip().lower()
+                if side_raw in {"buy", "long"}:
+                    side = "long"
+                elif side_raw in {"sell", "short"}:
+                    side = "short"
+                else:
+                    # Some adapters expose "positionSide" or a signed qty.
+                    ps = str(info.get("positionSide") or "").strip().lower()
+                    side = "long" if ps in {"long", "buy"} else "short"
+                try:
+                    entry = float(p.get("entryPrice") or info.get("avgPrice") or 0.0)
+                except (TypeError, ValueError):
+                    entry = 0.0
+                try:
+                    mark = float(
+                        p.get("markPrice")
+                        or info.get("markPrice")
+                        or info.get("markPx")
+                        or entry
+                    )
+                except (TypeError, ValueError):
+                    mark = entry
+                try:
+                    upnl = float(p.get("unrealizedPnl") or info.get("unrealisedPnl") or 0.0)
+                except (TypeError, ValueError):
+                    upnl = 0.0
+                try:
+                    im = float(
+                        p.get("initialMargin")
+                        or info.get("positionIM")
+                        or info.get("initialMargin")
+                        or 0.0
+                    )
+                except (TypeError, ValueError):
+                    im = 0.0
+                try:
+                    lev = float(p.get("leverage") or info.get("leverage") or 1.0)
+                except (TypeError, ValueError):
+                    lev = 1.0
+                try:
+                    sl = float(
+                        p.get("stopLossPrice")
+                        or info.get("stopLoss")
+                        or info.get("slTriggerPx")
+                        or 0.0
+                    )
+                except (TypeError, ValueError):
+                    sl = 0.0
+                try:
+                    tp = float(
+                        p.get("takeProfitPrice")
+                        or info.get("takeProfit")
+                        or info.get("tpTriggerPx")
+                        or 0.0
+                    )
+                except (TypeError, ValueError):
+                    tp = 0.0
+                out.append(
+                    {
+                        "broker": ex_id.lower(),
+                        "symbol": symbol,
+                        "perp_ticker": self._normalize_perp_ticker(symbol),
+                        "side": side,
+                        "qty": qty,
+                        "entry_price": entry,
+                        "mark_price": mark,
+                        "unrealized_pnl": upnl,
+                        "initial_margin": im,
+                        "leverage": lev,
+                        "stop_loss": sl,
+                        "take_profit": tp,
+                        "tp_count": 1 if tp > 0 else 0,
+                    }
+                )
+            return out
+
+        results = await asyncio.gather(*[_one(ex) for ex in ex_ids], return_exceptions=True)
+        merged: list[dict[str, Any]] = []
+        for item in results:
+            if isinstance(item, Exception):
+                logger.warning(f"fetch_open_positions task error: {item}")
+                continue
+            merged.extend(item)
+        return merged
+
+    async def fetch_live_perpetual_tickers(
+        self,
+        exchange_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch live full-market perpetual tickers (quote volume + spread) across brokers."""
+        ex_ids = exchange_ids or list(self._exchanges.keys())
+
+        async def _one(ex_id: str) -> list[dict[str, Any]]:
+            client = self._exchanges.get(ex_id)
+            if client is None:
+                return []
+            markets = getattr(client, "markets", None) or {}
+            async with self._rate_limited():
+                try:
+                    tickers = await client.fetch_tickers()
+                except Exception as e:
+                    logger.warning(f"[{ex_id}] fetch_live_perpetual_tickers failed: {e}")
+                    return []
+            out: list[dict[str, Any]] = []
+            for sym, tk in (tickers or {}).items():
+                mkt = markets.get(sym)
+                if not mkt:
+                    continue
+                is_perp = bool(mkt.get("swap") or mkt.get("linear") or mkt.get("type") == "swap")
+                if not is_perp or mkt.get("active", True) is False:
+                    continue
+                if str(mkt.get("quote") or "").upper() != "USDT":
+                    continue
+                try:
+                    quote_vol = float(tk.get("quoteVolume") or 0.0)
+                except (TypeError, ValueError):
+                    quote_vol = 0.0
+                try:
+                    bid = float(tk.get("bid") or 0.0)
+                    ask = float(tk.get("ask") or 0.0)
+                    last = float(tk.get("last") or 0.0)
+                except (TypeError, ValueError):
+                    bid = ask = last = 0.0
+                mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last
+                spread_pct = ((ask - bid) / mid) if mid > 0 and ask >= bid else 0.0
+                out.append(
+                    {
+                        "broker": ex_id.lower(),
+                        "symbol": sym,
+                        "perp_ticker": self._normalize_perp_ticker(sym),
+                        "quote_volume_usd": quote_vol,
+                        "bid": bid,
+                        "ask": ask,
+                        "last": last,
+                        "spread_pct": spread_pct,
+                    }
+                )
+            return out
+
+        results = await asyncio.gather(*[_one(ex) for ex in ex_ids], return_exceptions=True)
+        merged: list[dict[str, Any]] = []
+        for item in results:
+            if isinstance(item, Exception):
+                logger.warning(f"fetch_live_perpetual_tickers task error: {item}")
+                continue
+            merged.extend(item)
+        return merged
+
+    async def fetch_orderbook_depth_usd(
+        self,
+        exchange_id: str,
+        symbol: str,
+        *,
+        limit: int = 5,
+    ) -> float:
+        """Best-effort sum of top-of-book bid+ask notional (USD) for liquidity checks."""
+        client = self.get_exchange_client(exchange_id)
+        if client is None:
+            return 0.0
+        async with self._rate_limited():
+            try:
+                book = await client.fetch_order_book(symbol, limit=limit)
+            except Exception as e:
+                logger.debug(f"[{exchange_id}] depth check failed for {symbol}: {e}")
+                return 0.0
+        total = 0.0
+        for side in ("bids", "asks"):
+            for level in (book.get(side) or [])[:limit]:
+                try:
+                    price = float(level[0])
+                    amount = float(level[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                total += price * amount
+        return total
+
     async def place_protective_orders(
         self,
         *,
@@ -409,10 +634,15 @@ class MarketService:
         total_qty: float,
         sl_price: float,
         tp_levels: list[dict[str, float]],
+        place_sl: bool = True,
+        place_tp: bool = True,
     ) -> dict[str, Any]:
         """
         Place reduceOnly=True Stop Loss and multi-tier Take Profit (TP1/TP2/TP3)
         orders on the active exchange adapter.
+
+        ``place_sl`` / ``place_tp`` allow attaching only the missing leg (e.g.
+        a live position that opened without an exchange-side TP).
         """
         client = self.get_exchange_client(exchange_id)
         if not client or total_qty <= 0:
@@ -438,48 +668,50 @@ class MarketService:
         sl_order_id: str | None = None
         tp_order_ids: list[str] = []
 
-        # 1. Place reduceOnly Stop Loss
-        async with self._rate_limited():
-            try:
-                sl_px = _fmt_px(sl_price)
-                sl_qty = _fmt_qty(total_qty)
-                sl_params: dict[str, Any] = {"reduceOnly": True, "stopLossPrice": sl_px, "stopPrice": sl_px}
-                if exchange_id.lower() == "bybit":
-                    sl_params["positionIdx"] = 0
-                sl_order = await client.create_order(
-                    resolved_sym, "market", close_side, sl_qty, None, sl_params
-                )
-                sl_order_id = str(sl_order.get("id") or "") or None
-            except Exception as e:
-                logger.warning(f"[{exchange_id}] reduceOnly SL placement note on {resolved_sym}: {e}")
-
-        # 2. Place reduceOnly TP1 / TP2 / TP3 orders
-        allocated = 0.0
-        for idx, tier in enumerate(tp_levels):
-            share = float(tier.get("close_pct", 0.0))
-            tp_px = _fmt_px(float(tier.get("price", 0.0)))
-            if tp_px <= 0 or share <= 0:
-                continue
-            raw_tier_qty = (total_qty - allocated) if idx == len(tp_levels) - 1 else (total_qty * share)
-            tier_qty = _fmt_qty(max(0.0, raw_tier_qty))
-            if tier_qty <= 0:
-                continue
-            allocated += tier_qty
+        # 1. Place reduceOnly Stop Loss (only when the leg is requested/missing)
+        if place_sl:
             async with self._rate_limited():
                 try:
-                    tp_params: dict[str, Any] = {"reduceOnly": True}
+                    sl_px = _fmt_px(sl_price)
+                    sl_qty = _fmt_qty(total_qty)
+                    sl_params: dict[str, Any] = {"reduceOnly": True, "stopLossPrice": sl_px, "stopPrice": sl_px}
                     if exchange_id.lower() == "bybit":
-                        tp_params["positionIdx"] = 0
-                    tp_order = await client.create_order(
-                        resolved_sym, "limit", close_side, tier_qty, tp_px, tp_params
+                        sl_params["positionIdx"] = 0
+                    sl_order = await client.create_order(
+                        resolved_sym, "market", close_side, sl_qty, None, sl_params
                     )
-                    oid = str(tp_order.get("id") or "")
-                    if oid:
-                        tp_order_ids.append(oid)
+                    sl_order_id = str(sl_order.get("id") or "") or None
                 except Exception as e:
-                    logger.warning(
-                        f"[{exchange_id}] reduceOnly {tier.get('tier', 'TP')} placement note on {resolved_sym}: {e}"
-                    )
+                    logger.warning(f"[{exchange_id}] reduceOnly SL placement note on {resolved_sym}: {e}")
+
+        # 2. Place reduceOnly TP1 / TP2 / TP3 orders (only when requested/missing)
+        allocated = 0.0
+        if place_tp:
+            for idx, tier in enumerate(tp_levels):
+                share = float(tier.get("close_pct", 0.0))
+                tp_px = _fmt_px(float(tier.get("price", 0.0)))
+                if tp_px <= 0 or share <= 0:
+                    continue
+                raw_tier_qty = (total_qty - allocated) if idx == len(tp_levels) - 1 else (total_qty * share)
+                tier_qty = _fmt_qty(max(0.0, raw_tier_qty))
+                if tier_qty <= 0:
+                    continue
+                allocated += tier_qty
+                async with self._rate_limited():
+                    try:
+                        tp_params: dict[str, Any] = {"reduceOnly": True}
+                        if exchange_id.lower() == "bybit":
+                            tp_params["positionIdx"] = 0
+                        tp_order = await client.create_order(
+                            resolved_sym, "limit", close_side, tier_qty, tp_px, tp_params
+                        )
+                        oid = str(tp_order.get("id") or "")
+                        if oid:
+                            tp_order_ids.append(oid)
+                    except Exception as e:
+                        logger.warning(
+                            f"[{exchange_id}] reduceOnly {tier.get('tier', 'TP')} placement note on {resolved_sym}: {e}"
+                        )
 
         return {"sl_order_id": sl_order_id, "tp_order_ids": tp_order_ids}
 

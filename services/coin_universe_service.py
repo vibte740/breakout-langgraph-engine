@@ -1,6 +1,7 @@
 """Database-backed coin universe reader, perpetual normalizer, and >$500M market cap filter."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -267,10 +268,19 @@ class CoinUniverseService:
     async def get_eligible_perpetual_coins(
         self,
         exchanges: dict[str, Any],
+        market_service: Any = None,
+        *,
+        include_live_discovery: bool | None = None,
     ) -> list[PerpetualCandidate]:
         """
         Load DB candidates, enforce perpetual normalization, verify exchange perpetual
         listing, and strictly filter to market_cap_usd > MIN_MARKET_CAP_USD ($500M).
+
+        When ``ENABLE_LIVE_MARKET_DISCOVERY`` is true (default), the local DB
+        universe is merged with live full-market perpetual tickers fetched from
+        binance/bybit/okx. Newly active liquid coins that are not yet in the DB
+        are validated by quote volume, spread and orderbook depth, then
+        auto-upserted into ``trade.db`` so they are tracked going forward.
         """
         raw_candidates = read_db_candidates(
             trade_db_path=self.settings.trade_db_path,
@@ -280,6 +290,7 @@ class CoinUniverseService:
 
         min_cap = float(self.settings.min_market_cap_usd)
         eligible: list[PerpetualCandidate] = []
+        seen: set[str] = set()
         rejected_count = 0
 
         for item in raw_candidates:
@@ -311,6 +322,7 @@ class CoinUniverseService:
                 )
                 continue
 
+            seen.add(perp_ccxt)
             eligible.append(
                 PerpetualCandidate(
                     exchange=ex_id,
@@ -323,8 +335,219 @@ class CoinUniverseService:
                 )
             )
 
+        # ---- Live full-market discovery (every refresh, not just DB symbols) ----
+        discover = (
+            bool(getattr(self.settings, "enable_live_market_discovery", True))
+            if include_live_discovery is None
+            else include_live_discovery
+        )
+        if discover:
+            try:
+                live_candidates = await self.discover_live_market_candidates(
+                    exchanges=exchanges,
+                    market_service=market_service,
+                    skip_ccxt=seen,
+                )
+                for cand in live_candidates:
+                    if cand.perp_ccxt in seen:
+                        continue
+                    seen.add(cand.perp_ccxt)
+                    eligible.append(cand)
+            except Exception as exc:
+                logger.warning(f"Live market discovery skipped: {exc}")
+
         logger.info(
-            f"DB Universe: {len(eligible)} eligible PERPETUAL coins (market_cap > ${min_cap:,.0f}), "
-            f"{rejected_count} rejected"
+            f"Universe: {len(eligible)} eligible PERPETUAL coins (market_cap > ${min_cap:,.0f} "
+            f"or live-liquidity verified), {rejected_count} DB rejected"
         )
         return eligible
+
+    async def discover_live_market_candidates(
+        self,
+        exchanges: dict[str, Any],
+        market_service: Any = None,
+        skip_ccxt: set[str] | None = None,
+    ) -> list[PerpetualCandidate]:
+        """Discover liquid USDT perpetuals directly from live exchange tickers.
+
+        Gates (applied per exchange):
+          * active PERPETUAL/swap contract, quote = USDT
+          * 24h quote volume >= ``MIN_LIVE_QUOTE_VOLUME_USD`` (default $50M)
+          * bid-ask spread <= ``MAX_SPREAD_PCT`` (default 0.04%)
+          * market cap > $500M when known; otherwise top-5 orderbook depth
+            >= ``MIN_ORDERBOOK_DEPTH_USD`` (default $100k) and the symbol is
+            auto-upserted into ``trade.db`` so it is tracked going forward.
+        """
+        skip = skip_ccxt or set()
+        min_cap = float(self.settings.min_market_cap_usd)
+        min_vol = float(getattr(self.settings, "min_live_quote_volume_usd", 50_000_000.0))
+        max_spread = float(getattr(self.settings, "max_spread_pct", 0.0004))
+        min_depth = float(getattr(self.settings, "min_orderbook_depth_usd", 100_000.0))
+        max_depth_checks = int(getattr(self.settings, "live_discovery_max_depth_checks", 20))
+        max_candidates = int(getattr(self.settings, "live_discovery_max_candidates", 120))
+        depth_checks = 0
+        discovered: list[PerpetualCandidate] = []
+
+        async def _tickers(client: Any) -> dict[str, Any]:
+            fn = getattr(client, "fetch_tickers", None)
+            if fn is None:
+                return {}
+            try:
+                return await fn() or {}
+            except Exception as exc:
+                logger.debug(f"live discovery fetch_tickers failed: {exc}")
+                return {}
+
+        async def _depth(client: Any, symbol: str) -> float:
+            fn = getattr(client, "fetch_order_book", None)
+            if fn is None:
+                return 0.0
+            try:
+                book = await fn(symbol, limit=5)
+            except Exception:
+                return 0.0
+            total = 0.0
+            for side in ("bids", "asks"):
+                for level in (book.get(side) or [])[:5]:
+                    try:
+                        total += float(level[0]) * float(level[1])
+                    except (TypeError, ValueError, IndexError):
+                        continue
+            return total
+
+        for ex_id, client in exchanges.items():
+            tickers = await _tickers(client)
+            if not tickers:
+                continue
+            markets = getattr(client, "markets", None) or {}
+            ranked: list[dict[str, Any]] = []
+            for sym, tk in tickers.items():
+                mkt = markets.get(sym)
+                if not mkt:
+                    continue
+                is_perp = bool(mkt.get("swap") or mkt.get("linear") or mkt.get("type") == "swap")
+                if not is_perp or mkt.get("active", True) is False:
+                    continue
+                if str(mkt.get("quote") or "").upper() != "USDT":
+                    continue
+                norm = normalize_to_perpetual(sym)
+                if not norm:
+                    continue
+                base_asset, perp_ccxt, perp_ticker = norm
+                if perp_ccxt in skip:
+                    continue
+                try:
+                    quote_vol = float(tk.get("quoteVolume") or 0.0)
+                except (TypeError, ValueError):
+                    quote_vol = 0.0
+                if quote_vol < min_vol:
+                    continue
+                try:
+                    bid = float(tk.get("bid") or 0.0)
+                    ask = float(tk.get("ask") or 0.0)
+                    last = float(tk.get("last") or 0.0)
+                except (TypeError, ValueError):
+                    bid = ask = last = 0.0
+                mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last
+                spread_pct = ((ask - bid) / mid) if mid > 0 and ask >= bid else 0.0
+                if spread_pct > max_spread:
+                    continue
+                cap = self.market_cap_provider.get_market_cap(base_asset)
+                if cap is not None and cap <= min_cap:
+                    continue
+                ranked.append(
+                    {
+                        "base_asset": base_asset,
+                        "perp_ccxt": perp_ccxt,
+                        "perp_ticker": perp_ticker,
+                        "quote_volume_usd": quote_vol,
+                        "spread_pct": spread_pct,
+                        "market_cap_usd": cap,
+                        "_symbol": sym,
+                    }
+                )
+
+            ranked.sort(key=lambda x: x["quote_volume_usd"], reverse=True)
+            for item in ranked[:max_candidates]:
+                cap = item["market_cap_usd"]
+                source = "live_discovery"
+                if cap is None:
+                    # Newly active coin not yet in DB metadata: require depth.
+                    if depth_checks >= max_depth_checks:
+                        continue
+                    depth_checks += 1
+                    depth = await _depth(client, item["_symbol"])
+                    if depth < min_depth:
+                        continue
+                    # Auto-track it in trade.db for future cycles.
+                    upsert_live_whitelist_symbol(
+                        self.settings.trade_db_path,
+                        item["perp_ticker"],
+                        source=source,
+                        note=f"live depth=${depth:,.0f} vol=${item['quote_volume_usd']:,.0f}",
+                    )
+                else:
+                    source = "live_discovery:cap"
+                discovered.append(
+                    PerpetualCandidate(
+                        exchange=ex_id.lower(),
+                        base_asset=item["base_asset"],
+                        perp_ccxt=item["perp_ccxt"],
+                        perp_ticker=item["perp_ticker"],
+                        market_type="PERPETUAL",
+                        market_cap_usd=float(cap or 0.0),
+                        source=source,
+                    )
+                )
+
+        if discovered:
+            logger.info(
+                f"Live discovery: {len(discovered)} liquid perpetuals "
+                f"(vol>=${min_vol:,.0f}, spread<={max_spread*100:.2f}%, depth_checks={depth_checks})"
+            )
+        return discovered
+
+
+def upsert_live_whitelist_symbol(
+    trade_db_path: str,
+    symbol: str,
+    *,
+    source: str = "live_discovery",
+    note: str = "",
+) -> bool:
+    """Insert/refresh a live-discovered symbol in ``live_symbol_whitelist``.
+
+    Best effort: returns ``False`` when the DB is missing or read-only. Never
+    raises so discovery cannot break a scan cycle.
+    """
+    if not trade_db_path or not os.path.exists(trade_db_path):
+        return False
+    ticker = str(symbol).strip().upper()
+    if not ticker:
+        return False
+    try:
+        conn = sqlite3.connect(trade_db_path, timeout=10.0)
+        try:
+            conn.execute(
+                """
+                INSERT INTO live_symbol_whitelist
+                    (symbol, enabled, rank, score, source, note, updated_at_ms)
+                VALUES (?, 1, NULL, 0.0, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    enabled = 1,
+                    source = excluded.source,
+                    note = excluded.note,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (ticker, source, note, int(time.time() * 1000)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        logger.info(f"Auto-upserted live-discovered perpetual {ticker} into trade.db")
+        return True
+    except Exception as exc:
+        logger.warning(f"Could not auto-upsert {ticker} into trade.db: {exc}")
+        return False
+
+

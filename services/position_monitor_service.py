@@ -1,15 +1,29 @@
-"""5-Minute (5m) open-position monitor with trend-reversal profit protection and SL/TP tier sync."""
+"""5-Minute (5m) open-position monitor with cross-broker profit-floor protection."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import logging
+from pathlib import Path
 import time
 from typing import Any
 
 from config.settings import get_settings
+from services.profit_floor_store import ProfitFloorStore, resolve_profit_floor_db
 from services.strategy_service import evaluate_5m_reversal
 
 logger = logging.getLogger(__name__)
+
+# Fallback protective distances when a live position is missing an exchange TP/SL.
+DEFAULT_SL_PCT = 0.012
+DEFAULT_TP_PCT = 0.006
+
+
+def _normalize_symbol(symbol: str) -> str:
+    """Normalize a symbol/ticker to a cross-broker comparison key (BTCUSDT)."""
+    raw = str(symbol or "").strip().upper()
+    raw = raw.replace("-USDT-SWAP", "USDT").replace("-USDT", "USDT")
+    return raw.replace("/USDT:USDT", "USDT").replace("/", "").replace(":USDT", "")
+
 
 
 def _strictly_tighter_sl(current_sl: float, candidate_sl: float, direction: str) -> bool:
@@ -50,6 +64,10 @@ class TrackedPosition:
     # Profit high-water mark / $0.80 floor state
     peak_pnl_usdt: float = 0.0
     profit_floor_armed: bool = False
+    # Live-sync metadata
+    leverage: float = 1.0
+    live_confirmed: bool = False
+    last_seen_ts: float = 0.0
 
 
 class PositionMonitorService:
@@ -61,20 +79,100 @@ class PositionMonitorService:
     - Moves SL to fee-buffered breakeven once TP1 hits, and tightens trailing SL if 5m weakens.
     """
 
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, store: ProfitFloorStore | None = None):
         self.settings = settings or get_settings()
         self._positions: dict[str, TrackedPosition] = {}
         # symbol -> epoch seconds until which re-entry is blocked after a
         # profit-floor close (POST_PROFIT_FLOOR_COOLDOWN_SECONDS).
         self._cooldown_until: dict[str, float] = {}
+        # Positions currently being flattened (prevents duplicate close orders).
+        self._closing: set[str] = set()
+        self._profit_store: ProfitFloorStore | None = store
+
+    # ------------------------------------------------------------------
+    # Persistence + cross-broker helpers
+    # ------------------------------------------------------------------
+
+    def get_store(self) -> ProfitFloorStore:
+        """Return the lazily-created persistent profit-floor store."""
+        if self._profit_store is None:
+            self._profit_store = ProfitFloorStore(resolve_profit_floor_db(self.settings))
+        return self._profit_store
+
+    @staticmethod
+    def normalize_symbol(symbol: str) -> str:
+        return _normalize_symbol(symbol)
+
+    def active_symbols(self) -> set[str]:
+        """Return normalized tickers with any open position across all brokers."""
+        return {_normalize_symbol(p.perp_ticker or p.symbol) for p in self._positions.values()}
+
+    def is_symbol_active_across_brokers(self, symbol: str) -> bool:
+        """True when *symbol* already has an open position on any broker."""
+        return _normalize_symbol(symbol) in self.active_symbols()
+
+    def is_symbol_active_on_other_broker(self, symbol: str, exchange: str) -> bool:
+        """True when *symbol* is open on a broker other than *exchange*."""
+        target = _normalize_symbol(symbol)
+        current = str(exchange or "").strip().lower()
+        return any(
+            _normalize_symbol(p.perp_ticker or p.symbol) == target
+            and str(p.exchange or "").strip().lower() != current
+            for p in self._positions.values()
+        )
+
+    def _persist_peak(self, pos: TrackedPosition) -> None:
+        """Persist the position's high-water mark so restarts/wicks never reset it."""
+        try:
+            self.get_store().upsert(
+                pos.exchange,
+                pos.symbol,
+                pos.direction,
+                pos.entry_price,
+                pos.peak_pnl_usdt,
+                pos.profit_floor_armed,
+            )
+        except Exception as exc:  # pragma: no cover - persistence is best effort
+            logger.debug(f"profit-floor persist skipped for {pos.exchange}:{pos.symbol}: {exc}")
+
+    def _forget_position(
+        self,
+        key: str,
+        pos: TrackedPosition,
+        *,
+        now_ts: float | None = None,
+        cooldown_seconds: float | None = None,
+        reason: str = "closed",
+    ) -> None:
+        """Remove local state, delete persisted peak, and start a per-symbol cooldown."""
+        self._positions.pop(key, None)
+        self._closing.discard(key)
+        try:
+            self.get_store().delete(
+                pos.exchange, pos.symbol, pos.direction, pos.entry_price
+            )
+        except Exception:
+            pass
+        cooldown = (
+            float(cooldown_seconds)
+            if cooldown_seconds is not None
+            else float(getattr(self.settings, "post_profit_floor_cooldown_seconds", 180))
+        )
+        now = now_ts if now_ts is not None else time.time()
+        if cooldown > 0:
+            self._cooldown_until[_normalize_symbol(pos.perp_ticker or pos.symbol)] = now + cooldown
+        logger.info(
+            f"Local state purged [{key}] reason={reason}; "
+            f"symbol cooldown={cooldown:.0f}s (other symbols unaffected)"
+        )
 
     def is_symbol_in_cooldown(self, symbol: str, now_ts: float | None = None) -> bool:
         now = now_ts if now_ts is not None else time.time()
-        return self._cooldown_until.get(symbol, 0.0) > now
+        return self._cooldown_until.get(_normalize_symbol(symbol), 0.0) > now
 
     def remaining_cooldown(self, symbol: str, now_ts: float | None = None) -> float:
         now = now_ts if now_ts is not None else time.time()
-        return max(0.0, self._cooldown_until.get(symbol, 0.0) - now)
+        return max(0.0, self._cooldown_until.get(_normalize_symbol(symbol), 0.0) - now)
 
     @property
     def active_positions(self) -> dict[str, TrackedPosition]:
@@ -131,16 +229,25 @@ class PositionMonitorService:
                 profit_floor = float(getattr(self.settings, "profit_floor_usdt", 0.80))
                 if pos.peak_pnl_usdt >= profit_floor:
                     pos.profit_floor_armed = True
+                self._persist_peak(pos)
                 if pos.profit_floor_armed and current_pnl < profit_floor:
-                    await market_service.close_position_reduce_only(
+                    if key in self._closing:
+                        continue
+                    self._closing.add(key)
+                    close_res = await market_service.close_position_reduce_only(
                         exchange_id=pos.exchange,
                         symbol=pos.symbol,
                         direction=pos.direction,
                         qty=pos.remaining_qty,
                     )
-                    self._positions.pop(key, None)
                     cooldown = float(getattr(self.settings, "post_profit_floor_cooldown_seconds", 180))
-                    self._cooldown_until[pos.symbol] = now + cooldown
+                    self._forget_position(
+                        key,
+                        pos,
+                        now_ts=now,
+                        cooldown_seconds=cooldown,
+                        reason="PROFIT_FLOOR_BREACH",
+                    )
                     events.append(
                         {
                             "key": key,
@@ -149,12 +256,12 @@ class PositionMonitorService:
                             "price": mark,
                             "peak_pnl_usdt": pos.peak_pnl_usdt,
                             "current_pnl_usdt": current_pnl,
+                            "close_result": close_res,
                         }
                     )
                     logger.info(
-                        f"[{key}] PROFIT_FLOOR_BREACH at {mark:.6f} "
-                        f"(peak={pos.peak_pnl_usdt:+.4f} -> now={current_pnl:+.4f} USDT); "
-                        f"closed reduce_only, cooldown={cooldown:.0f}s"
+                        f"PROFIT_FLOOR_CLOSE | {pos.exchange.upper()} | {pos.perp_ticker or pos.symbol} | "
+                        f"Peak=${pos.peak_pnl_usdt:.2f} -> Current=${current_pnl:.2f}"
                     )
                     continue
 
@@ -169,7 +276,7 @@ class PositionMonitorService:
                         direction=pos.direction,
                         qty=pos.remaining_qty,
                     )
-                    self._positions.pop(key, None)
+                    self._forget_position(key, pos, now_ts=now, reason=reason)
                     events.append({"key": key, "action": "CLOSED", "reason": reason, "price": mark})
                     logger.info(f"[{key}] Position closed ({reason}) at {mark:.6f}")
                     continue
@@ -213,7 +320,9 @@ class PositionMonitorService:
                             direction=pos.direction,
                             qty=pos.remaining_qty,
                         )
-                        self._positions.pop(key, None)
+                        self._forget_position(
+                            key, pos, now_ts=now, reason=f"REVERSAL_PROFIT_CLOSE:{rev_reason}"
+                        )
                         events.append(
                             {
                                 "key": key,
@@ -268,6 +377,320 @@ class PositionMonitorService:
 
             except Exception as e:
                 logger.error(f"Error monitoring position {key}: {e}")
+
+        return events
+
+    # ------------------------------------------------------------------
+    # Cross-broker live sync (runs at the start of every cycle)
+    # ------------------------------------------------------------------
+
+    async def sync_live_positions(
+        self,
+        market_service: Any,
+        now_ts: float | None = None,
+        *,
+        protect_missing_orders: bool | None = None,
+        sync_grace_seconds: float = 45.0,
+    ) -> dict[str, Any]:
+        """Reconcile local state with live positions on binance/bybit/okx.
+
+        - Registers any live position the engine has not seen yet (including
+          ``WEBHOOK`` positions opened by the execution receiver).
+        - Restores the persisted ``peak_pnl_usdt`` so restarts never disarm the
+          ``$0.80`` floor.
+        - Attaches a missing exchange-side TP/SL leg.
+        - Purges local locks/state the moment a position disappears on the
+          exchange so a slot is immediately available for new trades.
+        """
+        now = now_ts if now_ts is not None else time.time()
+        fetch = getattr(market_service, "fetch_open_positions", None)
+        if fetch is None:
+            return {"live": 0, "registered": 0, "purged": 0, "protected": 0}
+
+        try:
+            live = await fetch()
+        except Exception as exc:
+            logger.warning(f"sync_live_positions fetch failed: {exc}")
+            return {"live": 0, "registered": 0, "purged": 0, "protected": 0, "error": str(exc)}
+
+        protect = (
+            bool(getattr(self.settings, "protect_missing_tp_sl", True))
+            if protect_missing_orders is None
+            else protect_missing_orders
+        )
+        store = self.get_store()
+        live_keys: set[str] = set()
+        registered = 0
+        protected = 0
+
+        for lp in live:
+            broker = str(lp.get("broker") or "").lower()
+            symbol = str(lp.get("symbol") or "")
+            if not broker or not symbol:
+                continue
+            key = f"{broker}:{symbol}"
+            live_keys.add(key)
+            side = str(lp.get("side") or "").lower()
+            entry = float(lp.get("entry_price") or 0.0)
+            qty = float(lp.get("qty") or 0.0)
+            if entry <= 0 or qty <= 0:
+                continue
+
+            pos = self._positions.get(key)
+            if pos is None:
+                is_long = side == "long"
+                default_sl = entry * (1 - DEFAULT_SL_PCT) if is_long else entry * (1 + DEFAULT_SL_PCT)
+                default_tp = entry * (1 + DEFAULT_TP_PCT) if is_long else entry * (1 - DEFAULT_TP_PCT)
+                sl = float(lp.get("stop_loss") or 0.0) or default_sl
+                tp = float(lp.get("take_profit") or 0.0) or default_tp
+                pos = TrackedPosition(
+                    thread_id=f"live:{broker}:{symbol}",
+                    exchange=broker,
+                    symbol=symbol,
+                    perp_ticker=str(lp.get("perp_ticker") or _normalize_symbol(symbol)),
+                    direction=side or "long",
+                    entry_price=entry,
+                    quantity=qty,
+                    remaining_qty=qty,
+                    stop_loss=sl,
+                    initial_sl=sl,
+                    breakeven_price=entry,
+                    tp1=tp,
+                    tp2=tp,
+                    tp3=tp,
+                    leverage=float(lp.get("leverage") or 1.0),
+                    live_confirmed=True,
+                    last_seen_ts=now,
+                )
+                record = store.get(broker, symbol, side, entry)
+                if record:
+                    pos.peak_pnl_usdt = float(record["peak_pnl_usdt"])
+                    pos.profit_floor_armed = bool(record["armed"])
+                self._positions[key] = pos
+                registered += 1
+                logger.info(
+                    f"Live position synced [{key}] {side.upper()} qty={qty:.6f} "
+                    f"entry={entry:.6f} peak=${pos.peak_pnl_usdt:.2f} armed={pos.profit_floor_armed}"
+                )
+            else:
+                if qty > 0:
+                    pos.remaining_qty = qty
+                    pos.quantity = max(pos.quantity, qty)
+                if float(lp.get("stop_loss") or 0.0) > 0:
+                    pos.stop_loss = float(lp["stop_loss"])
+                if float(lp.get("take_profit") or 0.0) > 0:
+                    pos.tp1 = float(lp["take_profit"])
+                pos.live_confirmed = True
+                pos.last_seen_ts = now
+
+            if protect:
+                try:
+                    if await self._ensure_protective_orders(market_service, lp, pos):
+                        protected += 1
+                except Exception as exc:
+                    logger.warning(f"Protective order check failed for {key}: {exc}")
+
+        # Purge positions that vanished from the exchange (SL/TP/manual close).
+        purged = 0
+        for key, pos in list(self._positions.items()):
+            if key in live_keys:
+                continue
+            # Grace period for positions just registered after dispatch but not
+            # yet visible in the exchange snapshot.
+            if now - float(pos.opened_at_ts) < sync_grace_seconds:
+                continue
+            self._forget_position(key, pos, now_ts=now, reason="vanished_on_exchange")
+            purged += 1
+
+        if purged:
+            logger.info(
+                f"Live sync purged {purged} closed position(s); slots freed, "
+                f"per-symbol cooldown applied"
+            )
+        return {
+            "live": len(live_keys),
+            "registered": registered,
+            "purged": purged,
+            "protected": protected,
+            "positions": live,
+        }
+
+    async def _ensure_protective_orders(
+        self,
+        market_service: Any,
+        lp: dict[str, Any],
+        pos: TrackedPosition,
+    ) -> bool:
+        """Attach a missing reduceOnly SL/TP leg to a live position."""
+        broker = pos.exchange
+        entry = float(pos.entry_price or lp.get("entry_price") or 0.0)
+        if entry <= 0:
+            return False
+        is_long = pos.direction == "long"
+        has_sl = float(lp.get("stop_loss") or 0.0) > 0 or bool(pos.sl_order_id)
+        has_tp = (
+            float(lp.get("take_profit") or 0.0) > 0
+            or int(lp.get("tp_count") or 0) > 0
+            or bool(pos.tp_order_ids)
+        )
+        if has_sl and has_tp:
+            return False
+
+        # Compute safe fallbacks. SL must remain tighter than the 10x
+        # liquidation buffer (default 4.5%).
+        max_sl_pct = float(getattr(self.settings, "max_sl_distance_pct", 0.045) or 0.045)
+        sl_pct = min(DEFAULT_SL_PCT, max_sl_pct)
+        sl_price = float(pos.stop_loss or 0.0)
+        if sl_price <= 0:
+            sl_price = entry * (1 - sl_pct) if is_long else entry * (1 + sl_pct)
+        tp_price = float(pos.tp1 or 0.0)
+        if tp_price <= 0:
+            tp_price = entry * (1 + DEFAULT_TP_PCT) if is_long else entry * (1 - DEFAULT_TP_PCT)
+
+        tp_levels = [{"tier": "TP1", "price": tp_price, "close_pct": 1.0}]
+        res = await market_service.place_protective_orders(
+            exchange_id=broker,
+            symbol=pos.symbol,
+            direction=pos.direction,
+            total_qty=pos.remaining_qty,
+            sl_price=sl_price,
+            tp_levels=tp_levels,
+            place_sl=not has_sl,
+            place_tp=not has_tp,
+        )
+        if res.get("sl_order_id"):
+            pos.sl_order_id = str(res["sl_order_id"])
+        if res.get("tp_order_ids"):
+            pos.tp_order_ids = [str(x) for x in res["tp_order_ids"]]
+        if not has_sl:
+            pos.stop_loss = sl_price
+        if not has_tp:
+            pos.tp1 = pos.tp2 = pos.tp3 = tp_price
+        logger.info(
+            f"Protective orders attached [{broker}:{pos.symbol}] "
+            f"place_sl={not has_sl} place_tp={not has_tp} "
+            f"SL={sl_price:.8g} TP={tp_price:.8g}"
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # Fast $0.80 profit-floor monitor (run every ~1s across all brokers)
+    # ------------------------------------------------------------------
+
+    async def monitor_profit_floor(
+        self,
+        market_service: Any,
+        now_ts: float | None = None,
+        live_positions: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Evaluate the persistent high-water-mark profit floor for every live position.
+
+        Rule A: while ``current_pnl >= floor`` keep riding (do not force-close).
+        Rule B: once ``peak >= floor`` (armed), any dip below ``floor`` closes
+        immediately with ``reduceOnly=True`` and cancels leftover TP/SL orders.
+        Rule C: positions that never reached the floor are never closed here.
+        """
+        now = now_ts if now_ts is not None else time.time()
+        if live_positions is not None:
+            live = live_positions
+        else:
+            fetch = getattr(market_service, "fetch_open_positions", None)
+            if fetch is None:
+                return []
+            try:
+                live = await fetch()
+            except Exception as exc:
+                logger.warning(f"monitor_profit_floor fetch failed: {exc}")
+                return []
+
+        floor = float(getattr(self.settings, "profit_floor_usdt", 0.80))
+        use_net = bool(getattr(self.settings, "use_net_pnl", True))
+        fee_rate = float(getattr(self.settings, "taker_fee_rate", 0.00055))
+        cooldown = float(getattr(self.settings, "post_profit_floor_cooldown_seconds", 180))
+        store = self.get_store()
+        events: list[dict[str, Any]] = []
+        live_keys: set[str] = set()
+
+        for lp in live:
+            broker = str(lp.get("broker") or "").lower()
+            symbol = str(lp.get("symbol") or "")
+            side = str(lp.get("side") or "").lower()
+            qty = float(lp.get("qty") or 0.0)
+            entry = float(lp.get("entry_price") or 0.0)
+            mark = float(lp.get("mark_price") or entry or 0.0)
+            if not broker or not symbol or qty <= 0 or entry <= 0:
+                continue
+            key = f"{broker}:{symbol}"
+            live_keys.add(key)
+
+            is_long = side == "long"
+            if "unrealized_pnl" in lp and lp.get("unrealized_pnl") is not None:
+                gross = float(lp.get("unrealized_pnl") or 0.0)
+            else:
+                gross = (mark - entry) * qty if is_long else (entry - mark) * qty
+            exit_fee = mark * qty * fee_rate if use_net else 0.0
+            current_pnl = gross - exit_fee
+
+            pos = self._positions.get(key)
+            record = store.get(broker, symbol, side, entry)
+            persisted_peak = float(record["peak_pnl_usdt"]) if record else 0.0
+            memory_peak = float(pos.peak_pnl_usdt) if pos else 0.0
+            peak = max(persisted_peak, memory_peak, current_pnl)
+            armed = peak >= floor or bool(record and record["armed"])
+            store.upsert(broker, symbol, side, entry, peak, armed)
+            if pos is not None:
+                pos.peak_pnl_usdt = peak
+                pos.profit_floor_armed = armed
+                pos.last_seen_ts = now
+
+            if not (armed and current_pnl < floor):
+                continue
+
+            if key in self._closing:
+                continue
+            self._closing.add(key)
+            close_res = await market_service.close_position_reduce_only(
+                exchange_id=broker,
+                symbol=symbol,
+                direction=side,
+                qty=qty,
+            )
+            if pos is not None:
+                self._forget_position(
+                    key,
+                    pos,
+                    now_ts=now,
+                    cooldown_seconds=cooldown,
+                    reason="PROFIT_FLOOR_BREACH",
+                )
+            else:
+                store.delete(broker, symbol, side, entry)
+                self._cooldown_until[_normalize_symbol(lp.get("perp_ticker") or symbol)] = now + cooldown
+                self._closing.discard(key)
+            logger.info(
+                f"PROFIT_FLOOR_CLOSE | {broker.upper()} | {lp.get('perp_ticker') or symbol} | "
+                f"Peak=${peak:.2f} -> Current=${current_pnl:.2f}"
+            )
+            events.append(
+                {
+                    "key": key,
+                    "action": "CLOSED",
+                    "reason": "PROFIT_FLOOR_BREACH",
+                    "broker": broker,
+                    "symbol": symbol,
+                    "peak_pnl_usdt": peak,
+                    "current_pnl_usdt": current_pnl,
+                    "close_result": close_res,
+                }
+            )
+
+        # Purge vanished positions so their locks never stall new entries.
+        for key, pos in list(self._positions.items()):
+            if key in live_keys:
+                continue
+            if now - float(pos.opened_at_ts) < 45.0:
+                continue
+            self._forget_position(key, pos, now_ts=now, reason="vanished_on_exchange")
 
         return events
 

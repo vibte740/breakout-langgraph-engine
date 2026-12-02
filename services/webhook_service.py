@@ -68,12 +68,16 @@ class WebhookService:
         response.raise_for_status()
         return response
 
-    async def send_signal(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def send_signal(self, payload: dict[str, Any], url: str | None = None) -> dict[str, Any]:
         """
         Send trade signal to external trading bot webhook.
         Returns response dict with success status and response data.
+
+        ``url`` overrides the configured ``WEBHOOK_URL`` for a single dispatch
+        (used to target one broker endpoint and avoid cross-broker duplicates).
         """
-        if not self.settings.webhook_url:
+        target_url = url or self.settings.webhook_url
+        if not target_url:
             return {"success": False, "error": "Webhook URL not configured"}
 
         # Inject the shared webhook secret into the JSON body — the execution
@@ -96,7 +100,7 @@ class WebhookService:
 
         try:
             response = await self._post_with_retry(
-                self.settings.webhook_url,
+                target_url,
                 payload,
                 headers,
             )

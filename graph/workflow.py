@@ -252,8 +252,11 @@ class BreakoutEngine:
         max_cycles: int | None = None,
     ) -> None:
         """
-        Run continuous 60-second per-coin monitoring loop sourced from trade.db and momentum.db,
-        enforcing market_cap_usd > $500M and PERPETUAL contracts with isolated thread_id sessions.
+        Run continuous monitoring with:
+          * a fast ~1s cross-broker profit-floor loop (persistent $0.80 high-water mark),
+          * live position reconciliation at the start of every cycle (post-SL slot reset),
+          * 60s full-market perpetual discovery beyond the local DB whitelist,
+          * per-coin isolated LangGraph thread_ids with $500M+ / PERPETUAL guardrails.
         """
         from services.coin_universe_service import CoinUniverseService
         from services.market_service import get_market_service
@@ -262,6 +265,7 @@ class BreakoutEngine:
         settings = get_settings()
         interval = monitor_interval or settings.iteration_seconds
         flat_interval = min(settings.flat_rescan_seconds, interval)
+        fast_interval = float(getattr(settings, "profit_floor_check_seconds", 1.0) or 1.0)
         semaphore = asyncio.Semaphore(settings.per_coin_max_concurrency)
         universe_service = CoinUniverseService(settings=settings)
         pos_monitor = get_position_monitor()
@@ -269,11 +273,12 @@ class BreakoutEngine:
         candidates: list[Any] = []
         universe_ts = 0.0
         prev_open = 0
+        stop_event = asyncio.Event()
 
         logger.info(
             f"Starting per-coin perpetual monitoring (interval={interval}s, "
             f"flat_rescan={flat_interval}s, universe_refresh={settings.universe_refresh_seconds}s, "
-            f"min_market_cap=${settings.min_market_cap_usd:,.0f}, "
+            f"profit_floor_tick={fast_interval}s, min_market_cap=${settings.min_market_cap_usd:,.0f}, "
             f"concurrency={settings.per_coin_max_concurrency})"
         )
 
@@ -284,62 +289,92 @@ class BreakoutEngine:
                 except Exception as exc:
                     logger.error(f"Per-coin cycle error ({cand.perp_ticker} on {cand.exchange}): {exc}")
 
-        while cycles < (max_cycles or float('inf')):
-            cycles += 1
-            cycle_started = time.monotonic()
-            try:
-                market_service = await get_market_service()
-                # 1. Monitor open positions on closed 5m candles for reversal profit capture & SL/TP sync
-                await pos_monitor.check_open_positions(market_service)
-                open_now = len(pos_monitor.active_positions)
-                if open_now < prev_open:
-                    logger.info(
-                        f"Position closed ({prev_open}->{open_now}); rescanning universe immediately"
+        async def _fast_profit_floor_loop() -> None:
+            """Every ~1s: sync live positions and enforce the persistent $0.80 floor."""
+            while not stop_event.is_set():
+                try:
+                    ms = await get_market_service()
+                    sync = await pos_monitor.sync_live_positions(ms)
+                    await pos_monitor.monitor_profit_floor(
+                        ms, live_positions=sync.get("positions")
                     )
-                    universe_ts = 0.0
-                prev_open = open_now
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(f"Fast profit-floor tick error: {exc}")
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=max(0.25, fast_interval))
+                except asyncio.TimeoutError:
+                    continue
 
-                # 2. Refresh DB-sourced >$500M perpetual universe on a short TTL,
-                #    not every cycle (DB read + exchange market checks are the slow part).
-                now = time.monotonic()
-                if not candidates or now - universe_ts >= settings.universe_refresh_seconds:
-                    candidates = await universe_service.get_eligible_perpetual_coins(
-                        exchanges=market_service._exchanges
-                    )
-                    universe_ts = now
-                    if candidates:
+        fast_task = asyncio.create_task(_fast_profit_floor_loop(), name="profit-floor-1s")
+
+        try:
+            while cycles < (max_cycles or float('inf')):
+                cycles += 1
+                cycle_started = time.monotonic()
+                try:
+                    market_service = await get_market_service()
+                    # 1. Reconcile live positions on all brokers at cycle start.
+                    #    Vanished positions are purged immediately (post-SL reset).
+                    sync_info = await pos_monitor.sync_live_positions(market_service)
+                    open_now = len(pos_monitor.active_positions)
+                    if sync_info.get("purged") or open_now < prev_open:
                         logger.info(
-                            f"Cycle {cycles}: universe refreshed -> {len(candidates)} eligible "
-                            f"PERPETUAL coins (>${settings.min_market_cap_usd:,.0f} cap)"
+                            f"Position state reset ({prev_open}->{open_now}, "
+                            f"purged={sync_info.get('purged', 0)}); rescanning universe immediately"
                         )
+                        universe_ts = 0.0
+                    prev_open = open_now
+
+                    # 1b. Slow 5m reversal/trailing pass (fast loop handles the $0.80 floor).
+                    await pos_monitor.check_open_positions(market_service)
+
+                    # 2. Refresh the merged DB + live full-market universe on a short TTL.
+                    now = time.monotonic()
+                    if not candidates or now - universe_ts >= settings.universe_refresh_seconds:
+                        candidates = await universe_service.get_eligible_perpetual_coins(
+                            exchanges=market_service._exchanges,
+                            market_service=market_service,
+                        )
+                        universe_ts = now
+                        if candidates:
+                            logger.info(
+                                f"Cycle {cycles}: universe refreshed -> {len(candidates)} eligible "
+                                f"PERPETUAL coins (>${settings.min_market_cap_usd:,.0f} cap or live-verified)"
+                            )
+                        else:
+                            logger.warning(
+                                f"Cycle {cycles}: no eligible >${settings.min_market_cap_usd:,.0f} "
+                                f"perpetual coins found"
+                            )
                     else:
-                        logger.warning(
-                            f"Cycle {cycles}: no eligible >${settings.min_market_cap_usd:,.0f} "
-                            f"perpetual coins found in DBs"
-                        )
-                else:
-                    logger.debug(f"Cycle {cycles}: reusing {len(candidates)} cached candidates")
+                        logger.debug(f"Cycle {cycles}: reusing {len(candidates)} cached candidates")
 
-                # 3. Evaluate all candidates concurrently (bounded by semaphore)
-                if candidates:
-                    await asyncio.gather(*[_eval_bounded(c, cycles) for c in candidates])
-            except Exception as e:
-                logger.error(f"Monitor cycle {cycles} error: {e}")
-                universe_ts = 0.0  # force universe retry next loop
+                    # 3. Evaluate all candidates concurrently (bounded by semaphore)
+                    if candidates:
+                        await asyncio.gather(*[_eval_bounded(c, cycles) for c in candidates])
+                except Exception as e:
+                    logger.error(f"Monitor cycle {cycles} error: {e}")
+                    universe_ts = 0.0  # force universe retry next loop
 
-            elapsed = time.monotonic() - cycle_started
-            open_count = len(pos_monitor.active_positions)
-            logger.info(
-                f"Cycle {cycles} done in {elapsed:.1f}s "
-                f"({len(candidates)} coins, {open_count} open)"
-            )
+                elapsed = time.monotonic() - cycle_started
+                open_count = len(pos_monitor.active_positions)
+                logger.info(
+                    f"Cycle {cycles} done in {elapsed:.1f}s "
+                    f"({len(candidates)} coins, {open_count} open)"
+                )
 
-            if cycles >= (max_cycles or float('inf')):
-                break
+                if cycles >= (max_cycles or float('inf')):
+                    break
 
-            # Flat: poll fast for the next setup. In-position: normal cadence.
-            sleep_for = flat_interval if open_count == 0 else interval
-            await asyncio.sleep(max(0.0, sleep_for - elapsed))
+                # Flat: poll fast for the next setup. In-position: normal cadence.
+                sleep_for = flat_interval if open_count == 0 else interval
+                await asyncio.sleep(max(0.0, sleep_for - elapsed))
+        finally:
+            stop_event.set()
+            fast_task.cancel()
+            await asyncio.gather(fast_task, return_exceptions=True)
 
         logger.info(f"Continuous monitoring stopped after {cycles} cycles")
     
