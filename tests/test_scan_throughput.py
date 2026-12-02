@@ -196,7 +196,7 @@ async def test_max_concurrent_positions_still_enforced():
 
     webhook = AsyncMock()
     webhook.send_signal = AsyncMock(return_value={"success": True, "status_code": 200})
-    monitor = SimpleNamespace(active_positions={})
+    monitor = SimpleNamespace(active_positions={f"pos{i}": object() for i in range(5)})
 
     with patch("graph.nodes.get_webhook_service", return_value=webhook), patch(
         "services.position_monitor_service.get_position_monitor", return_value=monitor

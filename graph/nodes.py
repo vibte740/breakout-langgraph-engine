@@ -409,10 +409,11 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
     errors = dict(state.get("errors", {}))
     active_positions = state.get("active_positions", 0)
     # Per-coin threads each carry their own counter, so reconcile against the
-    # in-process monitor to keep the global max-position cap honest.
+    # live in-process monitor. The monitor is authoritative: stale persisted
+    # counters must never keep slots frozen after a position closes.
     try:
         from services.position_monitor_service import get_position_monitor
-        active_positions = max(active_positions, len(get_position_monitor().active_positions))
+        active_positions = len(get_position_monitor().active_positions)
     except Exception:
         pass
     last_dispatch_ts = dict(state.get("last_webhook_dispatch_ts", {}))
