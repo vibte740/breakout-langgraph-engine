@@ -78,9 +78,15 @@ class Settings(BaseSettings):
 
     # Scanner Configuration
     scan_interval_minutes: int = Field(default=60, description="Hourly trending scan interval")
-    monitor_interval_seconds: int = Field(default=30, description="Monitor loop interval")
+    monitor_interval_seconds: int = Field(default=60, description="Monitor loop interval")
+    iteration_seconds: int = Field(default=60, description="Per-coin loop iteration interval (seconds)")
+    per_coin_max_concurrency: int = Field(default=5, description="Max concurrent per-coin LangGraph evaluations")
+    webhook_cooldown_seconds: int = Field(default=900, description="Cooldown per coin thread_id between webhook dispatches")
+    default_leverage: int = Field(default=5, description="Default perpetual leverage")
+    margin_mode: str = Field(default="isolated", description="Perpetual margin mode (isolated/cross)")
     top_trending_limit: int = Field(default=20, description="Number of trending coins to monitor")
     min_24h_volume_usd: float = Field(default=5_000_000, description="Minimum 24h volume in USD")
+    min_market_cap_usd: float = Field(default=500_000_000.0, description="Minimum coin market cap in USD ($500M)")
 
     # Timeframes
     primary_timeframe: str = Field(default="15m", description="Primary analysis timeframe")

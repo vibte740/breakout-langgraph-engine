@@ -1,6 +1,7 @@
 """LangGraph nodes for the breakout trading workflow."""
 import asyncio
 import logging
+import time
 from datetime import datetime
 from typing import Any
 
@@ -278,6 +279,11 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
     execution_results = {}
     errors = dict(state.get("errors", {}))
     active_positions = state.get("active_positions", 0)
+    last_dispatch_ts = dict(state.get("last_webhook_dispatch_ts", {}))
+    last_direction = dict(state.get("last_breakout_direction", {}))
+    thread_id = state.get("thread_id", "")
+    exchange_name = state.get("exchange", settings.exchange_id)
+    now_ts = time.time()
     
     for symbol in symbols:
         signal = breakout_signals.get(symbol)
@@ -353,8 +359,41 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             continue
         
         position_size_pct = (risk_amount / equity) * 100 if equity > 0 else 0
-        
-        # Create approved trade decision
+        perp_ticker = symbol.replace("/USDT:USDT", "USDT").replace("/", "")
+
+        # Check per-coin thread_id cooldown to prevent duplicate webhook dispatches
+        prev_ts = float(last_dispatch_ts.get(symbol, 0.0))
+        prev_dir = last_direction.get(symbol, "")
+        elapsed = now_ts - prev_ts
+        if prev_ts > 0 and prev_dir == signal.direction and elapsed < settings.webhook_cooldown_seconds:
+            remaining = settings.webhook_cooldown_seconds - elapsed
+            logger.info(
+                f"COOLDOWN SKIP [{thread_id}]: {perp_ticker} {signal.direction.upper()} "
+                f"({remaining:.0f}s remaining)"
+            )
+            trade_decisions[symbol] = TradeDecision(
+                symbol=symbol,
+                direction=signal.direction,
+                entry_price=signal.entry_price,
+                stop_loss=signal.stop_loss,
+                take_profit=signal.take_profit,
+                risk_reward=signal.risk_reward,
+                position_size_pct=position_size_pct,
+                quantity=quantity,
+                signal=signal,
+                ai_decision=ai_decision,
+                status="rejected",
+                error=f"Webhook cooldown active ({remaining:.0f}s remaining)",
+                thread_id=thread_id,
+                exchange=exchange_name,
+                market_type="PERPETUAL",
+                perp_ticker=perp_ticker,
+                leverage=settings.default_leverage,
+                margin_mode=settings.margin_mode,
+            )
+            continue
+
+        # Create approved perpetual trade decision
         trade_decision = TradeDecision(
             symbol=symbol,
             direction=signal.direction,
@@ -367,31 +406,44 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             signal=signal,
             ai_decision=ai_decision,
             status="approved",
+            thread_id=thread_id,
+            exchange=exchange_name,
+            market_type="PERPETUAL",
+            perp_ticker=perp_ticker,
+            leverage=settings.default_leverage,
+            margin_mode=settings.margin_mode,
         )
-        
-        # Send to webhook
+
+        # Immediately dispatch PERPETUAL signal to WEBHOOK_URL
         payload = trade_decision.to_webhook_payload()
         result = await webhook_service.send_signal(payload)
-        
+
         if result.get("success"):
             trade_decision.status = "executed"
             trade_decision.webhook_response = result
-            logger.info(f"TRADE EXECUTED: {symbol} {signal.direction.upper()} qty={quantity:.6f}")
+            last_dispatch_ts[symbol] = now_ts
+            last_direction[symbol] = signal.direction
+            logger.info(
+                f"PERPETUAL TRADE EXECUTED [{thread_id}]: {exchange_name} {perp_ticker} "
+                f"{signal.direction.upper()} qty={quantity:.6f}"
+            )
         else:
             trade_decision.status = "failed"
             trade_decision.error = result.get("error", "Webhook failed")
-            logger.error(f"TRADE FAILED: {symbol} - {trade_decision.error}")
-        
+            logger.error(f"TRADE FAILED [{thread_id}]: {perp_ticker} - {trade_decision.error}")
+
         trade_decisions[symbol] = trade_decision
         execution_results[symbol] = result
         active_positions += 1
-    
+
     return update_bulk_state(
         state,
         trade_decisions=trade_decisions,
         execution_results=execution_results,
         errors=errors,
         active_positions=active_positions,
+        last_webhook_dispatch_ts=last_dispatch_ts,
+        last_breakout_direction=last_direction,
     )
 
 

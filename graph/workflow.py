@@ -23,6 +23,11 @@ from models.state import CoinMonitorState, create_initial_state
 logger = logging.getLogger(__name__)
 
 
+def build_coin_thread_id(exchange: str, perp_symbol: str, timeframe: str) -> str:
+    """Build deterministic persistent LangGraph thread_id per perpetual coin."""
+    return f"perp_breakout:{exchange.lower()}:{perp_symbol}:{timeframe}"
+
+
 def _route_after_hourly_scanner(state: CoinMonitorState) -> Literal["fetch_market_data", "end"]:
     """Route after hourly scanner based on skip flag and symbols."""
     skip = state.get("skip_hourly_scan", False)
@@ -199,33 +204,101 @@ class BreakoutEngine:
         result = await self.app.ainvoke(state, config=self._config)
         return result
     
+    async def run_coin_cycle(
+        self,
+        candidate: Any,
+        iteration: int = 1,
+    ) -> CoinMonitorState:
+        """
+        Run a single isolated LangGraph evaluation cycle for one perpetual coin
+        using its deterministic persistent thread_id.
+        """
+        if not self.app:
+            raise RuntimeError("Engine not initialized. Call initialize() first.")
+
+        settings = get_settings()
+        thread_id = build_coin_thread_id(
+            exchange=candidate.exchange,
+            perp_symbol=candidate.perp_ccxt,
+            timeframe=settings.primary_timeframe,
+        )
+        cfg = {"configurable": {"thread_id": thread_id}}
+
+        # Restore per-coin cooldown & position history from AsyncSqliteSaver
+        prev_snapshot = await self.app.aget_state(cfg)
+        prev_vals = prev_snapshot.values if prev_snapshot and prev_snapshot.values else {}
+
+        coin_state = create_initial_state(
+            symbols=[candidate.perp_ccxt],
+            active_positions=prev_vals.get("active_positions", 0),
+            equity_usd=prev_vals.get("equity_usd", 10000.0),
+            skip_hourly_scan=True,
+            is_monitor_cycle=True,
+            thread_id=thread_id,
+            exchange=candidate.exchange,
+            market_type="PERPETUAL",
+            market_cap_usd=candidate.market_cap_usd,
+        )
+        coin_state["iteration"] = iteration
+        coin_state["last_webhook_dispatch_ts"] = dict(prev_vals.get("last_webhook_dispatch_ts", {}))
+        coin_state["last_breakout_direction"] = dict(prev_vals.get("last_breakout_direction", {}))
+
+        return await self.app.ainvoke(coin_state, config=cfg)
+
     async def run_continuous(
         self,
         monitor_interval: int | None = None,
         max_cycles: int | None = None,
     ) -> None:
-        """Run continuous monitoring loop."""
+        """
+        Run continuous 60-second per-coin monitoring loop sourced from trade.db and momentum.db,
+        enforcing market_cap_usd > $500M and PERPETUAL contracts with isolated thread_id sessions.
+        """
+        from services.coin_universe_service import CoinUniverseService
+        from services.market_service import get_market_service
+
         settings = get_settings()
-        interval = monitor_interval or settings.monitor_interval_seconds
+        interval = monitor_interval or settings.iteration_seconds
+        semaphore = asyncio.Semaphore(settings.per_coin_max_concurrency)
+        universe_service = CoinUniverseService(settings=settings)
         cycles = 0
-        
-        logger.info(f"Starting continuous monitoring (interval={interval}s)")
-        
-        # Initial scan
-        await self.run_hourly_scan()
-        
+
+        logger.info(
+            f"Starting 60s per-coin perpetual monitoring (interval={interval}s, "
+            f"min_market_cap=${settings.min_market_cap_usd:,.0f}, "
+            f"concurrency={settings.per_coin_max_concurrency})"
+        )
+
+        async def _eval_bounded(cand: Any, cycle_num: int) -> None:
+            async with semaphore:
+                try:
+                    await self.run_coin_cycle(cand, iteration=cycle_num)
+                except Exception as exc:
+                    logger.error(f"Per-coin cycle error ({cand.perp_ticker} on {cand.exchange}): {exc}")
+
         while cycles < (max_cycles or float('inf')):
+            cycles += 1
             try:
-                await self.run_monitor_cycle()
-                cycles += 1
+                market_service = await get_market_service()
+                candidates = await universe_service.get_eligible_perpetual_coins(
+                    exchanges=market_service._exchanges
+                )
+                if candidates:
+                    logger.info(
+                        f"Cycle {cycles}: evaluating {len(candidates)} eligible PERPETUAL coins "
+                        f"(>$500M cap)"
+                    )
+                    await asyncio.gather(*[_eval_bounded(c, cycles) for c in candidates])
+                else:
+                    logger.warning(f"Cycle {cycles}: no eligible >$500M perpetual coins found in DBs")
             except Exception as e:
-                logger.error(f"Monitor cycle error: {e}")
-            
+                logger.error(f"Monitor cycle {cycles} error: {e}")
+
             if cycles >= (max_cycles or float('inf')):
                 break
-                
+
             await asyncio.sleep(interval)
-        
+
         logger.info(f"Continuous monitoring stopped after {cycles} cycles")
     
     async def get_current_state(self) -> CoinMonitorState | None:
