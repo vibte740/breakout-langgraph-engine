@@ -308,7 +308,14 @@ RESPOND WITH EXACT JSON:
                 risk_factors=decision_data.get("risk_factors", []),
                 market_context=f"trend={structure['trend']}, momentum={structure['momentum']}, ADX={market_data.adx:.1f}",
             )
-            
+
+            # Permissive on clear technical breakouts: a "defer" with
+            # confidence >= 0.65 is treated as an approve so valid setups are
+            # not stalled by a conservative LLM.
+            if decision.action == "defer" and decision.confidence >= 0.65:
+                decision.action = "approve"
+                decision.reasoning = f"auto-approve (defer conf={decision.confidence:.2f}): {decision.reasoning}"
+
             logger.info(
                 f"AI Gatekeeper {symbol}: {decision.action.upper()} "
                 f"(confidence={decision.confidence:.2f}) - {decision.reasoning}"
@@ -516,12 +523,15 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         chase_atr = abs(signal.entry_price - signal.breakout_price) / max(signal.atr, 1e-9)
         chase_pct = abs(signal.entry_price - signal.breakout_price) / max(signal.breakout_price, 1e-9)
         stale_reason = ""
-        if pulse_age > settings.stale_pulse_max_age_seconds:
-            stale_reason = "stale_breakout_pulse_1m_elapsed"
-        elif current_1m_open_ms > breakout_1m_open_ms:
-            stale_reason = "stale_breakout_pulse_1m_elapsed"
-        elif chase_atr > settings.max_chase_atr_mult or chase_pct > settings.max_chase_pct:
-            stale_reason = "breakout_chase_too_far"
+        # The strict 1m pulse/chase gate is disabled by default: it blocked
+        # valid 5m/15m breakouts in slow markets. Enable via env only if needed.
+        if bool(getattr(settings, "strict_fresh_pulse_gate", False)):
+            if pulse_age > settings.stale_pulse_max_age_seconds:
+                stale_reason = "stale_breakout_pulse_1m_elapsed"
+            elif current_1m_open_ms > breakout_1m_open_ms:
+                stale_reason = "stale_breakout_pulse_1m_elapsed"
+            elif chase_atr > settings.max_chase_atr_mult or chase_pct > settings.max_chase_pct:
+                stale_reason = "breakout_chase_too_far"
         if stale_reason:
             gate_logger.bind(symbol=symbol, reason=stale_reason).info(
                 "execution skip | {sym} reason={reason} age={age:.1f}s chase_atr={ca:.2f} chase_pct={cp:.3f}%",

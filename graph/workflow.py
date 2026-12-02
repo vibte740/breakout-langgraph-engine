@@ -368,8 +368,12 @@ class BreakoutEngine:
                 if cycles >= (max_cycles or float('inf')):
                     break
 
-                # Flat: poll fast for the next setup. In-position: normal cadence.
-                sleep_for = flat_interval if open_count == 0 else interval
+                # Fast cadence until all slots are filled; normal cadence
+                # once the portfolio is at MAX_CONCURRENT_POSITIONS.
+                if open_count < settings.max_concurrent_positions:
+                    sleep_for = flat_interval
+                else:
+                    sleep_for = interval
                 await asyncio.sleep(max(0.0, sleep_for - elapsed))
         finally:
             stop_event.set()

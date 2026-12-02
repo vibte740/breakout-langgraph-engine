@@ -108,7 +108,8 @@ class _FakeMarket:
 
 
 @pytest.mark.asyncio
-async def test_stale_breakout_pulse_is_rejected():
+async def test_stale_pulse_is_allowed_when_strict_gate_disabled():
+    """The old 1m pulse gate is disabled so valid breakouts are not stalled."""
     signal = _signal(detected_at=time.time() - 120)  # >55s stale
     state = _state(signal)
     webhook = SimpleNamespace(send_signal=AsyncMock(return_value={"success": True}))
@@ -120,9 +121,9 @@ async def test_stale_breakout_pulse_is_rejected():
         result = await execute_trade_node(state)
 
     decision = result["trade_decisions"][signal.symbol]
-    assert decision.status == "rejected"
-    assert "stale_breakout_pulse_1m_elapsed" in decision.error
-    webhook.send_signal.assert_not_awaited()
+    assert decision.status == "executed"
+    assert "stale_breakout_pulse_1m_elapsed" not in (decision.error or "")
+    webhook.send_signal.assert_awaited_once()
 
 
 @pytest.mark.asyncio

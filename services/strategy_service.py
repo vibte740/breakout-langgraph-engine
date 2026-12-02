@@ -178,6 +178,8 @@ class StrategyService:
         min_risk_reward: float = 1.5,
         breakout_lookback: int = 20,
         volume_spike_multiplier: float = 2.0,
+        min_candle_body_ratio: float = 0.5,
+        require_candle_body: bool = False,
         tp1_r_mult: float = 1.0,
         tp2_r_mult: float = 1.8,
         tp3_r_mult: float = 2.8,
@@ -204,6 +206,8 @@ class StrategyService:
         self.min_risk_reward = min_risk_reward
         self.breakout_lookback = breakout_lookback
         self.volume_spike_multiplier = volume_spike_multiplier
+        self.min_candle_body_ratio = min_candle_body_ratio
+        self.require_candle_body = require_candle_body
         self.tp1_r_mult = tp1_r_mult
         self.tp2_r_mult = tp2_r_mult
         self.tp3_r_mult = tp3_r_mult
@@ -313,6 +317,34 @@ class StrategyService:
             blended_rr=blended_rr,
         )
 
+    def _candle_body_confirms(self, market_data: MarketData, direction: str) -> tuple[bool, float]:
+        """Require a clean directional body on the latest closed candle.
+
+        Returns ``(ok, body_ratio)``. When no OHLCV is attached (e.g. unit-test
+        paths) the check is skipped so callers can still exercise the strategy.
+        """
+        if not market_data.ohlcv:
+            return True, 0.0
+        if not getattr(self, "require_candle_body", False):
+            return True, 0.0
+        last = market_data.ohlcv[-1]
+        try:
+            high = float(last.high)
+            low = float(last.low)
+            open_px = float(last.open)
+            close_px = float(last.close)
+        except (TypeError, ValueError, AttributeError):
+            return True, 0.0
+        candle_range = high - low
+        body = abs(close_px - open_px)
+        body_ratio = (body / candle_range) if candle_range > 0 else 0.0
+        bullish = close_px > open_px
+        if direction == "long":
+            ok = bullish and body_ratio >= self.min_candle_body_ratio
+        else:
+            ok = (not bullish) and body_ratio >= self.min_candle_body_ratio
+        return ok, body_ratio
+
     def detect_breakout(
         self,
         market_data: MarketData,
@@ -345,6 +377,18 @@ class StrategyService:
 
         if volume_ratio < self.volume_spike_multiplier:
             _mark("volume", required=self.volume_spike_multiplier)
+            return None
+
+        # Confirmed directional impulse: the latest closed candle must have a
+        # clean body on the breakout side (not a doji/wick-only move).
+        if current_price > donchian_high:
+            body_ok, body_ratio = self._candle_body_confirms(market_data, "long")
+        elif current_price < donchian_low:
+            body_ok, body_ratio = self._candle_body_confirms(market_data, "short")
+        else:
+            body_ok, body_ratio = True, 0.0
+        if not body_ok:
+            _mark("weak_candle_body", body_ratio=body_ratio)
             return None
 
         if current_price > donchian_high:
@@ -449,10 +493,30 @@ class StrategyService:
 
         macd_result = self.macd.compute(df, use_current_res=True)
 
+        # Require the same >=1.5x volume surge as the Donchian path.
+        volume_ratio = (
+            market_data.volume_current / market_data.volume_avg_20
+            if market_data.volume_avg_20 > 0
+            else 0.0
+        )
+        if volume_ratio < self.volume_spike_multiplier:
+            if diagnostics is not None:
+                diagnostics.update(
+                    reason="volume",
+                    volume_ratio=volume_ratio,
+                    required=self.volume_spike_multiplier,
+                )
+            return None
+
         # ---- LONG breakout ----
         if macd_result["macd_cross_up"] and (
             macd_result["histA_IsUp"] or macd_result["histB_IsUp"]
         ):
+            body_ok, body_ratio = self._candle_body_confirms(market_data, "long")
+            if not body_ok:
+                if diagnostics is not None:
+                    diagnostics.update(reason="weak_candle_body", body_ratio=body_ratio)
+                return None
             # Build a BreakoutSignal for the long side
             # We reuse the Donchian breakout logic for price level but tag
             # the signal as MACD-sourced so the downstream flow (risk/RR,
@@ -646,6 +710,8 @@ def create_strategy_service(settings) -> StrategyService:
         min_risk_reward=settings.min_risk_reward,
         breakout_lookback=settings.breakout_lookback,
         volume_spike_multiplier=settings.volume_spike_multiplier,
+        min_candle_body_ratio=getattr(settings, "min_candle_body_ratio", 0.35),
+        require_candle_body=getattr(settings, "require_candle_body", False),
         tp1_r_mult=getattr(settings, "tp1_r_mult", 1.0),
         tp2_r_mult=getattr(settings, "tp2_r_mult", 1.8),
         tp3_r_mult=getattr(settings, "tp3_r_mult", 2.8),
