@@ -22,6 +22,7 @@ from services.market_service import MarketService
 from services.position_monitor_service import PositionMonitorService, TrackedPosition
 from services.strategy_service import StrategyService, evaluate_5m_reversal
 from services.telegram_service import TelegramService, split_json_for_telegram
+from services.telegram_dedup_store import TelegramDedupStore
 
 
 class DummyEnum(Enum):
@@ -276,7 +277,10 @@ async def test_position_opened_json_payload_and_telegram_chunking_dedup():
         webhook_result={"status_code": 200, "response": {"position_id": "pos_123"}},
     )
     # Compact alert: one line, exactly five fields, no JSON/metadata/order IDs.
-    tg = TelegramService(settings=Settings(telegram_bot_token="tok", telegram_chat_id="12345"))
+    tg = TelegramService(
+        settings=Settings(telegram_bot_token="tok", telegram_chat_id="12345"),
+        dedup_store=TelegramDedupStore(":memory:"),
+    )
     tg.send_html_messages = AsyncMock(return_value=True)
     assert await tg.send_position_opened(payload) is True
     sent = tg.send_html_messages.await_args.args[0]

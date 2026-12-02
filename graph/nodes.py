@@ -411,6 +411,42 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             )
             continue
 
+        # 1-hour negative-PnL / stop-out standby lockout (persisted in SQLite).
+        try:
+            from services.position_monitor_service import get_position_monitor
+            monitor = get_position_monitor()
+            if (
+                getattr(settings, "enforce_negative_pnl_standby", True)
+                and monitor.is_symbol_in_standby(symbol, now_ts)
+            ):
+                mins = monitor.standby_minutes(symbol, now_ts)
+                standby_reason = (
+                    f"standby_1h_negative_pnl_volatility ({symbol}, remaining={mins}m)"
+                )
+                gate_logger.bind(
+                    symbol=symbol, reason="standby_1h_negative_pnl_volatility"
+                ).info(
+                    "execution skip | {sym} reason=standby_1h_negative_pnl_volatility remaining={mins}m",
+                    sym=symbol, mins=mins,
+                )
+                trade_decisions[symbol] = TradeDecision(
+                    symbol=symbol,
+                    direction=signal.direction,
+                    entry_price=signal.entry_price,
+                    stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit,
+                    risk_reward=signal.risk_reward,
+                    position_size_pct=0.0,
+                    quantity=0.0,
+                    signal=signal,
+                    ai_decision=ai_decision,
+                    status="rejected",
+                    error=standby_reason,
+                )
+                continue
+        except Exception:
+            pass
+
         # Cross-broker global symbol lock: never hold the same symbol on two
         # brokers simultaneously (e.g. JSTUSDT on binance + bybit).
         try:
@@ -733,7 +769,13 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         payload = trade_decision.to_webhook_payload()
         result = await webhook_service.send_signal(payload)
 
-        if result.get("success"):
+        resp_body = result.get("response") if isinstance(result.get("response"), dict) else {}
+        resp_status = str(resp_body.get("status") or "").lower()
+        webhook_skipped = resp_status in {"skipped", "duplicate"} or (
+            bool(resp_body.get("reason")) and resp_status not in {"ok", "partial_brackets"}
+        )
+
+        if result.get("success") and not webhook_skipped:
             trade_decision.status = "executed"
             trade_decision.webhook_response = result
             last_dispatch_ts[symbol] = now_ts
@@ -786,8 +828,10 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             except Exception as mon_err:
                 logger.warning(f"Position monitor registration warning: {mon_err}")
 
-            # Send complete POSITION_OPENED JSON payload to Telegram (non-blocking)
-            # Only when the webhook succeeded / trade executed (skip rejections to avoid spam).
+            # Send the compact POSITION_OPENED alert to Telegram (non-blocking).
+            # Only on a REAL exchange order/fill — never on queued/dry-run acks,
+            # rejections, or skips. The receiver also sends on fill; the shared
+            # persistent dedup key prevents a double alert.
             try:
                 from services.telegram_service import get_telegram_service
                 mode_label = "DEMO" if (settings.demo_only or settings.exchange_sandbox) else "LIVE"
@@ -795,8 +839,18 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     mode=mode_label,
                     webhook_result=result,
                 )
-                tg_svc = await get_telegram_service()
-                if result.get("success"):
+                resp = result.get("response") if isinstance(result.get("response"), dict) else {}
+                execution = resp.get("execution") if isinstance(resp.get("execution"), dict) else {}
+                real_order_id = (
+                    opened_payload.get("order_id")
+                    or resp.get("order_id")
+                    or resp.get("orderId")
+                    or resp.get("entry_order_id")
+                    or execution.get("entry_order_id")
+                )
+                if result.get("success") and real_order_id:
+                    opened_payload["order_id"] = str(real_order_id)
+                    tg_svc = await get_telegram_service()
                     await tg_svc.send_position_opened(opened_payload)
             except Exception as tg_err:
                 logger.warning(f"Telegram POSITION_OPENED alert error (non-blocking): {tg_err}")
@@ -807,9 +861,18 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             )
             active_positions += 1
         else:
-            trade_decision.status = "failed"
-            trade_decision.error = result.get("error", "Webhook failed")
-            logger.error(f"TRADE FAILED [{thread_id}]: {perp_ticker} - {trade_decision.error}")
+            if webhook_skipped:
+                trade_decision.status = "rejected"
+                trade_decision.error = (
+                    resp_body.get("reason") or resp_body.get("detail") or "webhook_skipped"
+                )
+                logger.info(
+                    f"EXECUTION SKIP [{thread_id}]: {perp_ticker} - {trade_decision.error}"
+                )
+            else:
+                trade_decision.status = "failed"
+                trade_decision.error = result.get("error", "Webhook failed")
+                logger.error(f"TRADE FAILED [{thread_id}]: {perp_ticker} - {trade_decision.error}")
 
         trade_decisions[symbol] = trade_decision
         execution_results[symbol] = result

@@ -113,6 +113,11 @@ class Settings(BaseSettings):
     protect_missing_tp_sl: bool = Field(default=True, description="Attach missing exchange-side TP/SL legs to live positions")
     cross_broker_symbol_lock_enabled: bool = Field(default=True, description="Never hold the same symbol on two brokers at once")
 
+    # Negative-PnL volatility standby (leave losers to the exchange SL)
+    enforce_negative_pnl_standby: bool = Field(default=True, description="Block new entries on negative-PnL / stopped-out symbols")
+    negative_pnl_standby_seconds: int = Field(default=3600, description="Per-symbol standby lockout after negative PnL/SL (1 hour)")
+    symbol_standby_db: str = Field(default="", description="SQLite path for persistent symbol standby (defaults next to trade.db)")
+
     # Full-market live discovery (every universe_refresh_seconds)
     enable_live_market_discovery: bool = Field(default=True, description="Merge live exchange perpetual tickers beyond local DBs")
     min_live_quote_volume_usd: float = Field(default=50_000_000.0, description="Min 24h quote volume for live-only discovery ($50M)")
@@ -193,6 +198,7 @@ class Settings(BaseSettings):
     # Telegram & Database Paths
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
+    telegram_dedup_db: str = Field(default="", description="SQLite path for persistent Telegram alert dedup")
     trade_db_path: str = Field(default="/data/trade.db")
     scanner_db_path: str = Field(default="/scanner_data/momentum.db")
 

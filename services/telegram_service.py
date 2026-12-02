@@ -10,6 +10,7 @@ import httpx
 
 from config.settings import get_settings
 from models.state import serialize_position_json
+from services.telegram_dedup_store import TelegramDedupStore, resolve_dedup_db
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +70,23 @@ def split_json_for_telegram(header_html: str, json_str: str, max_len: int = TELE
 class TelegramService:
     """Dispatches complete POSITION_OPENED JSON alerts and 5m reversal notifications to Telegram."""
 
-    def __init__(self, settings=None, max_dedup_keys: int = 1000):
+    def __init__(
+        self,
+        settings=None,
+        max_dedup_keys: int = 1000,
+        dedup_store: TelegramDedupStore | None = None,
+    ):
         self.settings = settings or get_settings()
         self._client: httpx.AsyncClient | None = None
         self._sent_keys: OrderedDict[str, bool] = OrderedDict()
         self._max_dedup_keys = max_dedup_keys
+        self._dedup_store: TelegramDedupStore | None = dedup_store
+
+    def get_dedup_store(self) -> TelegramDedupStore:
+        """Return the persistent dedup store (lazily created on first send)."""
+        if self._dedup_store is None:
+            self._dedup_store = TelegramDedupStore(resolve_dedup_db(self.settings))
+        return self._dedup_store
 
     def _chat_ids(self) -> list[str]:
         raw = str(self.settings.telegram_chat_id or "").strip()
@@ -90,21 +103,19 @@ class TelegramService:
             self._client = None
 
     def _dedup_key(self, payload: dict[str, Any]) -> str:
-        oid = payload.get("order_id")
-        if oid:
-            return f"order:{oid}"
-        return (
-            f"pos:{payload.get('exchange')}:{payload.get('symbol')}:"
-            f"{payload.get('side')}:{payload.get('timestamp_utc')}"
-        )
+        """Stable position-epoch key (never uses the per-cycle timestamp)."""
+        return TelegramDedupStore.position_key(payload)
 
-    def _mark_if_new(self, key: str) -> bool:
+    def _already_sent(self, key: str) -> bool:
         if key in self._sent_keys:
-            return False
+            return True
+        return self.get_dedup_store().was_sent(key)
+
+    def _mark_sent(self, key: str) -> None:
         self._sent_keys[key] = True
         while len(self._sent_keys) > self._max_dedup_keys:
             self._sent_keys.popitem(last=False)
-        return True
+        self.get_dedup_store().mark_sent(key)
 
     async def send_html_messages(self, messages: list[str]) -> bool:
         """Send one or more HTML messages to all configured Telegram chat IDs (non-throwing)."""
@@ -146,7 +157,7 @@ class TelegramService:
         """
         try:
             key = self._dedup_key(payload)
-            if not self._mark_if_new(key):
+            if self._already_sent(key):
                 logger.info(f"Skipping duplicate POSITION_OPENED Telegram alert for {key}")
                 return False
 
@@ -177,7 +188,10 @@ class TelegramService:
                 f"{exchange} | {ticker} | {side} | "
                 f"TP: {_fmt(tp)} | SL: {_fmt(sl)}"
             )
-            return await self.send_html_messages([html.escape(compact)])
+            sent = await self.send_html_messages([html.escape(compact)])
+            if sent:
+                self._mark_sent(key)
+            return sent
         except Exception as e:
             logger.warning(f"send_position_opened failed (non-blocking): {e}")
             return False

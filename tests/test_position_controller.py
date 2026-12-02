@@ -104,9 +104,17 @@ def test_build_report_with_positions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cycle_flat_no_entry() -> None:
+async def test_cycle_flat_no_entry(monkeypatch: Any) -> None:
     """When flat, controller attempts new entry; if no signal, report skip."""
     controller = PositionController(interval=5)  # fast interval for testing
+
+    async def fake_get_eligible(*args: Any, **kwargs: Any) -> list:
+        return []
+
+    monkeypatch.setattr(
+        "services.coin_universe_service.CoinUniverseService.get_eligible_perpetual_coins",
+        fake_get_eligible,
+    )
 
     # Ensure we start flat
     get_position_monitor()._positions.clear()
@@ -116,14 +124,19 @@ async def test_cycle_flat_no_entry() -> None:
     assert "mode" in report
     assert "open_positions_count" in report
     assert "new_entry_triggered" in report
-    # In this minimal test the strategy may or may not find a signal;
-    # we just verify the report structure is sound.
 
 
 @pytest.mark.asyncio
-async def test_cycle_with_open_positions_monitor_only() -> None:
+async def test_cycle_with_open_positions_monitor_only(monkeypatch: Any) -> None:
     """When positions exist, controller monitors only; no new entry triggered."""
+    from unittest.mock import AsyncMock
+
     controller = PositionController(interval=5)
+
+    monkeypatch.setattr(
+        "services.position_monitor_service.PositionMonitorService.check_open_positions",
+        AsyncMock(return_value=[]),
+    )
 
     # Seed one tracked position
     pos = _make_tracked_pos("ETH/USDT:USDT", "short")
@@ -135,6 +148,8 @@ async def test_cycle_with_open_positions_monitor_only() -> None:
     assert report["entry_reason"] == "positions_exist_monitor_only"
     # Report should include position details
     assert len(report["open_positions_details"]) >= 1
+
+    get_position_monitor()._positions.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -162,13 +177,16 @@ async def test_attempt_new_entry_with_signal(monkeypatch: Any) -> None:
     """_attempt_new_entry returns a BreakoutSignal when strategy produces one."""
     controller = PositionController(interval=5)
 
-    # StrategyService with very low RR threshold should generate signals
-    # from the test data we set up earlier.
-    # We can't fully instantiate without a real exchange, so we just verify
-    # the method runs and returns the expected types.
+    async def fake_get_eligible(*args: Any, **kwargs: Any) -> list:
+        return []
+
+    monkeypatch.setattr(
+        "services.coin_universe_service.CoinUniverseService.get_eligible_perpetual_coins",
+        fake_get_eligible,
+    )
+
     signal, reason = await controller._attempt_new_entry()
-    # If no real market data is available, this will return (None, <reason>).
-    # That's fine – we just verify types.
+    # No live candidates in this hermetic test; verify the return contract.
     assert signal is None or isinstance(signal, BreakoutSignal)
     assert isinstance(reason, str)
 
@@ -183,6 +201,14 @@ async def test_run_continuous_flat_stops_after_one_cycle(monkeypatch: Any) -> No
     """run_continuous exits after max_cycles=1 when the flat path is taken."""
     controller = PositionController(interval=0.01, strategy=StrategyService(min_risk_reward=1.0))
 
+    async def fake_get_eligible(*args: Any, **kwargs: Any) -> list:
+        return []
+
+    monkeypatch.setattr(
+        "services.coin_universe_service.CoinUniverseService.get_eligible_perpetual_coins",
+        fake_get_eligible,
+    )
+
     # Ensure flat start
     get_position_monitor()._positions.clear()
 
@@ -194,7 +220,14 @@ async def test_run_continuous_flat_stops_after_one_cycle(monkeypatch: Any) -> No
 @pytest.mark.asyncio
 async def test_run_continuous_with_open_positions(monkeypatch: Any) -> None:
     """run_continuous monitors existing positions and respects max_cycles."""
+    from unittest.mock import AsyncMock
+
     controller = PositionController(interval=0.01, strategy=StrategyService(min_risk_reward=1.0))
+
+    monkeypatch.setattr(
+        "services.position_monitor_service.PositionMonitorService.check_open_positions",
+        AsyncMock(return_value=[]),
+    )
 
     # Seed a position so the controller takes the monitor-only path
     pos = _make_tracked_pos("BTC/USDT:USDT", "long")
@@ -203,6 +236,8 @@ async def test_run_continuous_with_open_positions(monkeypatch: Any) -> None:
     # Run for exactly 2 cycles then stop (no monkeypatch needed; interval is 0.01s so cycles finish quickly)
     await controller.run_continuous(max_cycles=2)
     # Should complete without error
+
+    get_position_monitor()._positions.clear()
 
 
 # ---------------------------------------------------------------------------

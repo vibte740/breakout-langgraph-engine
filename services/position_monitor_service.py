@@ -10,6 +10,11 @@ from typing import Any
 from config.settings import get_settings
 from services.profit_floor_store import ProfitFloorStore, resolve_profit_floor_db
 from services.strategy_service import evaluate_5m_reversal
+from services.symbol_standby_store import (
+    DEFAULT_STANDBY_SECONDS,
+    SymbolStandbyStore,
+    resolve_standby_db,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +73,7 @@ class TrackedPosition:
     leverage: float = 1.0
     live_confirmed: bool = False
     last_seen_ts: float = 0.0
+    last_pnl_usdt: float = 0.0
 
 
 class PositionMonitorService:
@@ -79,7 +85,12 @@ class PositionMonitorService:
     - Moves SL to fee-buffered breakeven once TP1 hits, and tightens trailing SL if 5m weakens.
     """
 
-    def __init__(self, settings=None, store: ProfitFloorStore | None = None):
+    def __init__(
+        self,
+        settings=None,
+        store: ProfitFloorStore | None = None,
+        standby_store: SymbolStandbyStore | None = None,
+    ):
         self.settings = settings or get_settings()
         self._positions: dict[str, TrackedPosition] = {}
         # symbol -> epoch seconds until which re-entry is blocked after a
@@ -88,6 +99,7 @@ class PositionMonitorService:
         # Positions currently being flattened (prevents duplicate close orders).
         self._closing: set[str] = set()
         self._profit_store: ProfitFloorStore | None = store
+        self._standby_store: SymbolStandbyStore | None = standby_store
 
     # ------------------------------------------------------------------
     # Persistence + cross-broker helpers
@@ -98,6 +110,44 @@ class PositionMonitorService:
         if self._profit_store is None:
             self._profit_store = ProfitFloorStore(resolve_profit_floor_db(self.settings))
         return self._profit_store
+
+    def get_standby_store(self) -> SymbolStandbyStore:
+        """Return the lazily-created persistent 1-hour standby store."""
+        if self._standby_store is None:
+            ttl = int(getattr(self.settings, "negative_pnl_standby_seconds", DEFAULT_STANDBY_SECONDS) or DEFAULT_STANDBY_SECONDS)
+            self._standby_store = SymbolStandbyStore(
+                resolve_standby_db(self.settings), ttl_seconds=ttl
+            )
+        return self._standby_store
+
+    def set_symbol_standby(
+        self,
+        symbol: str,
+        *,
+        reason: str = "negative_pnl_volatility",
+        now_ts: float | None = None,
+    ) -> float:
+        """Arm a 1-hour standby lockout for *symbol* across all broker formats."""
+        if not bool(getattr(self.settings, "enforce_negative_pnl_standby", True)):
+            return 0.0
+        ttl = int(getattr(self.settings, "negative_pnl_standby_seconds", DEFAULT_STANDBY_SECONDS) or DEFAULT_STANDBY_SECONDS)
+        expires = self.get_standby_store().set(
+            symbol, seconds=ttl, reason=reason, now=now_ts
+        )
+        logger.info(
+            f"STANDBY_1H | {_normalize_symbol(symbol)} | reason={reason} | "
+            f"expires_in={ttl}s"
+        )
+        return expires
+
+    def is_symbol_in_standby(self, symbol: str, now_ts: float | None = None) -> bool:
+        return self.get_standby_store().is_active(symbol, now_ts)
+
+    def remaining_standby(self, symbol: str, now_ts: float | None = None) -> float:
+        return self.get_standby_store().remaining(symbol, now_ts)
+
+    def standby_minutes(self, symbol: str, now_ts: float | None = None) -> int:
+        return self.get_standby_store().remaining_minutes(symbol, now_ts)
 
     @staticmethod
     def normalize_symbol(symbol: str) -> str:
@@ -161,6 +211,23 @@ class PositionMonitorService:
         now = now_ts if now_ts is not None else time.time()
         if cooldown > 0:
             self._cooldown_until[_normalize_symbol(pos.perp_ticker or pos.symbol)] = now + cooldown
+
+        # Any realized loss / stop-out / negative-PnL disappearance arms the
+        # 1-hour standby so the same volatile symbol is not re-entered.
+        reason_lower = str(reason or "").lower()
+        is_loss_exit = (
+            "sl_hit" in reason_lower
+            or "breakeven_stop" in reason_lower
+            or "vanished_on_exchange" in reason_lower
+            or float(pos.last_pnl_usdt or 0.0) < 0
+        )
+        if is_loss_exit and "profit_floor" not in reason_lower:
+            self.set_symbol_standby(
+                pos.perp_ticker or pos.symbol,
+                reason=f"exit:{reason}",
+                now_ts=now,
+            )
+
         logger.info(
             f"Local state purged [{key}] reason={reason}; "
             f"symbol cooldown={cooldown:.0f}s (other symbols unaffected)"
@@ -230,6 +297,15 @@ class PositionMonitorService:
                 if pos.peak_pnl_usdt >= profit_floor:
                     pos.profit_floor_armed = True
                 self._persist_peak(pos)
+                pos.last_pnl_usdt = current_pnl
+                if current_pnl < 0:
+                    # Negative unrealized PnL: arm the 1-hour standby and leave
+                    # the losing position to the exchange-side SL.
+                    self.set_symbol_standby(
+                        pos.perp_ticker or pos.symbol,
+                        reason="negative_unrealized_pnl",
+                        now_ts=now,
+                    )
                 if pos.profit_floor_armed and current_pnl < profit_floor:
                     if key in self._closing:
                         continue
@@ -263,6 +339,11 @@ class PositionMonitorService:
                         f"PROFIT_FLOOR_CLOSE | {pos.exchange.upper()} | {pos.perp_ticker or pos.symbol} | "
                         f"Peak=${pos.peak_pnl_usdt:.2f} -> Current=${current_pnl:.2f}"
                     )
+                    continue
+
+                # Rule: never close/modify/churn a losing position that has not
+                # reached the $0.80 floor. The exchange-side SL handles risk.
+                if not pos.profit_floor_armed and current_pnl < 0:
                     continue
 
                 # 1. Check full SL or TP3 completion
@@ -483,6 +564,20 @@ class PositionMonitorService:
                 pos.live_confirmed = True
                 pos.last_seen_ts = now
 
+            # Track live unrealized PnL for the negative-PnL standby rule.
+            mark = float(lp.get("mark_price") or entry or 0.0)
+            if "unrealized_pnl" in lp and lp.get("unrealized_pnl") is not None:
+                live_pnl = float(lp.get("unrealized_pnl") or 0.0)
+            else:
+                live_pnl = (mark - entry) * qty if side == "long" else (entry - mark) * qty
+            pos.last_pnl_usdt = live_pnl
+            if live_pnl < 0:
+                self.set_symbol_standby(
+                    pos.perp_ticker or symbol,
+                    reason="negative_unrealized_pnl",
+                    now_ts=now,
+                )
+
             if protect:
                 try:
                     if await self._ensure_protective_orders(market_service, lp, pos):
@@ -642,6 +737,15 @@ class PositionMonitorService:
                 pos.peak_pnl_usdt = peak
                 pos.profit_floor_armed = armed
                 pos.last_seen_ts = now
+                pos.last_pnl_usdt = current_pnl
+            if current_pnl < 0:
+                # Negative unrealized PnL: arm the 1-hour standby. Never close
+                # an unarmed loser here — the exchange SL owns the risk.
+                self.set_symbol_standby(
+                    lp.get("perp_ticker") or symbol,
+                    reason="negative_unrealized_pnl",
+                    now_ts=now,
+                )
 
             if not (armed and current_pnl < floor):
                 continue

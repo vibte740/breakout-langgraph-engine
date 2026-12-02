@@ -33,7 +33,10 @@ MODE_CHOICES = ("DEMO", "LIVE", "MONITOR")
 
 def _mode_label() -> str:
     """Return the current mode from settings, defaulting to MONITOR."""
-    return get_settings().mode if get_settings().mode in MODE_CHOICES else "MONITOR"
+    from config import settings as settings_module
+
+    mode = settings_module.get_settings().mode
+    return mode if mode in MODE_CHOICES else "MONITOR"
 
 
 def _build_report(
