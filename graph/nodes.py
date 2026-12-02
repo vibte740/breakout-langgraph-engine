@@ -576,6 +576,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 logger.warning(f"Position monitor registration warning: {mon_err}")
 
             # Send complete POSITION_OPENED JSON payload to Telegram (non-blocking)
+            # Only when the webhook succeeded / trade executed (skip rejections to avoid spam).
             try:
                 from services.telegram_service import get_telegram_service
                 mode_label = "DEMO" if (settings.demo_only or settings.exchange_sandbox) else "LIVE"
@@ -584,7 +585,8 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     webhook_result=result,
                 )
                 tg_svc = await get_telegram_service()
-                await tg_svc.send_position_opened(opened_payload)
+                if result.get("success"):
+                    await tg_svc.send_position_opened(opened_payload)
             except Exception as tg_err:
                 logger.warning(f"Telegram POSITION_OPENED alert error (non-blocking): {tg_err}")
 
