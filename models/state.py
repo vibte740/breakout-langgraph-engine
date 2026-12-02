@@ -24,6 +24,7 @@ class MarketData(BaseModel):
     timeframe: str
     ohlcv: list[OHLCV]
     current_price: float
+    closed_candle_close: float = 0.0
     atr: float
     atr_pct: float
     volume_avg_20: float
@@ -69,6 +70,17 @@ class BreakoutSignal(BaseModel):
     # a newer 1m candle has opened (or age > STALE_PULSE_MAX_AGE_SECONDS).
     breakout_detected_at: float = Field(default_factory=time.time)
     breakout_1m_open_ms: int = 0
+    # Closed 5m breakout candle metadata. The entry must occur in the first
+    # 30 seconds of the bar immediately after this candle closes, and price must
+    # not have chased more than 0.25 * ATR(5m) away from breakout_candle_close.
+    breakout_candle_open: float = 0.0
+    breakout_candle_close: float = 0.0
+    breakout_candle_high: float = 0.0
+    breakout_candle_low: float = 0.0
+    breakout_candle_range: float = 0.0
+    breakout_candle_volume: float = 0.0
+    breakout_candle_wick_ratio: float = 0.0
+    breakout_candle_close_ts: int = 0  # epoch milliseconds of the 5m bar close
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
     @field_validator("risk_reward")
@@ -162,6 +174,11 @@ class TradeDecision(BaseModel):
             "risk_reward": self.risk_reward,
             "strategy": "breakout_langgraph_5m",
             "origin": "lg",
+            "timeframe": "5m",
+            "breakout_level": self.signal.breakout_price,
+            "breakout_candle_close": self.signal.breakout_candle_close,
+            "breakout_candle_close_ts": self.signal.breakout_candle_close_ts,
+            "breakout_candle_range": self.signal.breakout_candle_range,
             "timestamp": self.timestamp.isoformat(),
             "metadata": {
                 "breakout_strength": self.signal.breakout_strength,

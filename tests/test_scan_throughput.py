@@ -57,6 +57,8 @@ def _signal(symbol: str, direction: str = "long") -> BreakoutSignal:
         donchian_high=60_000.0,
         donchian_low=59_000.0,
         confirmed=True,
+        breakout_candle_close=60_100.0,
+        breakout_candle_close_ts=int(time.time() * 1000),
     )
 
 

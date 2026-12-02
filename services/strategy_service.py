@@ -199,6 +199,9 @@ class StrategyService:
         macd_slow_length: int = 26,
         macd_signal_length: int = 9,
         macd_source: str = "close",
+        exhaustion_atr_mult: float = 2.2,
+        max_breakout_wick_ratio: float = 0.35,
+        min_breakout_volume_multiplier: float = 1.6,
     ):
         self.atr_period = atr_period
         self.atr_multiplier_sl = atr_multiplier_sl
@@ -223,6 +226,13 @@ class StrategyService:
         self.taker_fee_rate = taker_fee_rate
         self.slippage_buffer_pct = slippage_buffer_pct
         self.min_tp_fee_mult = min_tp_fee_mult
+        self.exhaustion_atr_mult = float(exhaustion_atr_mult)
+        self.max_breakout_wick_ratio = float(max_breakout_wick_ratio)
+        self.min_breakout_volume_multiplier = float(min_breakout_volume_multiplier)
+        # The closed-candle rule requires at least a 1.6x 20-bar volume surge.
+        self.volume_spike_multiplier = max(
+            float(volume_spike_multiplier), self.min_breakout_volume_multiplier
+        )
         self.macd = CMacDUltMTF(
             fast_length=macd_fast_length,
             slow_length=macd_slow_length,
@@ -345,33 +355,86 @@ class StrategyService:
             ok = (not bullish) and body_ratio >= self.min_candle_body_ratio
         return ok, body_ratio
 
+    @staticmethod
+    def _last_closed_candle(market_data: MarketData) -> dict[str, float] | None:
+        """Return the just-closed 5m candle's OHLCV/close-time metadata."""
+        if not market_data.ohlcv:
+            return None
+        last = market_data.ohlcv[-1]
+        try:
+            open_px = float(last.open)
+            high = float(last.high)
+            low = float(last.low)
+            close_px = float(last.close)
+            volume = float(last.volume)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        candle_range = high - low
+        if candle_range <= 0 or close_px <= 0:
+            return None
+        open_ts = int(getattr(last, "timestamp", 0) or 0)
+        # CCXT candle timestamps are bar-open times; the 5m bar closes 300s later.
+        close_ts = (open_ts + 300_000) if open_ts > 0 else 0
+        return {
+            "open": open_px,
+            "high": high,
+            "low": low,
+            "close": close_px,
+            "volume": volume,
+            "range": candle_range,
+            "close_ts": float(close_ts),
+            "upper_wick": high - max(open_px, close_px),
+            "lower_wick": min(open_px, close_px) - low,
+        }
+
+    @staticmethod
+    def _apply_candle_metadata(signal: BreakoutSignal, candle: dict[str, float] | None, direction: str) -> None:
+        if not candle:
+            return
+        signal.breakout_candle_open = float(candle["open"])
+        signal.breakout_candle_close = float(candle["close"])
+        signal.breakout_candle_high = float(candle["high"])
+        signal.breakout_candle_low = float(candle["low"])
+        signal.breakout_candle_range = float(candle["range"])
+        signal.breakout_candle_volume = float(candle["volume"])
+        wick = float(candle["upper_wick"] if direction == "long" else candle["lower_wick"])
+        signal.breakout_candle_wick_ratio = wick / float(candle["range"])
+        signal.breakout_candle_close_ts = int(candle["close_ts"])
+
     def detect_breakout(
         self,
         market_data: MarketData,
         diagnostics: dict[str, Any] | None = None,
     ) -> BreakoutSignal | None:
         """
-        Detect 5m Donchian channel breakout with volume confirmation and 5m multi-tier TPs.
+        Detect a strict closed-5m-candle Donchian breakout.
 
-        `diagnostics` is filled with the skip reason so callers can log why a
-        candidate did not pass without re-computing the filters.
+        The just-closed candle must:
+          - close cleanly beyond the prior Donchian level,
+          - have a directional body with a small rejection wick (<= 35% of range),
+          - print >= 1.6x the 20-bar average volume,
+          - not be an exhausted blow-off/capitulation candle (> 2.2 * ATR).
+        Live price must still be beyond the breakout level (no re-entry/bounce).
         """
         current_price = market_data.current_price
         donchian_high = market_data.donchian_high
         donchian_low = market_data.donchian_low
+        atr = market_data.atr
+        atr_pct = market_data.atr_pct
+        candle = self._last_closed_candle(market_data)
+        ref_price = float(candle["close"]) if candle else float(current_price)
         volume_ratio = (
-            market_data.volume_current / market_data.volume_avg_20
+            (float(candle["volume"]) if candle else market_data.volume_current)
+            / market_data.volume_avg_20
             if market_data.volume_avg_20 > 0
             else 0.0
         )
-        atr = market_data.atr
-        atr_pct = market_data.atr_pct
 
         def _mark(reason: str, **extra: Any) -> None:
             if diagnostics is not None:
                 diagnostics.update(reason=reason, volume_ratio=volume_ratio, **extra)
 
-        if current_price <= donchian_high and current_price >= donchian_low:
+        if ref_price <= donchian_high and ref_price >= donchian_low:
             _mark("no_breakout")
             return None
 
@@ -379,84 +442,107 @@ class StrategyService:
             _mark("volume", required=self.volume_spike_multiplier)
             return None
 
-        # Confirmed directional impulse: the latest closed candle must have a
-        # clean body on the breakout side (not a doji/wick-only move).
-        if current_price > donchian_high:
-            body_ok, body_ratio = self._candle_body_confirms(market_data, "long")
-        elif current_price < donchian_low:
-            body_ok, body_ratio = self._candle_body_confirms(market_data, "short")
-        else:
-            body_ok, body_ratio = True, 0.0
-        if not body_ok:
-            _mark("weak_candle_body", body_ratio=body_ratio)
+        # Exhausted blow-off / capitulation candle: the move has already spent itself.
+        if candle and atr > 0 and float(candle["range"]) > self.exhaustion_atr_mult * atr:
+            _mark(
+                "exhausted_5m_candle",
+                candle_range=float(candle["range"]),
+                range_atr=float(candle["range"]) / atr,
+                max_atr=self.exhaustion_atr_mult,
+            )
             return None
 
-        if current_price > donchian_high:
-            breakout_strength = (current_price - donchian_high) / atr if atr > 0 else 0.0
-            tiers = self.calculate_5m_sl_tp_tiers(
-                entry_price=current_price,
-                direction="long",
-                atr_5m=atr,
-                swing_low_5m=market_data.swing_low_5m or donchian_low,
-                swing_high_5m=market_data.swing_high_5m or donchian_high,
-            )
-            if tiers.blended_rr >= self.min_risk_reward:
-                _mark("signal", direction="long", breakout_strength=breakout_strength)
-                return BreakoutSignal(
-                    symbol=market_data.symbol,
-                    direction="long",
-                    entry_price=current_price,
-                    breakout_price=donchian_high,
-                    breakout_strength=breakout_strength,
-                    volume_ratio=volume_ratio,
-                    atr=atr,
-                    atr_pct=atr_pct,
-                    stop_loss=tiers.stop_loss,
-                    take_profit=tiers.tp1,
-                    take_profit_1=tiers.tp1,
-                    take_profit_2=tiers.tp2,
-                    take_profit_3=tiers.tp3,
-                    breakeven_price=tiers.breakeven_price,
-                    risk_reward=tiers.blended_rr,
-                    donchian_high=donchian_high,
-                    donchian_low=donchian_low,
-                    confirmed=False,
-                )
-            _mark("risk_reward", direction="long", blended_rr=tiers.blended_rr)
+        direction: str | None = None
+        if ref_price > donchian_high:
+            direction = "long"
+        elif ref_price < donchian_low:
+            direction = "short"
 
-        elif current_price < donchian_low:
-            breakout_strength = (donchian_low - current_price) / atr if atr > 0 else 0.0
-            tiers = self.calculate_5m_sl_tp_tiers(
-                entry_price=current_price,
-                direction="short",
-                atr_5m=atr,
-                swing_low_5m=market_data.swing_low_5m or donchian_low,
-                swing_high_5m=market_data.swing_high_5m or donchian_high,
-            )
-            if tiers.blended_rr >= self.min_risk_reward:
-                return BreakoutSignal(
-                    symbol=market_data.symbol,
-                    direction="short",
-                    entry_price=current_price,
-                    breakout_price=donchian_low,
-                    breakout_strength=breakout_strength,
-                    volume_ratio=volume_ratio,
-                    atr=atr,
-                    atr_pct=atr_pct,
-                    stop_loss=tiers.stop_loss,
-                    take_profit=tiers.tp1,
-                    take_profit_1=tiers.tp1,
-                    take_profit_2=tiers.tp2,
-                    take_profit_3=tiers.tp3,
-                    breakeven_price=tiers.breakeven_price,
-                    risk_reward=tiers.blended_rr,
-                    donchian_high=donchian_high,
-                    donchian_low=donchian_low,
-                    confirmed=False,
-                )
-            _mark("risk_reward", direction="short", blended_rr=tiers.blended_rr)
+        if direction == "long":
+            if candle:
+                wick_ratio = float(candle["upper_wick"]) / float(candle["range"])
+                if not (float(candle["close"]) > float(candle["open"])):
+                    _mark("weak_candle_body", body="not_bullish", wick_ratio=wick_ratio)
+                    return None
+                if wick_ratio > self.max_breakout_wick_ratio:
+                    _mark(
+                        "excessive_rejection_wick",
+                        wick_ratio=wick_ratio,
+                        max_wick=self.max_breakout_wick_ratio,
+                    )
+                    return None
+            else:
+                body_ok, body_ratio = self._candle_body_confirms(market_data, "long")
+                if not body_ok:
+                    _mark("weak_candle_body", body_ratio=body_ratio)
+                    return None
+        elif direction == "short":
+            if candle:
+                wick_ratio = float(candle["lower_wick"]) / float(candle["range"])
+                if not (float(candle["close"]) < float(candle["open"])):
+                    _mark("weak_candle_body", body="not_bearish", wick_ratio=wick_ratio)
+                    return None
+                if wick_ratio > self.max_breakout_wick_ratio:
+                    _mark(
+                        "excessive_rejection_wick",
+                        wick_ratio=wick_ratio,
+                        max_wick=self.max_breakout_wick_ratio,
+                    )
+                    return None
+            else:
+                body_ok, body_ratio = self._candle_body_confirms(market_data, "short")
+                if not body_ok:
+                    _mark("weak_candle_body", body_ratio=body_ratio)
+                    return None
 
-        return None
+        # No late entries after price has bounced back inside the channel.
+        if direction == "long" and current_price <= donchian_high:
+            _mark("price_reentered_channel", ref_price=ref_price, live_price=current_price)
+            return None
+        if direction == "short" and current_price >= donchian_low:
+            _mark("price_reentered_channel", ref_price=ref_price, live_price=current_price)
+            return None
+
+        if direction == "long":
+            breakout_strength = (ref_price - donchian_high) / atr if atr > 0 else 0.0
+        else:
+            breakout_strength = (donchian_low - ref_price) / atr if atr > 0 else 0.0
+
+        entry_price = float(current_price)
+        tiers = self.calculate_5m_sl_tp_tiers(
+            entry_price=entry_price,
+            direction=direction,
+            atr_5m=atr,
+            swing_low_5m=market_data.swing_low_5m or donchian_low,
+            swing_high_5m=market_data.swing_high_5m or donchian_high,
+        )
+        if tiers.blended_rr < self.min_risk_reward:
+            _mark("risk_reward", direction=direction, blended_rr=tiers.blended_rr)
+            return None
+
+        signal = BreakoutSignal(
+            symbol=market_data.symbol,
+            direction=direction,
+            entry_price=entry_price,
+            breakout_price=donchian_high if direction == "long" else donchian_low,
+            breakout_strength=breakout_strength,
+            volume_ratio=volume_ratio,
+            atr=atr,
+            atr_pct=atr_pct,
+            stop_loss=tiers.stop_loss,
+            take_profit=tiers.tp1,
+            take_profit_1=tiers.tp1,
+            take_profit_2=tiers.tp2,
+            take_profit_3=tiers.tp3,
+            breakeven_price=tiers.breakeven_price,
+            risk_reward=tiers.blended_rr,
+            donchian_high=donchian_high,
+            donchian_low=donchian_low,
+            confirmed=False,
+        )
+        self._apply_candle_metadata(signal, candle, direction)
+        _mark("signal", direction=direction, breakout_strength=breakout_strength)
+        return signal
 
     def detect_macd_breakout(
         self,
@@ -727,4 +813,7 @@ def create_strategy_service(settings) -> StrategyService:
         taker_fee_rate=getattr(settings, "taker_fee_rate", 0.00055),
         slippage_buffer_pct=getattr(settings, "slippage_buffer_pct", 0.0005),
         min_tp_fee_mult=getattr(settings, "min_tp_fee_mult", 2.5),
+        exhaustion_atr_mult=getattr(settings, "exhaustion_atr_mult", 2.2),
+        max_breakout_wick_ratio=getattr(settings, "max_breakout_wick_ratio", 0.35),
+        min_breakout_volume_multiplier=getattr(settings, "min_breakout_volume_multiplier", 1.6),
     )

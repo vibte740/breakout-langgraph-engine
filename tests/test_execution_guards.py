@@ -55,6 +55,8 @@ def _signal(*, entry: float = 60_050.0, detected_at: float, sl: float = 59_800.0
         donchian_low=59_000.0,
         confirmed=True,
         breakout_detected_at=detected_at,
+        breakout_candle_close=entry,
+        breakout_candle_close_ts=int(time.time() * 1000),
     )
 
 

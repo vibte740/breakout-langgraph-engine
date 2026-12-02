@@ -87,8 +87,18 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
             market_data_dict[symbol] = None
             continue
         
-        # Build MarketData object
-        current_price = primary_df["close"].iloc[-1]
+        # Build MarketData object. Indicators/breakout structure use the
+        # just-closed candle above, but current_price stays live (the forming
+        # candle's latest close) so the entry gate can reject a chase/bounce.
+        closed_close = float(primary_df["close"].iloc[-1])
+        current_price = closed_close
+        if primary_ohlcv:
+            try:
+                live_px = float(primary_ohlcv[-1][4])
+                if live_px > 0:
+                    current_price = live_px
+            except (IndexError, TypeError, ValueError):
+                pass
         
         ohlcv_list = [
             OHLCV(
@@ -107,6 +117,7 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
             timeframe=settings.primary_timeframe,
             ohlcv=ohlcv_list,
             current_price=float(current_price),
+            closed_candle_close=float(closed_close),
             **indicators,
         )
         
@@ -145,12 +156,24 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
         diagnostics: dict[str, Any] = {}
         signal = strategy_service.detect_breakout(market_data, diagnostics=diagnostics)
         
-        # --- Step 2: If no Donchian breakout, try CM_MacD_Ult_MTF ---
-        if not signal:
+        # --- Step 2: Optional MACD fallback (off by default). Any fallback
+        # signal still has to carry the same closed-5m candle metadata and pass
+        # the downstream 30s impulse gate. ---
+        if not signal and getattr(settings, "enable_macd_fallback", False):
             macd_diags: dict[str, Any] = {}
             macd_signal = strategy_service.detect_macd_breakout(market_data, diagnostics=macd_diags)
             if macd_signal:
-                # Log why Donchian didn't pass but MACD did
+                candle = strategy_service._last_closed_candle(market_data)
+                strategy_service._apply_candle_metadata(
+                    macd_signal, candle, macd_signal.direction
+                )
+                if macd_signal.breakout_candle_close_ts <= 0:
+                    macd_signal = None
+                    gate_logger.bind(symbol=symbol, reason="missing_5m_close_ts").info(
+                        "entry skip | {sym} reason=missing_5m_close_ts source=macd",
+                        sym=symbol,
+                    )
+            if macd_signal:
                 gate_logger.bind(symbol=symbol, reason="macd_fallback").info(
                     "macd fallback | {sym} reason={reason} macd={macd:.3f} signal={signal:.3f} hist={hist:.3f}",
                     sym=symbol, reason=macd_diags.get("reason", "none"),
@@ -159,20 +182,13 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                     hist=macd_diags.get("hist", 0.0),
                 )
                 signal = macd_signal
-            else:
-                # Combine reasons for transparent logging
-                skip_reason = diagnostics.get("reason", "no_breakout")
-                macd_skip = macd_diags.get("reason", "")
-                if macd_skip:
-                    gate_logger.bind(symbol=symbol, reason="macd_skip").debug(
-                        "macd skip | {sym} donchian_reason={don} macd_reason={macd}",
-                        sym=symbol, don=skip_reason, macd=macd_skip,
-                    )
-                else:
-                    gate_logger.bind(symbol=symbol, reason=skip_reason).debug(
-                        "entry skip | {sym} reason={reason} vol={vol:.2f}x",
-                        sym=symbol, reason=skip_reason, vol=diagnostics.get("volume_ratio", 0.0),
-                    )
+        if not signal:
+            # Combine reasons for transparent logging
+            skip_reason = diagnostics.get("reason", "no_breakout")
+            gate_logger.bind(symbol=symbol, reason=skip_reason).debug(
+                "entry skip | {sym} reason={reason} vol={vol:.2f}x",
+                sym=symbol, reason=skip_reason, vol=diagnostics.get("volume_ratio", 0.0),
+            )
         
         if signal:
             # Confirm on higher timeframe
@@ -203,6 +219,22 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                     )
                     signal = None
             if signal is None:
+                breakout_signals[symbol] = None
+                continue
+
+            # Drop stale/chased signals before the AI gatekeeper so we never
+            # spend an LLM call on an entry that cannot be executed.
+            gate_ok, gate_reason, gate_details = evaluate_5m_impulse_gate(
+                signal, market_data
+            )
+            if not gate_ok:
+                gate_logger.bind(symbol=symbol, reason=gate_reason).info(
+                    "entry skip | {sym} reason={reason} age={age:.1f}s chase_atr={ca:.2f}",
+                    sym=symbol,
+                    reason=gate_reason,
+                    age=gate_details.get("age_s", -1.0),
+                    ca=gate_details.get("chase_atr", 0.0),
+                )
                 breakout_signals[symbol] = None
                 continue
 
@@ -394,6 +426,48 @@ RESPOND WITH EXACT JSON:
 
 
 # --- Node: Execute Trade ---
+def evaluate_5m_impulse_gate(
+    signal: BreakoutSignal,
+    market_data: MarketData | None,
+    *,
+    now_ts: float | None = None,
+    max_age_s: float = 30.0,
+    chase_atr_mult: float = 0.25,
+) -> tuple[bool, str, dict[str, float]]:
+    """Enforce the closed-5m-candle + immediate next-bar impulse window.
+
+    Returns ``(ok, reason, details)``. A signal is rejected when the just-closed
+    5m candle close timestamp is missing, older than ``max_age_s`` (or in the
+    future), or when live price has chased more than ``chase_atr_mult * ATR``
+    away from that candle's close.
+    """
+    now = float(now_ts if now_ts is not None else time.time())
+    close_ts_ms = int(getattr(signal, "breakout_candle_close_ts", 0) or 0)
+    close_px = float(getattr(signal, "breakout_candle_close", 0.0) or 0.0)
+    atr = float(getattr(signal, "atr", 0.0) or 0.0)
+    entry_px = float(getattr(signal, "entry_price", 0.0) or 0.0)
+    if close_px <= 0:
+        close_px = entry_px
+    details: dict[str, float] = {
+        "close_ts_ms": float(close_ts_ms),
+        "close_px": close_px,
+        "atr": atr,
+    }
+    if close_ts_ms <= 0:
+        return False, "late_5m_window_elapsed", {**details, "age_s": -1.0}
+    age_s = now - (close_ts_ms / 1000.0)
+    details["age_s"] = age_s
+    if age_s < -5.0 or age_s > max_age_s:
+        return False, "late_5m_window_elapsed", details
+    live_px = float(getattr(market_data, "current_price", entry_px) or entry_px)
+    chase = abs(live_px - close_px)
+    details["chase"] = chase
+    details["chase_atr"] = (chase / atr) if atr > 0 else 0.0
+    if atr > 0 and chase > chase_atr_mult * atr:
+        return False, "overextended_entry", details
+    return True, "ok", details
+
+
 async def execute_trade_node(state: CoinMonitorState) -> Command:
     """Create trade decisions and send to webhook for approved signals."""
     settings = get_settings()
@@ -596,7 +670,45 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         except Exception:
             pass
 
-        # --- Strict fresh 1m breakout pulse gate (no late entries) ---
+        # --- Hard closed-5m-candle + 30s impulse-window gate (no late entries) ---
+        impulse_ok, impulse_reason, impulse_details = evaluate_5m_impulse_gate(
+            signal,
+            market_data,
+            now_ts=now_ts,
+            max_age_s=float(getattr(settings, "impulse_window_seconds", 30.0)),
+            chase_atr_mult=float(getattr(settings, "max_entry_chase_atr_mult", 0.25)),
+        )
+        if not impulse_ok:
+            gate_logger.bind(symbol=symbol, reason=impulse_reason).info(
+                "execution skip | {sym} reason={reason} age={age:.1f}s chase_atr={ca:.2f}",
+                sym=symbol,
+                reason=impulse_reason,
+                age=impulse_details.get("age_s", -1.0),
+                ca=impulse_details.get("chase_atr", 0.0),
+            )
+            trade_decisions[symbol] = TradeDecision(
+                symbol=symbol,
+                direction=signal.direction,
+                entry_price=signal.entry_price,
+                stop_loss=signal.stop_loss,
+                take_profit=signal.take_profit,
+                risk_reward=signal.risk_reward,
+                position_size_pct=0.0,
+                quantity=0.0,
+                signal=signal,
+                ai_decision=ai_decision,
+                status="rejected",
+                error=impulse_reason,
+                thread_id=thread_id,
+                exchange=exchange_name,
+                market_type="PERPETUAL",
+                perp_ticker=symbol.replace("/USDT:USDT", "USDT").replace("/", ""),
+                leverage=int(getattr(settings, "target_leverage", settings.default_leverage)),
+                margin_mode=settings.margin_mode,
+            )
+            continue
+
+        # --- Strict fresh 1m breakout pulse gate (legacy, disabled by default) ---
         detected_at = float(getattr(signal, "breakout_detected_at", 0.0) or 0.0)
         if detected_at <= 0:
             detected_at = now_ts

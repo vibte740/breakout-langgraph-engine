@@ -195,6 +195,8 @@ def _signal(symbol: str, price: float = 10.0) -> BreakoutSignal:
         donchian_low=price - 0.2,
         confirmed=True,
         breakout_detected_at=time.time(),
+        breakout_candle_close=price,
+        breakout_candle_close_ts=int(time.time() * 1000),
     )
 
 

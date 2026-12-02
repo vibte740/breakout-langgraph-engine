@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -213,6 +214,8 @@ async def test_execute_trade_node_dispatches_perpetual_and_enforces_cooldown():
         donchian_high=60000.0,
         donchian_low=59000.0,
         confirmed=True,
+        breakout_candle_close=60100.0,
+        breakout_candle_close_ts=int(time.time() * 1000),
     )
     state["ai_decisions"][sym] = AIGatekeeperDecision(
         symbol=sym,
