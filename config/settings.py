@@ -117,6 +117,9 @@ class Settings(BaseSettings):
     # Persistence
     checkpoint_db: str = Field(default="breakout_checkpoints.sqlite", description="SQLite checkpoint database")
 
+    # Runtime mode – used by position controller and monitor to distinguish DEMO/LIVE/MONITOR behavior
+    mode: str = Field(default="MONITOR", description="Runtime mode: DEMO / LIVE / MONITOR")
+
     # Logging
     log_level: str = Field(default="INFO", description="Logging level")
 
