@@ -95,6 +95,78 @@ def evaluate_5m_reversal(
         return False, weakening, "5m_short_momentum_weakening" if weakening else "5m_trend_intact"
 
 
+class CMacDUltMTF:
+    """CM_MacD_Ult_MTF breakout signal logic.
+
+    Parameters (all defaults match the classic ThinkScript / TradingView setup):
+      fastLength=12, slowLength=26, signalLength=9, source=close
+    Uses closed candles only to avoid forming-candle false signals.
+    """
+    def __init__(
+        self,
+        fast_length: int = 12,
+        slow_length: int = 26,
+        signal_length: int = 9,
+        source: str = "close",
+    ):
+        self.fast_length = fast_length
+        self.slow_length = slow_length
+        self.signal_length = signal_length
+        self.source = source
+
+    def _ema(self, series: pd.Series, period: int) -> pd.Series:
+        return series.ewm(span=period, adjust=False).mean()
+
+    def _sma(self, series: pd.Series, period: int) -> pd.Series:
+        return series.rolling(window=period).mean()
+
+    def compute(
+        self,
+        df: pd.DataFrame,
+        use_current_res: bool = True,
+        res: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute MACD and the four histogram directional states.
+
+        If `use_current_res` is True the DataFrame is assumed to already be
+        the resolved timeframe (e.g. 5m) and the latest closed candle is used.
+        If `res` is given (e.g. "15m") the DataFrame must contain that
+        timeframe's closed candles.
+        """
+        src = self.source if self.source != "close" else "close"
+        close = df["close"]
+
+        macd_line = self._ema(close, self.fast_length) - self._ema(close, self.slow_length)
+        signal_line = self._sma(macd_line, self.signal_length)
+        hist = macd_line - signal_line
+
+        # Use only the last *closed* candle so volume/breakout levels are
+        # comparable across scans (no partial-candle artifacts).
+        hist_now = float(hist.iloc[-1])
+        hist_prev = float(hist.iloc[-2]) if len(hist) >= 2 else 0.0
+        macd_now = float(macd_line.iloc[-1])
+        signal_now = float(signal_line.iloc[-1])
+
+        # Four directional states
+        histA_IsUp = hist_now > 0 and hist_now > hist_prev   # hist rising from positive
+        histA_IsDown = hist_now > 0 and hist_now < hist_prev  # hist falling from positive
+        histB_IsDown = hist_now <= 0 and hist_now < hist_prev # hist falling into negative
+        histB_IsUp = hist_now <= 0 and hist_now > hist_prev   # hist rising into negative
+
+        return {
+            "macd": macd_now,
+            "signal": signal_now,
+            "hist": hist_now,
+            "hist_prev": hist_prev,
+            "macd_cross_up": macd_now > signal_now and hist_prev <= 0,  # cross from below
+            "macd_cross_down": macd_now < signal_now and hist_prev >= 0,  # cross from above
+            "histA_IsUp": histA_IsUp,
+            "histA_IsDown": histA_IsDown,
+            "histB_IsDown": histB_IsDown,
+            "histB_IsUp": histB_IsUp,
+        }
+
+
 class StrategyService:
     """Pure Python 5m-calibrated breakout detection and multi-tier SL/TP risk calculation."""
 
@@ -121,6 +193,10 @@ class StrategyService:
         taker_fee_rate: float = 0.00055,
         slippage_buffer_pct: float = 0.0005,
         min_tp_fee_mult: float = 2.5,
+        macd_fast_length: int = 12,
+        macd_slow_length: int = 26,
+        macd_signal_length: int = 9,
+        macd_source: str = "close",
     ):
         self.atr_period = atr_period
         self.atr_multiplier_sl = atr_multiplier_sl
@@ -143,6 +219,12 @@ class StrategyService:
         self.taker_fee_rate = taker_fee_rate
         self.slippage_buffer_pct = slippage_buffer_pct
         self.min_tp_fee_mult = min_tp_fee_mult
+        self.macd = CMacDUltMTF(
+            fast_length=macd_fast_length,
+            slow_length=macd_slow_length,
+            signal_length=macd_signal_length,
+            source=macd_source,
+        )
 
     def calculate_5m_sl_tp_tiers(
         self,
@@ -330,6 +412,151 @@ class StrategyService:
                 )
             _mark("risk_reward", direction="short", blended_rr=tiers.blended_rr)
 
+        return None
+
+    def detect_macd_breakout(
+        self,
+        market_data: MarketData,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> BreakoutSignal | None:
+        """Detect CM_MacD_Ult_MTF breakout signal.
+
+        LONG: macd crosses above signal with upward histogram momentum
+              (macd_cross_up and (histA_IsUp or histB_IsUp)).
+        SHORT: macd crosses below signal with downward histogram momentum
+               (macd_cross_down and (histB_IsDown or histA_IsDown)).
+        """
+        df = market_data.ohlcv_to_dataframe(market_data.ohlcv)  # type: ignore[attr-defined]
+        if df.empty or len(df) < 30:
+            if diagnostics is not None:
+                diagnostics.update(reason="insufficient_data")
+            return None
+
+        # Use closed candles only (drop the forming last candle) so that
+        # MACD/hist values are computed on fully formed data.
+        if len(df) > 1:
+            df = df.iloc[:-1]
+
+        macd_result = self.macd.compute(df, use_current_res=True)
+
+        # ---- LONG breakout ----
+        if macd_result["macd_cross_up"] and (
+            macd_result["histA_IsUp"] or macd_result["histB_IsUp"]
+        ):
+            # Build a BreakoutSignal for the long side
+            # We reuse the Donchian breakout logic for price level but tag
+            # the signal as MACD-sourced so the downstream flow (risk/RR,
+            # SL/TP, position sizing) can proceed unchanged.
+            current_price = market_data.current_price
+            donchian_high = market_data.donchian_high
+            donchian_low = market_data.donchian_low
+            volume_ratio = (
+                market_data.volume_current / market_data.volume_avg_20
+                if market_data.volume_avg_20 > 0
+                else 0.0
+            )
+            atr = market_data.atr
+            atr_pct = market_data.atr_pct
+
+            breakout_strength = (current_price - donchian_high) / atr if atr > 0 else 0.0
+            tiers = self.calculate_5m_sl_tp_tiers(
+                entry_price=current_price,
+                direction="long",
+                atr_5m=atr,
+                swing_low_5m=market_data.swing_low_5m or donchian_low,
+                swing_high_5m=market_data.swing_high_5m or donchian_high,
+            )
+            if tiers.blended_rr >= self.min_risk_reward:
+                if diagnostics is not None:
+                    diagnostics.update(
+                        reason="macd_long",
+                        macd=macd_result["macd"],
+                        signal=macd_result["signal"],
+                        hist=macd_result["hist"],
+                        hist_a_up=macd_result["histA_IsUp"],
+                        hist_b_up=macd_result["histB_IsUp"],
+                    )
+                return BreakoutSignal(
+                    symbol=market_data.symbol,
+                    direction="long",
+                    entry_price=current_price,
+                    breakout_price=donchian_high,
+                    breakout_strength=breakout_strength,
+                    volume_ratio=volume_ratio,
+                    atr=atr,
+                    atr_pct=atr_pct,
+                    stop_loss=tiers.stop_loss,
+                    take_profit=tiers.tp1,
+                    take_profit_1=tiers.tp1,
+                    take_profit_2=tiers.tp2,
+                    take_profit_3=tiers.tp3,
+                    breakeven_price=tiers.breakeven_price,
+                    risk_reward=tiers.blended_rr,
+                    donchian_high=donchian_high,
+                    donchian_low=donchian_low,
+                    confirmed=False,
+                )
+            if diagnostics is not None:
+                diagnostics.update(reason="macd_rr", blended_rr=tiers.blended_rr)
+
+        # ---- SHORT breakout ----
+        if macd_result["macd_cross_down"] and (
+            macd_result["histB_IsDown"] or macd_result["histA_IsDown"]
+        ):
+            current_price = market_data.current_price
+            donchian_high = market_data.donchian_high
+            donchian_low = market_data.donchian_low
+            volume_ratio = (
+                market_data.volume_current / market_data.volume_avg_20
+                if market_data.volume_avg_20 > 0
+                else 0.0
+            )
+            atr = market_data.atr
+            atr_pct = market_data.atr_pct
+
+            breakout_strength = (donchian_low - current_price) / atr if atr > 0 else 0.0
+            tiers = self.calculate_5m_sl_tp_tiers(
+                entry_price=current_price,
+                direction="short",
+                atr_5m=atr,
+                swing_low_5m=market_data.swing_low_5m or donchian_low,
+                swing_high_5m=market_data.swing_high_5m or donchian_high,
+            )
+            if tiers.blended_rr >= self.min_risk_reward:
+                if diagnostics is not None:
+                    diagnostics.update(
+                        reason="macd_short",
+                        macd=macd_result["macd"],
+                        signal=macd_result["signal"],
+                        hist=macd_result["hist"],
+                        hist_b_down=macd_result["histB_IsDown"],
+                        hist_a_down=macd_result["histA_IsDown"],
+                    )
+                return BreakoutSignal(
+                    symbol=market_data.symbol,
+                    direction="short",
+                    entry_price=current_price,
+                    breakout_price=donchian_low,
+                    breakout_strength=breakout_strength,
+                    volume_ratio=volume_ratio,
+                    atr=atr,
+                    atr_pct=atr_pct,
+                    stop_loss=tiers.stop_loss,
+                    take_profit=tiers.tp1,
+                    take_profit_1=tiers.tp1,
+                    take_profit_2=tiers.tp2,
+                    take_profit_3=tiers.tp3,
+                    breakeven_price=tiers.breakeven_price,
+                    risk_reward=tiers.blended_rr,
+                    donchian_high=donchian_high,
+                    donchian_low=donchian_low,
+                    confirmed=False,
+                )
+            if diagnostics is not None:
+                diagnostics.update(reason="macd_rr", blended_rr=tiers.blended_rr)
+
+        if diagnostics is not None:
+            diagnostics.update(reason="no_macd_cross")
         return None
 
     def confirm_breakout(self, signal: BreakoutSignal, market_data: MarketData) -> BreakoutSignal:

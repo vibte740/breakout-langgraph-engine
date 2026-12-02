@@ -135,9 +135,38 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             breakout_signals[symbol] = None
             continue
         
-        # Detect breakout and capture the skip reason for structured logging
+        # --- Step 1: Donchian channel breakout (existing logic) ---
         diagnostics: dict[str, Any] = {}
         signal = strategy_service.detect_breakout(market_data, diagnostics=diagnostics)
+        
+        # --- Step 2: If no Donchian breakout, try CM_MacD_Ult_MTF ---
+        if not signal:
+            macd_diags: dict[str, Any] = {}
+            macd_signal = strategy_service.detect_macd_breakout(market_data, diagnostics=macd_diags)
+            if macd_signal:
+                # Log why Donchian didn't pass but MACD did
+                gate_logger.bind(symbol=symbol, reason="macd_fallback").info(
+                    "macd fallback | {sym} reason={reason} macd={macd:.3f} signal={signal:.3f} hist={hist:.3f}",
+                    sym=symbol, reason=macd_diags.get("reason", "none"),
+                    macd=macd_diags.get("macd", 0.0),
+                    signal=macd_diags.get("signal", 0.0),
+                    hist=macd_diags.get("hist", 0.0),
+                )
+                signal = macd_signal
+            else:
+                # Combine reasons for transparent logging
+                skip_reason = diagnostics.get("reason", "no_breakout")
+                macd_skip = macd_diags.get("reason", "")
+                if macd_skip:
+                    gate_logger.bind(symbol=symbol, reason="macd_skip").debug(
+                        "macd skip | {sym} donchian_reason={don} macd_reason={macd}",
+                        sym=symbol, don=skip_reason, macd=macd_skip,
+                    )
+                else:
+                    gate_logger.bind(symbol=symbol, reason=skip_reason).debug(
+                        "entry skip | {sym} reason={reason} vol={vol:.2f}x",
+                        sym=symbol, reason=skip_reason, vol=diagnostics.get("volume_ratio", 0.0),
+                    )
         
         if signal:
             # Confirm on higher timeframe
