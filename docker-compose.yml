@@ -1,0 +1,54 @@
+version: "3.8"
+
+services:
+  # Main Breakout LangGraph Engine
+  breakout-engine:
+    build: .
+    container_name: breakout-langgraph-engine
+    env_file: .env
+    volumes:
+      - ./breakout_checkpoints.sqlite:/app/breakout_checkpoints.sqlite
+      - ./logs:/app/logs
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command: ["python", "main.py", "monitor", "--interval", "30"]
+    depends_on:
+      - trade_db_api
+
+  # Supertrend Scanner (runs every 5 minutes via cron)
+  supertrend-scanner:
+    build: .
+    container_name: supertrend-scanner
+    env_file: .env
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command: >
+      sh -c "
+      while true; do
+        python supertrend_scanner.py
+        sleep 300
+      done
+      "
+    depends_on:
+      - trade_db_api
+
+  # Trade DB API (external - already running)
+  # trade_db_api:
+  #   image: your-trade-db-api:latest
+  #   volumes:
+  #     - ./data:/data
+
+networks:
+  default:
+    external: true
+    name: bridge

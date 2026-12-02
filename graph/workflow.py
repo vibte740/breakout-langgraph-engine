@@ -1,0 +1,253 @@
+"""LangGraph workflow builder for breakout trading engine."""
+import asyncio
+import logging
+from typing import Any, Literal
+
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, StateGraph
+
+from config.settings import get_settings
+from graph.nodes import (
+    fetch_market_data_node,
+    evaluate_breakout_node,
+    ai_gatekeeper_node,
+    execute_trade_node,
+    hourly_scanner_node,
+    should_run_ai_gatekeeper,
+    should_continue_monitoring,
+)
+from models.state import CoinMonitorState, create_initial_state
+
+logger = logging.getLogger(__name__)
+
+
+def _route_after_hourly_scanner(state: CoinMonitorState) -> Literal["fetch_market_data", "end"]:
+    """Route after hourly scanner based on skip flag and symbols."""
+    skip = state.get("skip_hourly_scan", False)
+    symbols = state.get("symbols", [])
+    
+    if skip:
+        # Symbols provided externally, go directly to fetch
+        return "fetch_market_data"
+    elif symbols:
+        # Hourly scan ran and found symbols, continue to fetch
+        return "fetch_market_data"
+    else:
+        # No symbols and not skipping, end workflow
+        return "end"
+
+
+def _route_after_execute(state: CoinMonitorState) -> Literal["continue", "end"]:
+    """Route after execute_trade - always end single cycle."""
+    # Single cycle workflow always ends after execute_trade
+    # Continuous looping is handled by the engine
+    return "end"
+
+
+def create_breakout_workflow() -> StateGraph:
+    """Build the LangGraph StateGraph for breakout trading (single cycle)."""
+    
+    workflow = StateGraph(CoinMonitorState)
+    
+    # Add nodes
+    workflow.add_node("hourly_scanner", hourly_scanner_node)
+    workflow.add_node("fetch_market_data", fetch_market_data_node)
+    workflow.add_node("evaluate_breakout", evaluate_breakout_node)
+    workflow.add_node("ai_gatekeeper", ai_gatekeeper_node)
+    workflow.add_node("execute_trade", execute_trade_node)
+    
+    # Define edges
+    workflow.set_entry_point("hourly_scanner")
+    
+    # Route after hourly scanner
+    workflow.add_conditional_edges(
+        "hourly_scanner",
+        _route_after_hourly_scanner,
+        {
+            "fetch_market_data": "fetch_market_data",
+            "end": END,
+        },
+    )
+    
+    # Fetch market data -> evaluate breakout
+    workflow.add_edge("fetch_market_data", "evaluate_breakout")
+    
+    # Evaluate breakout -> conditional: AI gatekeeper or execute
+    workflow.add_conditional_edges(
+        "evaluate_breakout",
+        should_run_ai_gatekeeper,
+        {
+            True: "ai_gatekeeper",
+            False: "execute_trade",
+        },
+    )
+    
+    # AI gatekeeper -> execute trade
+    workflow.add_edge("ai_gatekeeper", "execute_trade")
+    
+    # Execute trade -> end (single cycle)
+    workflow.add_conditional_edges(
+        "execute_trade",
+        _route_after_execute,
+        {
+            "end": END,
+        },
+    )
+    
+    return workflow
+
+
+async def compile_workflow(checkpoint_db: str | None = None):
+    """Compile workflow with checkpointing."""
+    settings = get_settings()
+    db_path = checkpoint_db or settings.checkpoint_db
+    
+    workflow = create_breakout_workflow()
+    
+    # Use SQLite async checkpointer for persistence
+    checkpointer = AsyncSqliteSaver.from_conn_string(db_path)
+    
+    app = workflow.compile(checkpointer=checkpointer)
+    logger.info(f"Workflow compiled with checkpointing: {db_path}")
+    
+    return app
+
+
+async def compile_workflow_memory():
+    """Compile workflow with in-memory checkpointer (for testing)."""
+    from langgraph.checkpoint.memory import MemorySaver
+    
+    workflow = create_breakout_workflow()
+    checkpointer = MemorySaver()
+    app = workflow.compile(checkpointer=checkpointer)
+    logger.info("Workflow compiled with MemorySaver")
+    return app
+
+
+class BreakoutEngine:
+    """High-level engine for running the breakout trading workflow."""
+    
+    def __init__(self, checkpoint_db: str | None = None, use_memory: bool = False):
+        self.checkpoint_db = checkpoint_db
+        self.use_memory = use_memory
+        self.app = None
+        self._config = {"configurable": {"thread_id": "breakout_main"}}
+    
+    async def initialize(self):
+        """Initialize the compiled workflow."""
+        if self.use_memory:
+            self.app = await compile_workflow_memory()
+        else:
+            self.app = await compile_workflow(self.checkpoint_db)
+    
+    async def run_hourly_scan(self, initial_symbols: list[str] | None = None) -> CoinMonitorState:
+        """Run the hourly trending scan and initialize monitoring."""
+        settings = get_settings()
+        symbols = initial_symbols or []
+        
+        if not symbols:
+            from services.market_service import get_market_service
+            market_service = await get_market_service()
+            symbols = await market_service.fetch_top_trending_usdt_pairs(
+                limit=settings.top_trending_limit
+            )
+            skip_scan = False
+        else:
+            skip_scan = True
+        
+        initial_state = create_initial_state(
+            symbols=symbols,
+            active_positions=0,
+            equity_usd=10000.0,  # Should come from account service
+            skip_hourly_scan=skip_scan,
+            is_monitor_cycle=False,
+        )
+        
+        # Run initial scan through workflow
+        result = await self.app.ainvoke(initial_state, config=self._config)
+        return result
+    
+    async def run_monitor_cycle(self) -> CoinMonitorState:
+        """Run a single monitoring cycle (fetch -> evaluate -> gatekeep -> execute)."""
+        if not self.app:
+            raise RuntimeError("Engine not initialized. Call initialize() first.")
+        
+        # Get current state from checkpoint
+        current_state = await self.app.aget_state(self._config)
+        state = current_state.values if current_state.values else None
+        
+        if not state:
+            # No state, run fresh scan
+            return await self.run_hourly_scan()
+        
+        # Continue from current state (mark as monitor cycle to skip hourly scan)
+        state["iteration"] = state.get("iteration", 0) + 1
+        state["skip_hourly_scan"] = False
+        state["is_monitor_cycle"] = True
+        result = await self.app.ainvoke(state, config=self._config)
+        return result
+    
+    async def run_continuous(
+        self,
+        monitor_interval: int | None = None,
+        max_cycles: int | None = None,
+    ) -> None:
+        """Run continuous monitoring loop."""
+        settings = get_settings()
+        interval = monitor_interval or settings.monitor_interval_seconds
+        cycles = 0
+        
+        logger.info(f"Starting continuous monitoring (interval={interval}s)")
+        
+        # Initial scan
+        await self.run_hourly_scan()
+        
+        while cycles < (max_cycles or float('inf')):
+            try:
+                await self.run_monitor_cycle()
+                cycles += 1
+            except Exception as e:
+                logger.error(f"Monitor cycle error: {e}")
+            
+            if cycles >= (max_cycles or float('inf')):
+                break
+                
+            await asyncio.sleep(interval)
+        
+        logger.info(f"Continuous monitoring stopped after {cycles} cycles")
+    
+    async def get_current_state(self) -> CoinMonitorState | None:
+        """Get current workflow state."""
+        if not self.app:
+            return None
+        state = await self.app.aget_state(self._config)
+        return state.values if state else None
+    
+    async def update_position_count(self, count: int):
+        """Update active position count in state."""
+        state = await self.get_current_state()
+        if state:
+            state["active_positions"] = count
+            await self.app.aupdate_state(self._config, state)
+    
+    async def update_equity(self, equity_usd: float):
+        """Update account equity in state."""
+        state = await self.get_current_state()
+        if state:
+            state["equity_usd"] = equity_usd
+            await self.app.aupdate_state(self._config, state)
+    
+    async def stop(self):
+        """Stop monitoring (no-op for single-cycle workflow)."""
+        logger.info("Engine stop requested (single-cycle workflow)")
+
+
+# Factory function
+async def create_engine(
+    checkpoint_db: str | None = None,
+    use_memory: bool = False,
+) -> BreakoutEngine:
+    """Create and initialize BreakoutEngine."""
+    engine = BreakoutEngine(checkpoint_db=checkpoint_db, use_memory=use_memory)
+    await engine.initialize()
+    return engine

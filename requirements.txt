@@ -1,0 +1,13 @@
+langgraph==0.2.34
+langchain-openai==0.2.10
+ccxt==4.3.80
+pydantic==2.8.2
+pydantic-settings==2.4.0
+python-dotenv==1.0.1
+httpx==0.27.2
+pandas==2.2.2
+numpy==1.26.4
+asyncio-throttle==1.0.2
+tenacity==8.3.0
+python-json-logger==2.0.7
+uvloop==0.19.0
