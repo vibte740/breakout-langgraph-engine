@@ -141,6 +141,7 @@ class Settings(BaseSettings):
 
     # Scanner Configuration
     scan_interval_minutes: int = Field(default=60, description="Hourly trending scan interval")
+    tick_trigger_interval_seconds: int = Field(default=20, description="Continuous watchdog tick interval (seconds)")
     monitor_interval_seconds: int = Field(default=20, description="Monitor loop interval")
     iteration_seconds: int = Field(default=20, description="Per-coin loop iteration interval (seconds)")
     flat_rescan_seconds: int = Field(default=10, description="Fast re-scan interval while flat / no setups")
@@ -160,7 +161,7 @@ class Settings(BaseSettings):
     confirmation_timeframe: str = Field(default="15m", description="Confirmation timeframe")
 
     # Persistence
-    checkpoint_db: str = Field(default="breakout_checkpoints.sqlite", description="SQLite checkpoint database")
+    checkpoint_db: str = Field(default="data/breakout_checkpoints.sqlite", description="SQLite checkpoint database")
 
     # Runtime mode – used by position controller and monitor to distinguish DEMO/LIVE/MONITOR behavior
     mode: str = Field(default="MONITOR", description="Runtime mode: DEMO / LIVE / MONITOR")
@@ -207,6 +208,15 @@ class Settings(BaseSettings):
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
     telegram_dedup_db: str = Field(default="", description="SQLite path for persistent Telegram alert dedup")
+    telegram_audit_url: str = Field(
+        default="",
+        description="Panel audit endpoint for outbound Telegram sends (defaults to WEBHOOK_URL host + /internal/telegram-audit)",
+    )
+    telegram_audit_db: str = Field(
+        default="",
+        description="Optional direct SQLite path for the Telegram audit table (overrides telegram_audit_url)",
+    )
+    telegram_audit_timeout: float = Field(default=2.0, description="Telegram audit request timeout (seconds)")
     trade_db_path: str = Field(default="/data/trade.db")
     scanner_db_path: str = Field(default="/scanner_data/momentum.db")
 

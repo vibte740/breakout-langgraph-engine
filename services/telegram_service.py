@@ -1,10 +1,15 @@
 """Async Telegram dispatcher for trade alerts and complete POSITION_OPENED JSON payloads."""
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
+from datetime import datetime, timezone
 import html
 import logging
+import os
+import sqlite3
 from typing import Any
+import urllib.parse
 
 import httpx
 
@@ -16,6 +21,67 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_MAX_LEN = 4096
 JSON_CHUNK_BODY_MAX = 3600
+AUDIT_SERVICE_NAME = "breakout_langgraph_engine"
+
+
+def _write_telegram_audit_row(
+    db_path: str,
+    *,
+    service: str,
+    origin: str,
+    symbol: str | None,
+    side: str | None,
+    order_id: str | None,
+    message_preview: str,
+    status_code: int | None,
+    sent_at: str,
+) -> None:
+    """Direct SQLite fallback used when ``TELEGRAM_AUDIT_DB`` is configured."""
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS telegram_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                service TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'tv',
+                symbol TEXT,
+                side TEXT,
+                order_id TEXT,
+                message_preview TEXT,
+                status_code INTEGER,
+                sent_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_telegram_logs_sent_at "
+            "ON telegram_logs (sent_at DESC, id DESC)"
+        )
+        conn.execute(
+            """
+            INSERT INTO telegram_logs
+            (service, origin, symbol, side, order_id, message_preview, status_code, sent_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                service,
+                origin,
+                symbol,
+                side,
+                order_id,
+                message_preview[:300],
+                status_code,
+                sent_at,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def split_json_for_telegram(header_html: str, json_str: str, max_len: int = TELEGRAM_MAX_LEN) -> list[str]:
@@ -117,7 +183,82 @@ class TelegramService:
             self._sent_keys.popitem(last=False)
         self.get_dedup_store().mark_sent(key)
 
-    async def send_html_messages(self, messages: list[str]) -> bool:
+    def _audit_url(self) -> str:
+        """Resolve the panel audit endpoint from settings or the webhook host."""
+        configured = str(getattr(self.settings, "telegram_audit_url", "") or "").strip()
+        if configured:
+            return configured
+        webhook_url = str(getattr(self.settings, "webhook_url", "") or "").strip()
+        if not webhook_url:
+            return ""
+        try:
+            parts = urllib.parse.urlsplit(webhook_url)
+            if not parts.scheme or not parts.netloc:
+                return ""
+            return urllib.parse.urlunsplit(
+                (parts.scheme, parts.netloc, "/internal/telegram-audit", "", "")
+            )
+        except Exception:
+            return ""
+
+    async def _record_telegram_audit(
+        self,
+        *,
+        text: str,
+        status_code: int | None,
+        symbol: str | None = None,
+        side: str | None = None,
+        order_id: str | None = None,
+    ) -> None:
+        """Best-effort audit of an outbound Telegram call; never raises."""
+        payload = {
+            "service": AUDIT_SERVICE_NAME,
+            "origin": "lg",
+            "symbol": symbol,
+            "side": side,
+            "order_id": order_id,
+            "message_preview": str(text or "")[:300],
+            "status_code": status_code,
+            "sent_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            db_path = str(getattr(self.settings, "telegram_audit_db", "") or "").strip()
+            if db_path:
+                await asyncio.to_thread(
+                    _write_telegram_audit_row,
+                    db_path,
+                    service=payload["service"],
+                    origin=payload["origin"],
+                    symbol=symbol,
+                    side=side,
+                    order_id=order_id,
+                    message_preview=payload["message_preview"],
+                    status_code=status_code,
+                    sent_at=payload["sent_at"],
+                )
+                return
+            audit_url = self._audit_url()
+            if not audit_url:
+                return
+            secret = str(getattr(self.settings, "webhook_secret", "") or "").strip()
+            timeout = float(getattr(self.settings, "telegram_audit_timeout", 2.0) or 2.0)
+            client = await self._get_client()
+            await client.post(
+                audit_url,
+                json={**payload, "secret": secret},
+                timeout=timeout,
+            )
+        except Exception as e:  # pragma: no cover - defensive only
+            logger.debug(f"Telegram audit write failed (non-blocking): {e}")
+
+    async def send_html_messages(
+        self,
+        messages: list[str],
+        *,
+        symbol: str | None = None,
+        side: str | None = None,
+        order_id: str | None = None,
+    ) -> bool:
         """Send one or more HTML messages to all configured Telegram chat IDs (non-throwing)."""
         token = str(self.settings.telegram_bot_token or "").strip()
         chat_ids = self._chat_ids()
@@ -131,18 +272,31 @@ class TelegramService:
             client = await self._get_client()
             for chat_id in chat_ids:
                 for text in messages:
-                    resp = await client.post(
-                        url,
-                        json={
-                            "chat_id": chat_id,
-                            "text": text,
-                            "parse_mode": "HTML",
-                            "disable_web_page_preview": True,
-                        },
-                    )
-                    if resp.status_code != 200:
+                    status_code: int | None = None
+                    try:
+                        resp = await client.post(
+                            url,
+                            json={
+                                "chat_id": chat_id,
+                                "text": text,
+                                "parse_mode": "HTML",
+                                "disable_web_page_preview": True,
+                            },
+                        )
+                        status_code = resp.status_code
+                        if resp.status_code != 200:
+                            all_ok = False
+                            logger.warning(f"Telegram HTTP {resp.status_code} for chat {chat_id}: {resp.text[:200]}")
+                    except Exception as send_err:
                         all_ok = False
-                        logger.warning(f"Telegram HTTP {resp.status_code} for chat {chat_id}: {resp.text[:200]}")
+                        logger.warning(f"Telegram dispatch failed for chat {chat_id} (non-blocking): {send_err}")
+                    await self._record_telegram_audit(
+                        text=text,
+                        status_code=status_code,
+                        symbol=symbol,
+                        side=side,
+                        order_id=order_id,
+                    )
         except Exception as e:
             logger.warning(f"Telegram dispatch failed (non-blocking): {e}")
             return False
@@ -185,10 +339,15 @@ class TelegramService:
                     return str(value)
 
             compact = (
-                f"{exchange} | {ticker} | {side} | "
+                f"[LG] {exchange} | {ticker} | {side} | "
                 f"TP: {_fmt(tp)} | SL: {_fmt(sl)}"
             )
-            sent = await self.send_html_messages([html.escape(compact)])
+            sent = await self.send_html_messages(
+                [html.escape(compact)],
+                symbol=ticker,
+                side=side,
+                order_id=str(payload.get("order_id") or key),
+            )
             if sent:
                 self._mark_sent(key)
             return sent

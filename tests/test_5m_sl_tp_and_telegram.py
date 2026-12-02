@@ -284,7 +284,7 @@ async def test_position_opened_json_payload_and_telegram_chunking_dedup():
     tg.send_html_messages = AsyncMock(return_value=True)
     assert await tg.send_position_opened(payload) is True
     sent = tg.send_html_messages.await_args.args[0]
-    assert sent == ["BINANCE | BTCUSDT | LONG | TP: 60250 | SL: 59750"]
+    assert sent == ["[LG] BINANCE | BTCUSDT | LONG | TP: 60250 | SL: 59750"]
     assert "{" not in sent[0]
     assert "order" not in sent[0].lower()
     assert "thread" not in sent[0].lower()

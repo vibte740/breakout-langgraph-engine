@@ -161,6 +161,7 @@ class TradeDecision(BaseModel):
             "margin_mode": self.margin_mode,
             "risk_reward": self.risk_reward,
             "strategy": "breakout_langgraph_5m",
+            "origin": "lg",
             "timestamp": self.timestamp.isoformat(),
             "metadata": {
                 "breakout_strength": self.signal.breakout_strength,
@@ -215,6 +216,7 @@ class TradeDecision(BaseModel):
             "thread_id": self.thread_id,
             "session_id": self.thread_id,
             "strategy": "breakout_langgraph_5m",
+            "origin": "lg",
             "side": "LONG" if self.direction == "long" else "SHORT",
             "leverage": self.leverage,
             "margin_mode": self.margin_mode,

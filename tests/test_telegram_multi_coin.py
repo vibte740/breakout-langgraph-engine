@@ -63,10 +63,10 @@ async def test_multiple_distinct_coins_dispatch_and_duplicate_suppressed():
 
     assert send.await_count == 4
     sent = [c.args[0][0] for c in send.await_args_list]
-    assert "BYBIT | SOLUSDT | LONG | TP: 74.85 | SL: 72.9" in sent
-    assert "OKX | ETHUSDT | SHORT | TP: 2210.5 | SL: 2265" in sent
-    assert "BINANCE | AVAXUSDT | LONG | TP: 31.2 | SL: 30.1" in sent
-    assert "BINANCE | BTCUSDT | LONG | TP: 60347.5 | SL: 59800" in sent
+    assert "[LG] BYBIT | SOLUSDT | LONG | TP: 74.85 | SL: 72.9" in sent
+    assert "[LG] OKX | ETHUSDT | SHORT | TP: 2210.5 | SL: 2265" in sent
+    assert "[LG] BINANCE | AVAXUSDT | LONG | TP: 31.2 | SL: 30.1" in sent
+    assert "[LG] BINANCE | BTCUSDT | LONG | TP: 60347.5 | SL: 59800" in sent
 
     # Re-sending the exact same order must be suppressed (no new Telegram call).
     dup_ok = await tg.send_position_opened(

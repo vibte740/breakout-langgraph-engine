@@ -83,6 +83,8 @@ class WebhookService:
         # Inject the shared webhook secret into the JSON body — the execution
         # receiver validates payload["secret"] (not just the HMAC header).
         if isinstance(payload, dict):
+            if not str(payload.get("origin") or "").strip():
+                payload = {**payload, "origin": "lg"}
             if self.settings.webhook_secret:
                 payload = {**payload, "secret": self.settings.webhook_secret}
             # Receiver uses balance_pct sizing; pass an explicit margin so the
