@@ -1,0 +1,68 @@
+{
+  "event": "POSITION_OPENED",
+  "timestamp_utc": "2026-12-02T14:30:00.123456+00:00",
+  "opened_at": "2026-12-02T14:30:00.123456+00:00",
+  "exchange": "bybit",
+  "broker": "bybit",
+  "mode": "DEMO",
+  "market_type": "PERPETUAL",
+  "symbol": "BTCUSDT",
+  "ccxt_symbol": "BTC/USDT:USDT",
+  "thread_id": "perp_breakout:bybit:BTC/USDT:USDT:5m",
+  "session_id": "perp_breakout:bybit:BTC/USDT:USDT:5m",
+  "strategy": "breakout_langgraph_5m",
+  "side": "LONG",
+  "leverage": 5,
+  "margin_mode": "isolated",
+  "entry_price": 67450.5,
+  "quantity": 0.015,
+  "filled_qty": 0.015,
+  "notional_value": 1011.7575,
+  "stop_loss": 66890.2,
+  "take_profit": 68570.8,
+  "tp1": 68570.8,
+  "tp2": 69120.8,
+  "tp3": 69700.0,
+  "tp_levels": [
+    {
+      "tier": "TP1",
+      "price": 68570.8,
+      "close_pct": 0.45
+    },
+    {
+      "tier": "TP2",
+      "price": 69120.8,
+      "close_pct": 0.3
+    },
+    {
+      "tier": "TP3",
+      "price": 69700.0,
+      "close_pct": 0.25
+    }
+  ],
+  "breakeven_price": 67450.5,
+  "order_id": "demo-order-9f3c1a",
+  "position_id": "demo-position-7b2e4d",
+  "sl_order_id": "demo-sl-1a2b3c",
+  "tp_order_ids": [
+    "demo-tp1-4d5e6f",
+    "demo-tp2-7g8h9i",
+    "demo-tp3-0j1k2l"
+  ],
+  "ai_decision": {
+    "action": "approve",
+    "confidence": 0.87,
+    "reasoning": "Strong trend alignment, volume confirmed, no resistance overhead",
+    "risk_factors": []
+  },
+  "metadata": {
+    "risk_reward": 2.15,
+    "position_size_pct": 1.0,
+    "breakout_price": 67380.0,
+    "breakout_strength_atr": 1.23,
+    "volume_ratio": 3.45,
+    "atr_5m": 375.2,
+    "atr_pct": 0.56,
+    "webhook_status_code": 200
+  }
+}
