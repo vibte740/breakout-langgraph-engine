@@ -506,6 +506,53 @@ class MarketService:
                     )
                 except (TypeError, ValueError):
                     tp = 0.0
+                tp_count = 1 if tp > 0 else 0
+                if sl <= 0 or tp <= 0:
+                    try:
+                        open_orders = await client.fetch_open_orders(symbol)
+                        for o in open_orders or []:
+                            o_info = o.get("info") or {}
+                            is_ro = bool(
+                                o.get("reduceOnly")
+                                or o_info.get("reduceOnly")
+                                or str(o.get("type") or "").lower() in {"stop", "stop_market", "take_profit", "take_profit_market"}
+                            )
+                            if not is_ro:
+                                continue
+                            o_stop = float(o.get("stopPrice") or o_info.get("stopPrice") or o_info.get("triggerPrice") or 0.0)
+                            o_px = float(o.get("price") or o_stop or 0.0)
+                            o_type = str(o.get("type") or "").lower()
+                            if sl <= 0 and o_stop > 0 and ("stop" in o_type or o_info.get("stopLoss") or (
+                                (side == "long" and o_stop < entry) or (side == "short" and o_stop > entry)
+                            )):
+                                sl = o_stop
+                            elif o_px > 0 and (
+                                "take_profit" in o_type
+                                or (side == "long" and o_px > entry)
+                                or (side == "short" and o_px < entry)
+                            ):
+                                if tp <= 0:
+                                    tp = o_px
+                                tp_count += 1
+                    except Exception:
+                        pass
+                if ex_id.lower() == "binance" and (sl <= 0 or tp <= 0):
+                    try:
+                        raw_sym = self._normalize_perp_ticker(symbol)
+                        algo_resp = await client.request(
+                            "openAlgoOrders", "fapiPrivate", "GET", {"symbol": raw_sym}
+                        )
+                        for ao in algo_resp if isinstance(algo_resp, list) else []:
+                            trig = float(ao.get("triggerPrice") or ao.get("stopPrice") or 0.0)
+                            otype = str(ao.get("orderType") or ao.get("type") or "").upper()
+                            if sl <= 0 and trig > 0 and "STOP" in otype:
+                                sl = trig
+                            elif trig > 0 and "TAKE_PROFIT" in otype:
+                                if tp <= 0:
+                                    tp = trig
+                                tp_count += 1
+                    except Exception:
+                        pass
                 out.append(
                     {
                         "broker": ex_id.lower(),
@@ -520,7 +567,7 @@ class MarketService:
                         "leverage": lev,
                         "stop_loss": sl,
                         "take_profit": tp,
-                        "tp_count": 1 if tp > 0 else 0,
+                        "tp_count": tp_count,
                     }
                 )
             return out

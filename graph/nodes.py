@@ -528,6 +528,24 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 signal.take_profit_3 = roi_levels.tp2
                 signal.breakeven_price = signal.entry_price
                 signal.risk_reward = 0.12 / 0.08
+                lev = float(getattr(settings, "target_leverage", settings.default_leverage))
+                valid_roi, roi_reason = validate_roi_levels(
+                    signal.entry_price,
+                    signal.direction,
+                    lev,
+                    signal.stop_loss,
+                    signal.take_profit_1,
+                    signal.take_profit_2,
+                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
+                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.12),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.14),
+                )
+                if not valid_roi:
+                    raise ValueError(roi_reason)
+                if roi_levels.sl_price_pct >= (0.90 / max(1.0, lev)):
+                    raise ValueError(
+                        f"sl_distance_pct={roi_levels.sl_price_pct:.4f} exceeds isolated liquidation safety"
+                    )
                 if changed:
                     logger.info(
                         f"ROI SL/TP normalized {symbol}: SL={roi_levels.sl:.8g} "

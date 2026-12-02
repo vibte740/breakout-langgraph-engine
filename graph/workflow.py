@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, StateGraph
+from loguru import logger as loguru_logger
 
 from config.settings import get_settings
 from graph.nodes import (
@@ -226,8 +227,16 @@ class BreakoutEngine:
         cfg = {"configurable": {"thread_id": thread_id}}
 
         # Restore per-coin cooldown & position history from AsyncSqliteSaver
-        prev_snapshot = await self.app.aget_state(cfg)
-        prev_vals = prev_snapshot.values if prev_snapshot and prev_snapshot.values else {}
+        prev_vals: dict[str, Any] = {}
+        try:
+            prev_snapshot = await self.app.aget_state(cfg)
+            prev_vals = prev_snapshot.values if prev_snapshot and prev_snapshot.values else {}
+        except Exception as cp_err:
+            loguru_logger.warning(
+                "AsyncSqliteSaver aget_state failed for {tid}: {err}; continuing with fresh state",
+                tid=thread_id,
+                err=str(cp_err),
+            )
 
         coin_state = create_initial_state(
             symbols=[candidate.perp_ccxt],
@@ -244,7 +253,46 @@ class BreakoutEngine:
         coin_state["last_webhook_dispatch_ts"] = dict(prev_vals.get("last_webhook_dispatch_ts", {}))
         coin_state["last_breakout_direction"] = dict(prev_vals.get("last_breakout_direction", {}))
 
-        return await self.app.ainvoke(coin_state, config=cfg)
+        try:
+            return await self.app.ainvoke(coin_state, config=cfg)
+        except Exception as invoke_err:
+            loguru_logger.opt(exception=True).error(
+                "LangGraph coin cycle failed for {tid}: {err}",
+                tid=thread_id,
+                err=str(invoke_err),
+            )
+            return coin_state
+
+    async def purge_thread_checkpoint(self, thread_id: str) -> None:
+        """Clear any stuck per-coin thread_id execution lock in AsyncSqliteSaver / MemorySaver."""
+        if not thread_id or not self.app:
+            return
+        try:
+            checkpointer = getattr(self.app, "checkpointer", None)
+            if checkpointer is not None:
+                adelete = getattr(checkpointer, "adelete_thread", None)
+                if callable(adelete):
+                    await adelete(thread_id)
+                    loguru_logger.info("Purged checkpoint thread_id={tid}", tid=thread_id)
+                    return
+                conn = getattr(checkpointer, "conn", None)
+                if conn is not None:
+                    await conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (thread_id,))
+                    await conn.execute("DELETE FROM writes WHERE thread_id = ?", (thread_id,))
+                    await conn.commit()
+                    loguru_logger.info("Purged SQLite checkpoint rows thread_id={tid}", tid=thread_id)
+                    return
+                storage = getattr(checkpointer, "storage", None)
+                if isinstance(storage, dict):
+                    storage.pop(thread_id, None)
+                    loguru_logger.info("Purged MemorySaver thread_id={tid}", tid=thread_id)
+                    return
+        except Exception as exc:
+            loguru_logger.warning(
+                "Failed to purge checkpoint for thread_id={tid}: {err}",
+                tid=thread_id,
+                err=str(exc),
+            )
 
     async def run_continuous(
         self,
@@ -263,12 +311,18 @@ class BreakoutEngine:
         from services.position_monitor_service import get_position_monitor
 
         settings = get_settings()
-        interval = monitor_interval or settings.iteration_seconds
+        interval = (
+            monitor_interval
+            or getattr(settings, "tick_trigger_interval_seconds", 20)
+            or settings.iteration_seconds
+        )
         flat_interval = min(settings.flat_rescan_seconds, interval)
         fast_interval = float(getattr(settings, "profit_floor_check_seconds", 1.0) or 1.0)
         semaphore = asyncio.Semaphore(settings.per_coin_max_concurrency)
         universe_service = CoinUniverseService(settings=settings)
         pos_monitor = get_position_monitor()
+        if hasattr(pos_monitor, "set_thread_purge_callback"):
+            pos_monitor.set_thread_purge_callback(self.purge_thread_checkpoint)
         cycles = 0
         candidates: list[Any] = []
         universe_ts = 0.0
@@ -319,6 +373,14 @@ class BreakoutEngine:
                     #    Vanished positions are purged immediately (post-SL reset).
                     sync_info = await pos_monitor.sync_live_positions(market_service)
                     open_now = len(pos_monitor.active_positions)
+                    max_pos = settings.max_concurrent_positions
+                    action = "SCANNING_FOR_ENTRY" if open_now < max_pos else "MANAGING_ACTIVE"
+                    loguru_logger.info(
+                        "TICK_CHECK | Live Open Positions: {count}/{max_pos} | Action: {action}",
+                        count=open_now,
+                        max_pos=max_pos,
+                        action=action,
+                    )
                     if sync_info.get("purged") or open_now < prev_open:
                         logger.info(
                             f"Position state reset ({prev_open}->{open_now}, "
@@ -356,10 +418,17 @@ class BreakoutEngine:
                     else:
                         logger.debug(f"Cycle {cycles}: reusing {len(candidates)} cached candidates")
 
-                    # 3. Evaluate all candidates concurrently (bounded by semaphore)
-                    if candidates:
+                    # 3. Auto-scan & open when flat or below MAX_CONCURRENT_POSITIONS
+                    if open_now < max_pos and candidates:
                         await asyncio.gather(*[_eval_bounded(c, cycles) for c in candidates])
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
+                    loguru_logger.opt(exception=True).error(
+                        "WATCHDOG_TICK_ERROR | cycle={cycle} error={err}",
+                        cycle=cycles,
+                        err=str(e),
+                    )
                     logger.error(f"Monitor cycle {cycles} error: {e}")
                     universe_ts = 0.0  # force universe retry next loop
 
@@ -375,11 +444,16 @@ class BreakoutEngine:
 
                 # Fast cadence until all slots are filled; normal cadence
                 # once the portfolio is at MAX_CONCURRENT_POSITIONS.
-                if open_count < settings.max_concurrent_positions:
-                    sleep_for = flat_interval
-                else:
-                    sleep_for = interval
-                await asyncio.sleep(max(0.0, sleep_for - elapsed))
+                try:
+                    if open_count < settings.max_concurrent_positions:
+                        sleep_for = flat_interval
+                    else:
+                        sleep_for = interval
+                    await asyncio.sleep(max(0.0, sleep_for - elapsed))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as sleep_err:
+                    loguru_logger.warning("Tick sleep error: {err}", err=str(sleep_err))
         finally:
             stop_event.set()
             fast_task.cancel()

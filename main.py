@@ -11,14 +11,17 @@ import signal
 import sys
 from pathlib import Path
 
+from loguru import logger as loguru_logger
+
 from config.settings import get_settings, Settings
 from graph.workflow import create_engine, BreakoutEngine
 
 # Configure logging
 def setup_logging(level: str = "INFO") -> None:
-    """Configure structured logging."""
+    """Configure structured logging (stdlib + loguru)."""
     log_dir = Path("logs")
     log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "breakout_engine.log"
     log_format = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
     logging.basicConfig(
         level=getattr(logging, level.upper()),
@@ -26,8 +29,21 @@ def setup_logging(level: str = "INFO") -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=[
             logging.StreamHandler(sys.stdout),
-            logging.FileHandler(log_dir / "breakout_engine.log"),
+            logging.FileHandler(log_file),
         ],
+    )
+
+    # Route loguru (gate_logger + watchdog structured errors) to stdout & log file
+    loguru_logger.remove()
+    loguru_format = "{time:YYYY-MM-DD HH:mm:ss} | {level:<8} | {name}:{function} | {message}"
+    loguru_logger.add(sys.stdout, level=level.upper(), format=loguru_format)
+    loguru_logger.add(
+        str(log_file),
+        level=level.upper(),
+        format=loguru_format,
+        rotation="25 MB",
+        retention=5,
+        enqueue=True,
     )
     
     # Reduce noise from libraries
@@ -56,18 +72,29 @@ class EngineRunner:
         logging.info("Starting Breakout LangGraph Engine")
         logging.info(f"Settings: exchange={get_settings().exchange_id}, "
                      f"market={get_settings().exchange_market_type}, "
-                     f"model={get_settings().openrouter_model}")
+                     f"model={get_settings().openrouter_model}, "
+                     f"tick_interval={get_settings().tick_trigger_interval_seconds}s")
         
         try:
-            await self.engine.run_continuous(
-                monitor_interval=monitor_interval,
-                max_cycles=max_cycles,
-            )
+            while not self._shutdown:
+                try:
+                    await self.engine.run_continuous(
+                        monitor_interval=monitor_interval,
+                        max_cycles=max_cycles,
+                    )
+                    break  # Normal completion (e.g. max_cycles reached)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    loguru_logger.opt(exception=True).error(
+                        "WATCHDOG_RECOVER | EngineRunner caught unhandled error: {err}; restarting loop in 5s",
+                        err=str(e),
+                    )
+                    if max_cycles is not None:
+                        break
+                    await asyncio.sleep(5.0)
         except asyncio.CancelledError:
             logging.info("Engine cancelled")
-        except Exception as e:
-            logging.exception(f"Engine error: {e}")
-            raise
         finally:
             await self.engine.stop()
             logging.info("Engine stopped")

@@ -1,11 +1,12 @@
 """5-Minute (5m) open-position monitor with cross-broker profit-floor protection."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from config.settings import get_settings
 from services.profit_floor_store import ProfitFloorStore, resolve_profit_floor_db
@@ -104,6 +105,13 @@ class PositionMonitorService:
         # Throttle protective-order repair attempts per position (exchange/network
         # errors must not be retried every 1s tick).
         self._protective_retry_after: dict[str, float] = {}
+        self._thread_purge_callback: Callable[[str], Awaitable[None]] | None = None
+
+    def set_thread_purge_callback(
+        self, cb: Callable[[str], Awaitable[None]] | None
+    ) -> None:
+        """Register an async callback to clear stuck LangGraph thread_id checkpoints."""
+        self._thread_purge_callback = cb
 
     # ------------------------------------------------------------------
     # Persistence + cross-broker helpers
@@ -213,9 +221,22 @@ class PositionMonitorService:
             if cooldown_seconds is not None
             else float(getattr(self.settings, "post_profit_floor_cooldown_seconds", 180))
         )
+        if cooldown > 0:
+            cooldown = max(180.0, min(900.0, cooldown))
         now = now_ts if now_ts is not None else time.time()
         if cooldown > 0:
             self._cooldown_until[_normalize_symbol(pos.perp_ticker or pos.symbol)] = now + cooldown
+
+        # Purge any stuck per-coin LangGraph thread_id execution lock
+        if self._thread_purge_callback is not None:
+            tf = str(getattr(self.settings, "primary_timeframe", "5m") or "5m")
+            canonical_tid = f"perp_breakout:{str(pos.exchange).lower()}:{pos.symbol}:{tf}"
+            for tid in {t for t in (pos.thread_id, canonical_tid) if t}:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(self._thread_purge_callback(tid))
+                except RuntimeError:
+                    pass
 
         # Any realized loss / stop-out / negative-PnL disappearance arms the
         # 1-hour standby so the same volatile symbol is not re-entered.
@@ -583,18 +604,27 @@ class PositionMonitorService:
                     now_ts=now,
                 )
 
-            if protect and now >= float(self._protective_retry_after.get(key, 0.0)):
-                try:
-                    if await self._ensure_protective_orders(market_service, lp, pos):
-                        protected += 1
-                        self._protective_retry_after[key] = now + 300.0
-                    else:
-                        # Retry at most once per minute; avoids hammering the
-                        # exchange when a broker rejects reduceOnly brackets.
+            if protect:
+                has_sl = float(lp.get("stop_loss") or 0.0) > 0 or bool(pos.sl_order_id)
+                has_tp = (
+                    float(lp.get("take_profit") or 0.0) > 0
+                    or int(lp.get("tp_count") or 0) > 0
+                    or bool(pos.tp_order_ids)
+                )
+                if has_sl and has_tp:
+                    self._protective_retry_after.pop(key, None)
+                elif now >= float(self._protective_retry_after.get(key, 0.0)):
+                    try:
+                        if await self._ensure_protective_orders(market_service, lp, pos):
+                            protected += 1
+                            self._protective_retry_after.pop(key, None)
+                        else:
+                            # Retry at most once per minute; avoids hammering the
+                            # exchange when a broker rejects reduceOnly brackets.
+                            self._protective_retry_after[key] = now + 60.0
+                    except Exception as exc:
                         self._protective_retry_after[key] = now + 60.0
-                except Exception as exc:
-                    self._protective_retry_after[key] = now + 60.0
-                    logger.warning(f"Protective order check failed for {key}: {exc}")
+                        logger.warning(f"Protective order check failed for {key}: {exc}")
 
         # Purge positions that vanished from the exchange (SL/TP/manual close).
         purged = 0
@@ -729,6 +759,10 @@ class PositionMonitorService:
                 tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", TP1_ROI_PCT)),
                 tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", TP2_ROI_PCT)),
             )
+            if levels.sl_price_pct >= (0.90 / max(1.0, lev)):
+                raise ValueError(
+                    f"SL distance {levels.sl_price_pct:.4f} not strictly tighter than isolated liq distance"
+                )
         except Exception as exc:
             logger.warning(f"ROI level repair skipped for {broker}:{pos.symbol}: {exc}")
             return False
