@@ -28,6 +28,11 @@ from services.webhook_service import WebhookService, get_webhook_service
 
 logger = logging.getLogger(__name__)
 
+# Atomic slot reservation so concurrent per-coin evaluations cannot overshoot
+# MAX_CONCURRENT_POSITIONS (e.g. open 6 when the cap is 5).
+_PENDING_ENTRY_LOCK = asyncio.Lock()
+_PENDING_ENTRIES = 0
+
 
 # --- Node: Fetch Market Data ---
 async def fetch_market_data_node(state: CoinMonitorState) -> Command:
@@ -777,7 +782,32 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Immediately dispatch PERPETUAL signal to WEBHOOK_URL (the receiver
         # enforces the cross-broker single-symbol lock before fan-out).
         payload = trade_decision.to_webhook_payload()
-        result = await webhook_service.send_signal(payload)
+
+        # Atomic slot reservation: concurrent per-coin tasks must never push
+        # the live position count above MAX_CONCURRENT_POSITIONS.
+        global _PENDING_ENTRIES
+        async with _PENDING_ENTRY_LOCK:
+            try:
+                from services.position_monitor_service import get_position_monitor
+                live_open = len(get_position_monitor().active_positions) + _PENDING_ENTRIES
+            except Exception:
+                live_open = active_positions + _PENDING_ENTRIES
+            if live_open >= settings.max_concurrent_positions:
+                gate_logger.bind(symbol=symbol, reason="max_positions").info(
+                    "execution skip | {sym} reason=max_positions open={open}",
+                    sym=symbol, open=live_open,
+                )
+                trade_decision.status = "rejected"
+                trade_decision.error = f"max_positions ({live_open}/{settings.max_concurrent_positions})"
+                trade_decisions[symbol] = trade_decision
+                continue
+            _PENDING_ENTRIES += 1
+
+        try:
+            result = await webhook_service.send_signal(payload)
+        finally:
+            async with _PENDING_ENTRY_LOCK:
+                _PENDING_ENTRIES = max(0, _PENDING_ENTRIES - 1)
 
         resp_body = result.get("response") if isinstance(result.get("response"), dict) else {}
         resp_status = str(resp_body.get("status") or "").lower()

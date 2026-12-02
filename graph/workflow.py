@@ -339,9 +339,14 @@ class BreakoutEngine:
                         )
                         universe_ts = now
                         if candidates:
+                            from collections import Counter
+                            broker_counts = Counter(
+                                str(getattr(c, "exchange", "?")).lower() for c in candidates
+                            )
                             logger.info(
                                 f"Cycle {cycles}: universe refreshed -> {len(candidates)} eligible "
-                                f"PERPETUAL coins (>${settings.min_market_cap_usd:,.0f} cap or live-verified)"
+                                f"PERPETUAL coins brokers={dict(broker_counts)} "
+                                f"(>${settings.min_market_cap_usd:,.0f} cap or live-verified)"
                             )
                         else:
                             logger.warning(

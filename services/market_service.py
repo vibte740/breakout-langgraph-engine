@@ -795,8 +795,25 @@ class MarketService:
                 order = await client.create_order(resolved_sym, "market", close_side, fmt_qty, None, params)
                 return {"closed": True, "order": order}
             except Exception as e:
+                msg = str(e)
+                # OKX net-mode rejects reduceOnly (error 51205). A plain market
+                # order for the exact position qty flattens it safely.
+                if "reduce only" in msg.lower() or "51205" in msg:
+                    try:
+                        order = await client.create_order(
+                            resolved_sym, "market", close_side, fmt_qty, None, {}
+                        )
+                        logger.info(
+                            f"[{exchange_id}] close_position_reduce_only used net-mode fallback on {resolved_sym}"
+                        )
+                        return {"closed": True, "order": order, "fallback": "no_reduce_only"}
+                    except Exception as fallback_err:
+                        logger.error(
+                            f"[{exchange_id}] net-mode close fallback failed on {resolved_sym}: {fallback_err}"
+                        )
+                        return {"closed": False, "error": str(fallback_err)}
                 logger.error(f"[{exchange_id}] close_position_reduce_only failed on {resolved_sym}: {e}")
-                return {"closed": False, "error": str(e)}
+                return {"closed": False, "error": msg}
 
 
 # Singleton instance getter
