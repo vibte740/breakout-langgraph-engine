@@ -146,8 +146,8 @@ async def test_fresh_pulse_is_dispatched():
     assert decision.status == "executed"
     webhook.send_signal.assert_awaited_once()
     payload = webhook.send_signal.await_args.args[0]
-    assert payload["leverage"] == 10
-    # Deterministic ROI levels: exact TP1 (12% ROI) / SL (8% ROI), no pullback.
+    assert payload["leverage"] == 5
+    # Deterministic ROI levels: exact TP1 (8% ROI) / SL (8% ROI), no pullback.
     assert payload["take_profit"] == pytest.approx(signal.take_profit)
     assert payload["stop_loss"] == pytest.approx(signal.stop_loss)
 

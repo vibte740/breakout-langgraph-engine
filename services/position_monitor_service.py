@@ -58,9 +58,9 @@ class TrackedPosition:
     tp1: float
     tp2: float
     tp3: float
-    tp1_close_pct: float = 0.45
-    tp2_close_pct: float = 0.30
-    tp3_close_pct: float = 0.25
+    tp1_close_pct: float = 0.50
+    tp2_close_pct: float = 0.50
+    tp3_close_pct: float = 0.0
     atr_5m: float = 0.0
     opened_at_ts: float = field(default_factory=time.time)
     tp1_hit: bool = False
@@ -675,7 +675,7 @@ class PositionMonitorService:
             broker = str(lp.get("broker") or "").lower()
             symbol = str(lp.get("symbol") or "")
             entry = float(lp.get("entry_price") or 0.0)
-            lev = float(lp.get("leverage") or getattr(self.settings, "target_leverage", 10) or 10)
+            lev = float(lp.get("leverage") or getattr(self.settings, "target_leverage", 5) or 5)
             side = str(lp.get("side") or "long")
             if not broker or not symbol or entry <= 0:
                 continue
@@ -747,7 +747,7 @@ class PositionMonitorService:
         lev = float(
             pos.leverage
             or lp.get("leverage")
-            or getattr(self.settings, "target_leverage", 10)
+            or getattr(self.settings, "target_leverage", 5)
             or 10
         )
         try:

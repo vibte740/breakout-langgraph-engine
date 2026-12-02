@@ -175,7 +175,7 @@ class StrategyService:
         atr_period: int = 14,
         atr_multiplier_sl: float = 1.35,
         atr_multiplier_tp: float = 2.8,
-        min_risk_reward: float = 1.5,
+        min_risk_reward: float = 1.2,
         breakout_lookback: int = 20,
         volume_spike_multiplier: float = 2.0,
         min_candle_body_ratio: float = 0.5,
@@ -186,9 +186,9 @@ class StrategyService:
         tp1_atr_min_mult: float = 0.70,
         tp2_atr_min_mult: float = 1.30,
         tp3_atr_min_mult: float = 2.10,
-        tp1_close_pct: float = 0.45,
-        tp2_close_pct: float = 0.30,
-        tp3_close_pct: float = 0.25,
+        tp1_close_pct: float = 0.50,
+        tp2_close_pct: float = 0.50,
+        tp3_close_pct: float = 0.0,
         sl_min_pct: float = 0.0035,
         sl_max_atr_mult: float = 2.0,
         sl_max_pct: float = 0.018,
@@ -199,9 +199,11 @@ class StrategyService:
         macd_slow_length: int = 26,
         macd_signal_length: int = 9,
         macd_source: str = "close",
-        exhaustion_atr_mult: float = 2.2,
+        exhaustion_atr_mult: float = 1.8,
         max_breakout_wick_ratio: float = 0.35,
-        min_breakout_volume_multiplier: float = 1.6,
+        min_breakout_volume_multiplier: float = 1.75,
+        max_single_bar_spike_pct: float = 0.01,
+        require_htf_alignment: bool = True,
     ):
         self.atr_period = atr_period
         self.atr_multiplier_sl = atr_multiplier_sl
@@ -229,7 +231,9 @@ class StrategyService:
         self.exhaustion_atr_mult = float(exhaustion_atr_mult)
         self.max_breakout_wick_ratio = float(max_breakout_wick_ratio)
         self.min_breakout_volume_multiplier = float(min_breakout_volume_multiplier)
-        # The closed-candle rule requires at least a 1.6x 20-bar volume surge.
+        self.max_single_bar_spike_pct = float(max_single_bar_spike_pct)
+        self.require_htf_alignment = bool(require_htf_alignment)
+        # The closed-candle rule requires at least a 1.75x 20-bar volume surge.
         self.volume_spike_multiplier = max(
             float(volume_spike_multiplier), self.min_breakout_volume_multiplier
         )
@@ -373,8 +377,11 @@ class StrategyService:
         if candle_range <= 0 or close_px <= 0:
             return None
         open_ts = int(getattr(last, "timestamp", 0) or 0)
-        # CCXT candle timestamps are bar-open times; the 5m bar closes 300s later.
-        close_ts = (open_ts + 300_000) if open_ts > 0 else 0
+        # CCXT candle timestamps are bar-open times. The trigger timeframe is 1m
+        # (60s); fall back to 5m (300s) for legacy 5m market data.
+        tf = str(getattr(market_data, "timeframe", "1m") or "1m").strip().lower()
+        bar_ms = 60_000 if tf in {"1m", "1min", "min", "minute"} else 300_000
+        close_ts = (open_ts + bar_ms) if open_ts > 0 else 0
         return {
             "open": open_px,
             "high": high,
@@ -401,19 +408,82 @@ class StrategyService:
         signal.breakout_candle_wick_ratio = wick / float(candle["range"])
         signal.breakout_candle_close_ts = int(candle["close_ts"])
 
+    @staticmethod
+    def evaluate_timeframe_bias(df: pd.DataFrame, *, lookback: int = 20) -> dict[str, Any]:
+        """EMA trend + BOS/CHOCH swing levels for a closed-candle DataFrame.
+
+        Returns ``trend`` (bullish/bearish/neutral), ``bos`` (bullish/bearish/none)
+        and the prior swing high/low used by the clear-path gate.
+        """
+        empty = {
+            "trend": "neutral",
+            "bos": "none",
+            "ema_fast": 0.0,
+            "ema_slow": 0.0,
+            "swing_high": 0.0,
+            "swing_low": 0.0,
+        }
+        if df is None or len(df) < 50:
+            return empty
+        closes = df["close"].astype(float)
+        highs = df["high"].astype(float)
+        lows = df["low"].astype(float)
+        ema_fast = float(closes.ewm(span=20, adjust=False).mean().iloc[-1])
+        ema_slow = float(closes.ewm(span=50, adjust=False).mean().iloc[-1])
+        win = min(lookback, max(2, len(df) - 1))
+        swing_high = float(highs.iloc[-(win + 1):-1].max())
+        swing_low = float(lows.iloc[-(win + 1):-1].min())
+        last = float(closes.iloc[-1])
+        bos = "bullish" if last > swing_high else ("bearish" if last < swing_low else "none")
+        ema_bull = ema_fast > ema_slow
+        ema_bear = ema_fast < ema_slow
+        if ema_bull and bos != "bearish":
+            trend = "bullish"
+        elif ema_bear and bos != "bullish":
+            trend = "bearish"
+        else:
+            trend = "neutral"
+        return {
+            "trend": trend,
+            "bos": bos,
+            "ema_fast": ema_fast,
+            "ema_slow": ema_slow,
+            "swing_high": swing_high,
+            "swing_low": swing_low,
+        }
+
+    @staticmethod
+    def clear_path_to_tp1(
+        *,
+        direction: str,
+        entry_price: float,
+        tp1_price: float,
+        resistance_15m: float,
+        support_15m: float,
+    ) -> tuple[bool, str]:
+        """Reject if an opposing 15m swing sits between entry and TP1."""
+        if direction == "long":
+            if 0 < resistance_15m < tp1_price and resistance_15m > entry_price:
+                return False, "opposing_15m_resistance_before_tp1"
+        else:
+            if 0 < support_15m < entry_price and support_15m > tp1_price:
+                return False, "opposing_15m_support_before_tp1"
+        return True, "clear_path"
+
     def detect_breakout(
         self,
         market_data: MarketData,
         diagnostics: dict[str, Any] | None = None,
     ) -> BreakoutSignal | None:
         """
-        Detect a strict closed-5m-candle Donchian breakout.
+        Detect a strict closed-1m-candle Donchian breakout/impulse.
 
-        The just-closed candle must:
+        The just-closed 1m candle must:
           - close cleanly beyond the prior Donchian level,
+          - align with the 5m and 15m EMA/BOS bias,
           - have a directional body with a small rejection wick (<= 35% of range),
-          - print >= 1.6x the 20-bar average volume,
-          - not be an exhausted blow-off/capitulation candle (> 2.2 * ATR).
+          - print >= 1.75x the 20-bar average 1m volume,
+          - not be exhausted (> 1.8 * ATR(1m) or > 1.0% single-bar range).
         Live price must still be beyond the breakout level (no re-entry/bounce).
         """
         current_price = market_data.current_price
@@ -445,18 +515,40 @@ class StrategyService:
         # Exhausted blow-off / capitulation candle: the move has already spent itself.
         if candle and atr > 0 and float(candle["range"]) > self.exhaustion_atr_mult * atr:
             _mark(
-                "exhausted_5m_candle",
+                "exhausted_1m_candle",
                 candle_range=float(candle["range"]),
                 range_atr=float(candle["range"]) / atr,
                 max_atr=self.exhaustion_atr_mult,
             )
             return None
+        if candle and float(candle["close"]) > 0:
+            spike_pct = float(candle["range"]) / float(candle["close"])
+            if spike_pct > self.max_single_bar_spike_pct:
+                _mark(
+                    "single_bar_spike_exhausted",
+                    spike_pct=spike_pct,
+                    max_spike_pct=self.max_single_bar_spike_pct,
+                )
+                return None
 
         direction: str | None = None
         if ref_price > donchian_high:
             direction = "long"
         elif ref_price < donchian_low:
             direction = "short"
+
+        # Hybrid-timeframe gate: the 1m trigger must agree with both the 5m and
+        # 15m EMA/BOS bias. Missing/neutral bias fails closed in production.
+        if self.require_htf_alignment and direction:
+            wanted = "bullish" if direction == "long" else "bearish"
+            if market_data.bias_5m_trend != wanted or market_data.bias_15m_trend != wanted:
+                _mark(
+                    "htf_bias_misaligned",
+                    direction=direction,
+                    bias_5m=market_data.bias_5m_trend,
+                    bias_15m=market_data.bias_15m_trend,
+                )
+                return None
 
         if direction == "long":
             if candle:
@@ -539,6 +631,8 @@ class StrategyService:
             donchian_high=donchian_high,
             donchian_low=donchian_low,
             confirmed=False,
+            bias_5m_trend=market_data.bias_5m_trend,
+            bias_15m_trend=market_data.bias_15m_trend,
         )
         self._apply_candle_metadata(signal, candle, direction)
         _mark("signal", direction=direction, breakout_strength=breakout_strength)
@@ -655,6 +749,8 @@ class StrategyService:
                     donchian_high=donchian_high,
                     donchian_low=donchian_low,
                     confirmed=False,
+                    bias_5m_trend=market_data.bias_5m_trend,
+                    bias_15m_trend=market_data.bias_15m_trend,
                 )
             if diagnostics is not None:
                 diagnostics.update(reason="macd_rr", blended_rr=tiers.blended_rr)
@@ -711,6 +807,8 @@ class StrategyService:
                     donchian_high=donchian_high,
                     donchian_low=donchian_low,
                     confirmed=False,
+                    bias_5m_trend=market_data.bias_5m_trend,
+                    bias_15m_trend=market_data.bias_15m_trend,
                 )
             if diagnostics is not None:
                 diagnostics.update(reason="macd_rr", blended_rr=tiers.blended_rr)
@@ -804,16 +902,18 @@ def create_strategy_service(settings) -> StrategyService:
         tp1_atr_min_mult=getattr(settings, "tp1_atr_min_mult", 0.70),
         tp2_atr_min_mult=getattr(settings, "tp2_atr_min_mult", 1.30),
         tp3_atr_min_mult=getattr(settings, "tp3_atr_min_mult", 2.10),
-        tp1_close_pct=getattr(settings, "tp1_close_pct", 0.45),
-        tp2_close_pct=getattr(settings, "tp2_close_pct", 0.30),
-        tp3_close_pct=getattr(settings, "tp3_close_pct", 0.25),
+        tp1_close_pct=getattr(settings, "tp1_close_pct", 0.50),
+        tp2_close_pct=getattr(settings, "tp2_close_pct", 0.50),
+        tp3_close_pct=getattr(settings, "tp3_close_pct", 0.0),
         sl_min_pct=getattr(settings, "sl_min_pct", 0.0035),
         sl_max_atr_mult=getattr(settings, "sl_max_atr_mult", 2.0),
         sl_max_pct=getattr(settings, "sl_max_pct", 0.018),
         taker_fee_rate=getattr(settings, "taker_fee_rate", 0.00055),
         slippage_buffer_pct=getattr(settings, "slippage_buffer_pct", 0.0005),
         min_tp_fee_mult=getattr(settings, "min_tp_fee_mult", 2.5),
-        exhaustion_atr_mult=getattr(settings, "exhaustion_atr_mult", 2.2),
+        exhaustion_atr_mult=getattr(settings, "exhaustion_atr_mult", 1.8),
         max_breakout_wick_ratio=getattr(settings, "max_breakout_wick_ratio", 0.35),
-        min_breakout_volume_multiplier=getattr(settings, "min_breakout_volume_multiplier", 1.6),
+        min_breakout_volume_multiplier=getattr(settings, "min_breakout_volume_multiplier", 1.75),
+        max_single_bar_spike_pct=getattr(settings, "max_single_bar_spike_pct", 0.01),
+        require_htf_alignment=True,
     )

@@ -41,6 +41,15 @@ class MarketData(BaseModel):
     macd_hist_prev: float = 0.0
     swing_high_5m: float = 0.0
     swing_low_5m: float = 0.0
+    # Hybrid-timeframe context: 5m/15m bias, BOS/CHOCH and 15m swing levels.
+    bias_5m_trend: str = "neutral"
+    bias_15m_trend: str = "neutral"
+    bias_5m_bos: str = "none"
+    bias_15m_bos: str = "none"
+    bias_5m_swing_high: float = 0.0
+    bias_5m_swing_low: float = 0.0
+    bias_15m_swing_high: float = 0.0
+    bias_15m_swing_low: float = 0.0
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
 
@@ -70,9 +79,9 @@ class BreakoutSignal(BaseModel):
     # a newer 1m candle has opened (or age > STALE_PULSE_MAX_AGE_SECONDS).
     breakout_detected_at: float = Field(default_factory=time.time)
     breakout_1m_open_ms: int = 0
-    # Closed 5m breakout candle metadata. The entry must occur in the first
-    # 30 seconds of the bar immediately after this candle closes, and price must
-    # not have chased more than 0.25 * ATR(5m) away from breakout_candle_close.
+    # Closed 1m trigger candle metadata. The entry must occur in the first
+    # 15 seconds of the bar immediately after this candle closes, and price must
+    # not have chased more than 0.25 * ATR(1m) away from breakout_candle_close.
     breakout_candle_open: float = 0.0
     breakout_candle_close: float = 0.0
     breakout_candle_high: float = 0.0
@@ -80,7 +89,9 @@ class BreakoutSignal(BaseModel):
     breakout_candle_range: float = 0.0
     breakout_candle_volume: float = 0.0
     breakout_candle_wick_ratio: float = 0.0
-    breakout_candle_close_ts: int = 0  # epoch milliseconds of the 5m bar close
+    breakout_candle_close_ts: int = 0  # epoch milliseconds of the 1m bar close
+    bias_5m_trend: str = "neutral"
+    bias_15m_trend: str = "neutral"
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
     @field_validator("risk_reward")
@@ -112,7 +123,7 @@ class TradeDecision(BaseModel):
     take_profit_1: float = 0.0
     take_profit_2: float = 0.0
     take_profit_3: float = 0.0
-    tp_allocations: list[float] = Field(default_factory=lambda: [0.45, 0.30, 0.25])
+    tp_allocations: list[float] = Field(default_factory=lambda: [0.50, 0.50, 0.0])
     breakeven_price: float = 0.0
     risk_reward: float
     position_size_pct: float  # % of equity
@@ -138,7 +149,7 @@ class TradeDecision(BaseModel):
         tp1 = self.take_profit_1 or self.signal.take_profit_1 or self.take_profit
         tp2 = self.take_profit_2 or self.signal.take_profit_2 or self.take_profit
         tp3 = self.take_profit_3 or self.signal.take_profit_3 or self.take_profit
-        shares = self.tp_allocations if len(self.tp_allocations) == 3 else [0.45, 0.30, 0.25]
+        shares = self.tp_allocations if len(self.tp_allocations) == 3 else [0.50, 0.50, 0.0]
         return [
             {"tier": "TP1", "price": tp1, "close_pct": shares[0]},
             {"tier": "TP2", "price": tp2, "close_pct": shares[1]},
@@ -172,9 +183,12 @@ class TradeDecision(BaseModel):
             "leverage": self.leverage,
             "margin_mode": self.margin_mode,
             "risk_reward": self.risk_reward,
-            "strategy": "breakout_langgraph_5m",
+            "strategy": "breakout_langgraph_1m",
             "origin": "lg",
-            "timeframe": "5m",
+            "timeframe": "1m",
+            "trigger_timeframe": "1m",
+            "bias_5m": self.signal.bias_5m_trend,
+            "bias_15m": self.signal.bias_15m_trend,
             "breakout_level": self.signal.breakout_price,
             "breakout_candle_close": self.signal.breakout_candle_close,
             "breakout_candle_close_ts": self.signal.breakout_candle_close_ts,
@@ -232,7 +246,8 @@ class TradeDecision(BaseModel):
             "ccxt_symbol": self.symbol,
             "thread_id": self.thread_id,
             "session_id": self.thread_id,
-            "strategy": "breakout_langgraph_5m",
+            "strategy": "breakout_langgraph_1m",
+            "timeframe": "1m",
             "origin": "lg",
             "side": "LONG" if self.direction == "long" else "SHORT",
             "leverage": self.leverage,

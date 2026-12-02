@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+import pandas as pd
 from langchain_openai import ChatOpenAI
 from langgraph.types import Command
 from loguru import logger as gate_logger
@@ -46,30 +47,43 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
     market_service = await get_market_service()
     strategy_service = create_strategy_service(settings)
     
-    # Confirmation candles are not consumed by confirm_breakout (price-hold only),
-    # so skip the 15m fetch entirely and halve exchange round-trips.
-    ohlcv_data = await market_service.fetch_all_market_data(
+    # Hybrid fetch: 1m closed-candle trigger + 5m/15m structure. The 15m fetch
+    # also supplies clear-path swing levels; the 5m fetch supplies EMA/BOS bias.
+    trigger_data = await market_service.fetch_all_market_data(
         symbols=symbols,
         primary_tf=settings.primary_timeframe,
-        confirm_tf=None,
-        limit=120,
+        confirm_tf=settings.confirmation_timeframe,
+        limit=160,
     )
-    
+    structure_data = await market_service.fetch_all_market_data(
+        symbols=symbols,
+        primary_tf=getattr(settings, "structure_timeframe", "5m"),
+        confirm_tf=None,
+        limit=160,
+    )
+
     market_data_dict = {}
     errors = {}
     
+    def _closed_df(raw: list[list[float]]) -> pd.DataFrame:
+        frame = market_service.ohlcv_to_dataframe(raw)
+        if settings.use_closed_candles and len(frame) > 1:
+            frame = frame.iloc[:-1]
+        return frame
+
     for symbol in symbols:
-        primary_ohlcv, _ = ohlcv_data.get(symbol, ([], []))
+        primary_ohlcv, confirmation_ohlcv = trigger_data.get(symbol, ([], []))
+        structure_ohlcv, _ = structure_data.get(symbol, ([], []))
         
         if not primary_ohlcv:
             errors[symbol] = "No OHLCV data returned"
             market_data_dict[symbol] = None
             continue
         
-        # Convert to DataFrame and evaluate closed candles only
-        primary_df = market_service.ohlcv_to_dataframe(primary_ohlcv)
-        if settings.use_closed_candles and len(primary_df) > 1:
-            primary_df = primary_df.iloc[:-1]
+        # Convert to DataFrames and evaluate closed candles only.
+        primary_df = _closed_df(primary_ohlcv)
+        confirm_df = _closed_df(confirmation_ohlcv)
+        structure_df = _closed_df(structure_ohlcv)
         
         if primary_df.empty:
             errors[symbol] = "Empty primary timeframe data"
@@ -87,9 +101,13 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
             market_data_dict[symbol] = None
             continue
         
+        # 5m/15m EMA + BOS/CHOCH structure context.
+        bias_5m = strategy_service.evaluate_timeframe_bias(structure_df)
+        bias_15m = strategy_service.evaluate_timeframe_bias(confirm_df)
+
         # Build MarketData object. Indicators/breakout structure use the
-        # just-closed candle above, but current_price stays live (the forming
-        # candle's latest close) so the entry gate can reject a chase/bounce.
+        # just-closed 1m candle above, but current_price stays live (the forming
+        # 1m candle's latest close) so the entry gate can reject a chase/bounce.
         closed_close = float(primary_df["close"].iloc[-1])
         current_price = closed_close
         if primary_ohlcv:
@@ -118,6 +136,14 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
             ohlcv=ohlcv_list,
             current_price=float(current_price),
             closed_candle_close=float(closed_close),
+            bias_5m_trend=str(bias_5m.get("trend", "neutral")),
+            bias_15m_trend=str(bias_15m.get("trend", "neutral")),
+            bias_5m_bos=str(bias_5m.get("bos", "none")),
+            bias_15m_bos=str(bias_15m.get("bos", "none")),
+            bias_5m_swing_high=float(bias_5m.get("swing_high", 0.0) or 0.0),
+            bias_5m_swing_low=float(bias_5m.get("swing_low", 0.0) or 0.0),
+            bias_15m_swing_high=float(bias_15m.get("swing_high", 0.0) or 0.0),
+            bias_15m_swing_low=float(bias_15m.get("swing_low", 0.0) or 0.0),
             **indicators,
         )
         
@@ -157,8 +183,8 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
         signal = strategy_service.detect_breakout(market_data, diagnostics=diagnostics)
         
         # --- Step 2: Optional MACD fallback (off by default). Any fallback
-        # signal still has to carry the same closed-5m candle metadata and pass
-        # the downstream 30s impulse gate. ---
+        # signal still has to carry the same closed-1m candle metadata and pass
+        # the downstream 15s impulse gate. ---
         if not signal and getattr(settings, "enable_macd_fallback", False):
             macd_diags: dict[str, Any] = {}
             macd_signal = strategy_service.detect_macd_breakout(market_data, diagnostics=macd_diags)
@@ -194,8 +220,8 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             # Confirm on higher timeframe
             signal = strategy_service.confirm_breakout(signal, market_data)
 
-            # Deterministic ROI brackets: replace ATR/random levels with exact
-            # 8% ROI SL, 12% ROI TP1 and 14% ROI TP2 at the target leverage.
+            # Deterministic ROI brackets: exact 8% ROI SL, 8% ROI TP1 and
+            # 12% ROI TP2 at 5x isolated leverage (1.60% / 1.60% / 2.40% price).
             if getattr(settings, "use_roi_sl_tp", True):
                 try:
                     levels = compute_roi_levels(
@@ -203,8 +229,8 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                         signal.direction,
                         getattr(settings, "target_leverage", settings.default_leverage),
                         sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                        tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.12),
-                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.14),
+                        tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.08),
+                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.12),
                     )
                     signal.stop_loss = levels.sl
                     signal.take_profit = levels.tp1
@@ -212,7 +238,15 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                     signal.take_profit_2 = levels.tp2
                     signal.take_profit_3 = levels.tp2
                     signal.breakeven_price = signal.entry_price
-                    signal.risk_reward = (levels.tp1_price_pct / levels.sl_price_pct) if levels.sl_price_pct > 0 else 0.0
+                    w1 = float(getattr(settings, "tp1_close_pct", 0.50) or 0.0)
+                    w2 = float(getattr(settings, "tp2_close_pct", 0.50) or 0.0)
+                    blended = (
+                        (levels.tp1_price_pct * w1 + levels.tp2_price_pct * w2)
+                        / (levels.sl_price_pct * (w1 + w2))
+                        if levels.sl_price_pct > 0 and (w1 + w2) > 0
+                        else 0.0
+                    )
+                    signal.risk_reward = blended
                 except Exception as roi_exc:
                     gate_logger.bind(symbol=symbol, reason="roi_level_error").warning(
                         "roi level computation failed | {sym} error={err}", sym=symbol, err=roi_exc
@@ -222,9 +256,28 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                 breakout_signals[symbol] = None
                 continue
 
+            # Clear-path gate: no opposing 15m swing between entry and TP1.
+            path_ok, path_reason = strategy_service.clear_path_to_tp1(
+                direction=signal.direction,
+                entry_price=signal.entry_price,
+                tp1_price=signal.take_profit_1,
+                resistance_15m=market_data.bias_15m_swing_high,
+                support_15m=market_data.bias_15m_swing_low,
+            )
+            if not path_ok:
+                gate_logger.bind(symbol=symbol, reason=path_reason).info(
+                    "entry skip | {sym} reason={reason} entry={entry:.8g} tp1={tp1:.8g}",
+                    sym=symbol,
+                    reason=path_reason,
+                    entry=signal.entry_price,
+                    tp1=signal.take_profit_1,
+                )
+                breakout_signals[symbol] = None
+                continue
+
             # Drop stale/chased signals before the AI gatekeeper so we never
             # spend an LLM call on an entry that cannot be executed.
-            gate_ok, gate_reason, gate_details = evaluate_5m_impulse_gate(
+            gate_ok, gate_reason, gate_details = evaluate_1m_impulse_gate(
                 signal, market_data
             )
             if not gate_ok:
@@ -307,7 +360,7 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
         # Build prompt for AI gatekeeper
         structure = strategy.evaluate_market_structure(market_data)
         
-        prompt = f"""You are a fast 5-minute perpetual breakout scalp gatekeeper. Approve valid high-momentum pump/dump setups; do NOT require multi-hour trend confirmation.
+        prompt = f"""You are a fast 1-minute perpetual breakout impulse gatekeeper. Approve valid high-momentum pump/dump setups aligned with 5m/15m structure; do NOT require multi-hour trend confirmation.
 
 SYMBOL: {symbol}
 DIRECTION: {signal.direction.upper()}
@@ -325,14 +378,16 @@ MARKET STRUCTURE:
 - Momentum: {structure['momentum']} (RSI: {market_data.rsi:.1f})
 - Price vs EMA20: {structure['price_vs_ema20_pct']:.2f}%
 - Price vs EMA50: {structure['price_vs_ema50_pct']:.2f}%
+- 5m bias: {market_data.bias_5m_trend} (BOS: {market_data.bias_5m_bos})
+- 15m bias: {market_data.bias_15m_trend} (BOS: {market_data.bias_15m_bos})
 
-TASK: Decide if this is a tradeable 5m momentum scalp RIGHT NOW. Approve when:
-1. Volume spike is real (>= 1.4x avg) and breakout is >= 0.3 ATR.
-2. 5m momentum supports the direction (histogram rising/falling; not mid-range exhaustion).
+TASK: Decide if this is a tradeable 1m momentum impulse RIGHT NOW. Approve when:
+1. Volume spike is real (>= 1.75x avg) and the 1m closed candle broke cleanly.
+2. 5m and 15m EMA/BOS bias agree with the direction (already pre-filtered).
 3. Liquidity/spread is acceptable; avoid illiquid wick traps.
-4. There is immediate follow-through potential for a fast TP (~0.45-0.75%).
+4. There is immediate follow-through potential for TP1 8% ROI (~1.6% at 5x) and TP2 12% ROI (~2.4% at 5x).
 Reject only for a clear fakeout/liquidity trap or severe RSI exhaustion (>80 long / <20 short).
-Default to approve on high-momentum 5m breakouts; do not demand a longer-timeframe trend.
+Default to approve on aligned high-momentum 1m breakouts; do not demand a longer-timeframe trend.
 
 RESPOND WITH EXACT JSON:
 {{"action": "approve|reject|defer", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
@@ -426,19 +481,19 @@ RESPOND WITH EXACT JSON:
 
 
 # --- Node: Execute Trade ---
-def evaluate_5m_impulse_gate(
+def evaluate_1m_impulse_gate(
     signal: BreakoutSignal,
     market_data: MarketData | None,
     *,
     now_ts: float | None = None,
-    max_age_s: float = 30.0,
+    max_age_s: float = 15.0,
     chase_atr_mult: float = 0.25,
 ) -> tuple[bool, str, dict[str, float]]:
-    """Enforce the closed-5m-candle + immediate next-bar impulse window.
+    """Enforce the closed-1m-candle + immediate next-bar impulse window.
 
     Returns ``(ok, reason, details)``. A signal is rejected when the just-closed
-    5m candle close timestamp is missing, older than ``max_age_s`` (or in the
-    future), or when live price has chased more than ``chase_atr_mult * ATR``
+    1m candle close timestamp is missing, older than ``max_age_s`` (or in the
+    future), or when live price has chased more than ``chase_atr_mult * ATR(1m)``
     away from that candle's close.
     """
     now = float(now_ts if now_ts is not None else time.time())
@@ -454,11 +509,11 @@ def evaluate_5m_impulse_gate(
         "atr": atr,
     }
     if close_ts_ms <= 0:
-        return False, "late_5m_window_elapsed", {**details, "age_s": -1.0}
+        return False, "late_1m_window_elapsed", {**details, "age_s": -1.0}
     age_s = now - (close_ts_ms / 1000.0)
     details["age_s"] = age_s
     if age_s < -5.0 or age_s > max_age_s:
-        return False, "late_5m_window_elapsed", details
+        return False, "late_1m_window_elapsed", details
     live_px = float(getattr(market_data, "current_price", entry_px) or entry_px)
     chase = abs(live_px - close_px)
     details["chase"] = chase
@@ -466,6 +521,10 @@ def evaluate_5m_impulse_gate(
     if atr > 0 and chase > chase_atr_mult * atr:
         return False, "overextended_entry", details
     return True, "ok", details
+
+
+# Backward-compatible alias for callers/tests written before the 1m trigger.
+evaluate_5m_impulse_gate = evaluate_1m_impulse_gate
 
 
 async def execute_trade_node(state: CoinMonitorState) -> Command:
@@ -506,7 +565,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             continue
 
         # Deterministic ROI guard: normalize/replace any ATR or payload-derived
-        # SL/TP with the exact 8% / 12% / 14% ROI levels before sizing/order.
+        # SL/TP with the exact 8% / 8% / 12% ROI levels before sizing/order.
         if getattr(settings, "use_roi_sl_tp", True):
             try:
                 roi_levels = compute_roi_levels(
@@ -514,8 +573,8 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     signal.direction,
                     getattr(settings, "target_leverage", settings.default_leverage),
                     sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.12),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.14),
+                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.08),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.12),
                 )
                 changed = (
                     abs(float(signal.stop_loss) - roi_levels.sl) > 1e-9
@@ -527,7 +586,14 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 signal.take_profit_2 = roi_levels.tp2
                 signal.take_profit_3 = roi_levels.tp2
                 signal.breakeven_price = signal.entry_price
-                signal.risk_reward = 0.12 / 0.08
+                w1 = float(getattr(settings, "tp1_close_pct", 0.50) or 0.0)
+                w2 = float(getattr(settings, "tp2_close_pct", 0.50) or 0.0)
+                signal.risk_reward = (
+                    (roi_levels.tp1_price_pct * w1 + roi_levels.tp2_price_pct * w2)
+                    / (roi_levels.sl_price_pct * (w1 + w2))
+                    if roi_levels.sl_price_pct > 0 and (w1 + w2) > 0
+                    else 0.0
+                )
                 lev = float(getattr(settings, "target_leverage", settings.default_leverage))
                 valid_roi, roi_reason = validate_roi_levels(
                     signal.entry_price,
@@ -537,8 +603,8 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     signal.take_profit_1,
                     signal.take_profit_2,
                     sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.12),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.14),
+                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.08),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.12),
                 )
                 if not valid_roi:
                     raise ValueError(roi_reason)
@@ -688,12 +754,12 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         except Exception:
             pass
 
-        # --- Hard closed-5m-candle + 30s impulse-window gate (no late entries) ---
-        impulse_ok, impulse_reason, impulse_details = evaluate_5m_impulse_gate(
+        # --- Hard closed-1m-candle + 15s impulse-window gate (no late entries) ---
+        impulse_ok, impulse_reason, impulse_details = evaluate_1m_impulse_gate(
             signal,
             market_data,
             now_ts=now_ts,
-            max_age_s=float(getattr(settings, "impulse_window_seconds", 30.0)),
+            max_age_s=float(getattr(settings, "impulse_window_seconds", 15.0)),
             chase_atr_mult=float(getattr(settings, "max_entry_chase_atr_mult", 0.25)),
         )
         if not impulse_ok:
@@ -819,8 +885,8 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         except Exception as cap_err:
             logger.warning(f"Notional cap warning for {symbol}: {cap_err}")
 
-        # 10x isolated liquidation safety: SL must trigger well before the
-        # ~9%-9.5% liquidation buffer of 10x leverage.
+        # 5x isolated liquidation safety: SL must trigger well before the
+        # liquidation buffer of 5x leverage.
         sl_dist_pct = (
             abs(signal.entry_price - signal.stop_loss) / signal.entry_price
             if signal.entry_price > 0

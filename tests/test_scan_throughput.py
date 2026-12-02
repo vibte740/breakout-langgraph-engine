@@ -38,6 +38,14 @@ def _market_data(symbol: str, price: float = 60_100.0) -> MarketData:
         ema_50=59_400.0,
         rsi=61.0,
         adx=28.0,
+        bias_5m_trend="bullish",
+        bias_15m_trend="bullish",
+        bias_5m_bos="bullish",
+        bias_15m_bos="bullish",
+        bias_5m_swing_high=60_000.0,
+        bias_5m_swing_low=59_000.0,
+        bias_15m_swing_high=62_000.0,
+        bias_15m_swing_low=58_000.0,
     )
 
 
