@@ -868,9 +868,11 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         async with _PENDING_ENTRY_LOCK:
             try:
                 from services.position_monitor_service import get_position_monitor
-                live_open = len(get_position_monitor().active_positions) + _PENDING_ENTRIES
+                # Count only confirmed live positions; pending network calls must
+                # not freeze the engine and leave slots empty.
+                live_open = len(get_position_monitor().active_positions)
             except Exception:
-                live_open = active_positions + _PENDING_ENTRIES
+                live_open = active_positions
             if live_open >= settings.max_concurrent_positions:
                 gate_logger.bind(symbol=symbol, reason="max_positions").info(
                     "execution skip | {sym} reason=max_positions open={open}",

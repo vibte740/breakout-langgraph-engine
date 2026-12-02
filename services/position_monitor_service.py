@@ -696,6 +696,10 @@ class PositionMonitorService:
     ) -> bool:
         """Attach a missing reduceOnly SL/TP leg to a live position."""
         broker = pos.exchange
+        # OKX native brackets are placed/verified by the execution receiver
+        # (posSide-aware); the generic ccxt reduceOnly path is rejected there.
+        if str(broker).lower() == "okx":
+            return False
         entry = float(pos.entry_price or lp.get("entry_price") or 0.0)
         if entry <= 0:
             return False

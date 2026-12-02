@@ -789,27 +789,34 @@ class MarketService:
             except Exception:
                 fmt_qty = round(qty, 6)
             try:
-                params: dict[str, Any] = {"reduceOnly": True}
-                if exchange_id.lower() == "bybit":
-                    params["positionIdx"] = 0
+                if exchange_id.lower() == "okx":
+                    # OKX long/short mode: reduceOnly is rejected (51205); use
+                    # the explicit posSide instead to flatten the position.
+                    params: dict[str, Any] = {
+                        "tdMode": "isolated",
+                        "posSide": "long" if close_side == "sell" else "short",
+                    }
+                else:
+                    params = {"reduceOnly": True}
+                    if exchange_id.lower() == "bybit":
+                        params["positionIdx"] = 0
                 order = await client.create_order(resolved_sym, "market", close_side, fmt_qty, None, params)
                 return {"closed": True, "order": order}
             except Exception as e:
                 msg = str(e)
-                # OKX net-mode rejects reduceOnly (error 51205). A plain market
-                # order for the exact position qty flattens it safely.
-                if "reduce only" in msg.lower() or "51205" in msg:
+                # Fallback: retry without the rejected venue-specific param.
+                if "reduce only" in msg.lower() or "51205" in msg or "51169" in msg:
                     try:
                         order = await client.create_order(
                             resolved_sym, "market", close_side, fmt_qty, None, {}
                         )
                         logger.info(
-                            f"[{exchange_id}] close_position_reduce_only used net-mode fallback on {resolved_sym}"
+                            f"[{exchange_id}] close_position_reduce_only used fallback on {resolved_sym}"
                         )
-                        return {"closed": True, "order": order, "fallback": "no_reduce_only"}
+                        return {"closed": True, "order": order, "fallback": "plain_market"}
                     except Exception as fallback_err:
                         logger.error(
-                            f"[{exchange_id}] net-mode close fallback failed on {resolved_sym}: {fallback_err}"
+                            f"[{exchange_id}] close fallback failed on {resolved_sym}: {fallback_err}"
                         )
                         return {"closed": False, "error": str(fallback_err)}
                 logger.error(f"[{exchange_id}] close_position_reduce_only failed on {resolved_sym}: {e}")
