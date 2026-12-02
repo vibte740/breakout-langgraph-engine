@@ -8,11 +8,29 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _resolve_env_files() -> tuple[Path, ...]:
+    """Resolve readable env files in priority order (later overrides earlier)."""
+    root_dir = Path(__file__).resolve().parents[1]
+    candidates = [
+        Path("/app/scanner.env"),
+        Path("/root/crypto-market-scanner/.env"),
+        root_dir / ".env",
+    ]
+    readable: list[Path] = []
+    for p in candidates:
+        try:
+            if p.exists() and os.access(p, os.R_OK):
+                readable.append(p)
+        except OSError:
+            continue
+    return tuple(readable) or (root_dir / ".env",)
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=Path(__file__).resolve().parents[1] / ".env",
+        env_file=_resolve_env_files(),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -83,6 +101,38 @@ class Settings(BaseSettings):
     super_trend_sl_pct: float = Field(default=0.075, description="SL percentage (7.5%)")
     super_trend_scan_interval: int = Field(default=300, description="Supertrend scan interval seconds")
 
+    # Multi-Exchange Demo Configuration (Binance, Bybit, OKX)
+    enabled_exchanges: str = Field(
+        default="binance,bybit,okx",
+        description="Comma-separated enabled exchanges",
+    )
+    demo_only: bool = Field(default=True, description="Enforce demo/sandbox trading")
+
+    binance_demo_enabled: bool = Field(default=True)
+    binance_demo_api_key: str = Field(default="")
+    binance_demo_api_secret: str = Field(default="")
+    binance_demo_futures_base_url: str = Field(default="https://testnet.binancefuture.com")
+    binance_demo_base_url: str = Field(default="https://demo-fapi.binance.com")
+
+    bybit_demo_enabled: bool = Field(default=True)
+    bybit_demo_execution_enabled: bool = Field(default=True)
+    bybit_demo_api_key: str = Field(default="")
+    bybit_demo_api_secret: str = Field(default="")
+    bybit_demo_base_url: str = Field(default="https://api-demo.bybit.com")
+
+    okx_demo_enabled: bool = Field(default=True)
+    okx_demo_execution_enabled: bool = Field(default=True)
+    okx_demo_api_key: str = Field(default="")
+    okx_demo_api_secret: str = Field(default="")
+    okx_demo_passphrase: str = Field(default="")
+    okx_demo_base_url: str = Field(default="https://www.okx.com")
+
+    # Telegram & Database Paths
+    telegram_bot_token: str = Field(default="")
+    telegram_chat_id: str = Field(default="")
+    trade_db_path: str = Field(default="/data/trade.db")
+    scanner_db_path: str = Field(default="/scanner_data/momentum.db")
+
     @model_validator(mode="after")
     def resolve_openrouter_key(self) -> "Settings":
         """Fall back to Hermes 9router API keys if OpenRouter key not set."""
@@ -119,6 +169,26 @@ class Settings(BaseSettings):
         if v not in ("spot", "swap", "future", "option"):
             raise ValueError("Invalid market type")
         return v
+
+    def get_enabled_exchanges(self) -> list[str]:
+        """Return ordered list of enabled exchange IDs."""
+        raw = [x.strip().lower() for x in self.enabled_exchanges.split(",") if x.strip()]
+        flags = {
+            "binance": self.binance_demo_enabled,
+            "bybit": self.bybit_demo_enabled,
+            "okx": self.okx_demo_enabled,
+        }
+        return [ex for ex in raw if flags.get(ex, True)]
+
+    def has_any_exchange_credentials(self) -> bool:
+        """Check whether legacy single-exchange or any demo exchange credentials exist."""
+        if self.exchange_api_key and self.exchange_api_secret:
+            return True
+        return any([
+            bool(self.binance_demo_api_key and self.binance_demo_api_secret),
+            bool(self.bybit_demo_api_key and self.bybit_demo_api_secret),
+            bool(self.okx_demo_api_key and self.okx_demo_api_secret and self.okx_demo_passphrase),
+        ])
 
 
 @lru_cache(maxsize=1)

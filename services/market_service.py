@@ -18,6 +18,7 @@ class MarketService:
     def __init__(self, settings=None):
         self.settings = settings or get_settings()
         self._exchange: ccxt.Exchange | None = None
+        self._exchanges: dict[str, ccxt.Exchange] = {}
         self._markets_loaded = False
         self._semaphore = asyncio.Semaphore(10)  # Limit concurrent requests
 
@@ -28,31 +29,90 @@ class MarketService:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         await self.close()
 
-    async def _init_exchange(self) -> None:
-        """Initialize CCXT exchange instance."""
-        exchange_class = getattr(ccxt, self.settings.exchange_id)
-        self._exchange = exchange_class({
-            "apiKey": self.settings.exchange_api_key,
-            "secret": self.settings.exchange_api_secret,
-            "password": self.settings.exchange_password,
+    def _build_exchange_client(self, exchange_id: str) -> ccxt.Exchange:
+        """Build a CCXT async client for a given exchange with demo/sandbox config."""
+        exchange_class = getattr(ccxt, exchange_id)
+        use_sandbox = self.settings.demo_only or self.settings.exchange_sandbox
+
+        creds: dict[str, Any] = {
             "enableRateLimit": True,
-            "options": {
-                "defaultType": self.settings.exchange_market_type,
-            },
-        })
-        if self.settings.exchange_sandbox:
-            self._exchange.set_sandbox_mode(True)
-        
-        await self._exchange.load_markets()
-        self._markets_loaded = True
-        logger.info(f"Initialized {self.settings.exchange_id} ({self.settings.exchange_market_type})")
+            "options": {"defaultType": self.settings.exchange_market_type},
+        }
+        if exchange_id == "binance":
+            if self.settings.binance_demo_api_key:
+                creds["apiKey"] = self.settings.binance_demo_api_key
+                creds["secret"] = self.settings.binance_demo_api_secret
+        elif exchange_id == "bybit":
+            if self.settings.bybit_demo_api_key:
+                creds["apiKey"] = self.settings.bybit_demo_api_key
+                creds["secret"] = self.settings.bybit_demo_api_secret
+        elif exchange_id == "okx":
+            if self.settings.okx_demo_api_key:
+                creds["apiKey"] = self.settings.okx_demo_api_key
+                creds["secret"] = self.settings.okx_demo_api_secret
+                creds["password"] = self.settings.okx_demo_passphrase
+        else:
+            creds["apiKey"] = self.settings.exchange_api_key
+            creds["secret"] = self.settings.exchange_api_secret
+            if self.settings.exchange_password:
+                creds["password"] = self.settings.exchange_password
+
+        client = exchange_class(creds)
+        if use_sandbox:
+            try:
+                client.set_sandbox_mode(True)
+            except Exception as e:
+                logger.warning(f"{exchange_id}: set_sandbox_mode failed: {e}")
+            if exchange_id == "okx":
+                client.headers = {**(client.headers or {}), "x-simulated-trading": "1"}
+            elif exchange_id == "bybit":
+                def _rewrite_demo(obj: Any) -> Any:
+                    if isinstance(obj, str):
+                        return obj.replace("testnet", "demo")
+                    if isinstance(obj, dict):
+                        return {k: _rewrite_demo(v) for k, v in obj.items()}
+                    return obj
+                client.urls = _rewrite_demo(client.urls)
+                client.has["fetchCurrencies"] = False
+        return client
+
+    async def _init_exchange(self) -> None:
+        """Initialize CCXT exchange instances for all enabled exchanges."""
+        enabled = self.settings.get_enabled_exchanges() or [self.settings.exchange_id]
+
+        async def _load_one(ex_id: str) -> tuple[str, ccxt.Exchange | None]:
+            client = self._build_exchange_client(ex_id)
+            try:
+                await client.load_markets()
+                logger.info(f"Initialized {ex_id} ({self.settings.exchange_market_type}, markets={len(client.markets)})")
+                return ex_id, client
+            except Exception as e:
+                logger.warning(f"Failed to initialize {ex_id}: {e}")
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+                return ex_id, None
+
+        results = await asyncio.gather(*[_load_one(ex_id) for ex_id in enabled])
+        self._exchanges = {ex_id: client for ex_id, client in results if client is not None}
+        if self._exchanges:
+            first_key = next(iter(self._exchanges))
+            self._exchange = self._exchanges[first_key]
+            self._markets_loaded = True
+        else:
+            logger.error("No exchanges could be initialized")
 
     async def close(self) -> None:
-        """Close exchange connections."""
-        if self._exchange:
-            await self._exchange.close()
-            self._exchange = None
-            self._markets_loaded = False
+        """Close all exchange connections."""
+        for ex_id, client in list(self._exchanges.items()):
+            try:
+                await client.close()
+            except Exception as e:
+                logger.warning(f"Error closing {ex_id}: {e}")
+        self._exchanges.clear()
+        self._exchange = None
+        self._markets_loaded = False
 
     @asynccontextmanager
     async def _rate_limited(self):
@@ -62,34 +122,51 @@ class MarketService:
 
     async def fetch_top_trending_usdt_pairs(self, limit: int = 20) -> list[str]:
         """
-        Fetch top trending USDT perpetual pairs by 24h volume.
+        Fetch top trending USDT perpetual pairs by 24h volume across enabled exchanges.
         Returns list of symbols (e.g., ['BTC/USDT', 'ETH/USDT', ...]).
         """
-        async with self._rate_limited():
-            try:
-                tickers = await self._exchange.fetch_tickers()
-            except Exception as e:
-                logger.error(f"Failed to fetch tickers: {e}")
-                return []
+        if not self._exchanges:
+            return []
 
-        # Filter USDT pairs with sufficient volume
-        usdt_pairs = []
-        for symbol, ticker in tickers.items():
-            if not symbol.endswith("/USDT") and not symbol.endswith("USDT"):
-                continue
-            if ":" in symbol:  # Skip options/futures with dates
-                continue
-            
-            volume_24h = ticker.get("quoteVolume") or ticker.get("baseVolume", 0)
-            if volume_24h and volume_24h >= self.settings.min_24h_volume_usd:
-                usdt_pairs.append((symbol, volume_24h))
+        best_volumes: dict[str, float] = {}
 
-        # Sort by volume descending and take top N
-        usdt_pairs.sort(key=lambda x: x[1], reverse=True)
-        top_symbols = [s[0] for s in usdt_pairs[:limit]]
-        
-        logger.info(f"Selected top {len(top_symbols)} trending USDT pairs")
+        async def _fetch_ex_tickers(ex_id: str, client: ccxt.Exchange) -> None:
+            async with self._rate_limited():
+                try:
+                    tickers = await client.fetch_tickers()
+                except Exception as e:
+                    logger.warning(f"{ex_id}: failed to fetch tickers: {e}")
+                    return
+                for symbol, ticker in tickers.items():
+                    if not symbol.endswith("/USDT") and not symbol.endswith("USDT") and not symbol.endswith(":USDT"):
+                        continue
+                    norm_sym = symbol.split(":")[0]
+                    volume_24h = ticker.get("quoteVolume") or ticker.get("baseVolume") or 0
+                    if volume_24h and volume_24h >= self.settings.min_24h_volume_usd:
+                        if volume_24h > best_volumes.get(norm_sym, 0):
+                            best_volumes[norm_sym] = float(volume_24h)
+
+        await asyncio.gather(*[_fetch_ex_tickers(k, v) for k, v in self._exchanges.items()])
+
+        sorted_pairs = sorted(best_volumes.items(), key=lambda x: x[1], reverse=True)
+        top_symbols = [s[0] for s in sorted_pairs[:limit]]
+        logger.info(f"Selected top {len(top_symbols)} trending USDT pairs across {list(self._exchanges.keys())}")
         return top_symbols
+
+    def _iter_exchanges_for_symbol(self, symbol: str) -> list[tuple[str, ccxt.Exchange, str]]:
+        """Return matching (exchange_id, client, resolved_symbol) candidates in priority order."""
+        prefer_swap = self.settings.exchange_market_type in ("swap", "future") and ":" not in symbol
+        candidates: list[tuple[str, ccxt.Exchange, str]] = []
+        for ex_id, client in self._exchanges.items():
+            markets = client.markets or {}
+            swap_sym = f"{symbol}:USDT"
+            if prefer_swap and swap_sym in markets:
+                candidates.append((ex_id, client, swap_sym))
+            elif symbol in markets:
+                candidates.append((ex_id, client, symbol))
+            elif swap_sym in markets:
+                candidates.append((ex_id, client, swap_sym))
+        return candidates
 
     async def fetch_ohlcv(
         self,
@@ -97,18 +174,23 @@ class MarketService:
         timeframe: str,
         limit: int = 100,
     ) -> list[list[float]]:
-        """Fetch OHLCV candles for a symbol."""
-        async with self._rate_limited():
-            try:
-                ohlcv = await self._exchange.fetch_ohlcv(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    limit=limit,
-                )
-                return ohlcv
-            except Exception as e:
-                logger.error(f"Failed to fetch OHLCV for {symbol} {timeframe}: {e}")
-                return []
+        """Fetch OHLCV candles for a symbol, falling back across enabled exchanges."""
+        candidates = self._iter_exchanges_for_symbol(symbol)
+        if not candidates and self._exchange:
+            candidates = [(next(iter(self._exchanges.keys()), self.settings.exchange_id), self._exchange, symbol)]
+        for ex_id, client, resolved_symbol in candidates:
+            async with self._rate_limited():
+                try:
+                    ohlcv = await client.fetch_ohlcv(
+                        symbol=resolved_symbol,
+                        timeframe=timeframe,
+                        limit=limit,
+                    )
+                    if ohlcv:
+                        return ohlcv
+                except Exception as e:
+                    logger.warning(f"Failed to fetch OHLCV for {symbol} ({resolved_symbol}) {timeframe} on {ex_id}: {e}")
+        return []
 
     async def fetch_multi_timeframe_ohlcv(
         self,

@@ -17,6 +17,8 @@ from graph.workflow import create_engine, BreakoutEngine
 # Configure logging
 def setup_logging(level: str = "INFO") -> None:
     """Configure structured logging."""
+    log_dir = Path("logs")
+    log_dir.mkdir(parents=True, exist_ok=True)
     log_format = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
     logging.basicConfig(
         level=getattr(logging, level.upper()),
@@ -24,7 +26,7 @@ def setup_logging(level: str = "INFO") -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=[
             logging.StreamHandler(sys.stdout),
-            logging.FileHandler("breakout_engine.log"),
+            logging.FileHandler(log_dir / "breakout_engine.log"),
         ],
     )
     
@@ -67,6 +69,7 @@ class EngineRunner:
             logging.exception(f"Engine error: {e}")
             raise
         finally:
+            await self.engine.stop()
             logging.info("Engine stopped")
     
     def _signal_handler(self, sig: signal.Signals):
@@ -188,10 +191,8 @@ async def main() -> int:
         missing.append("OPENROUTER_API_KEY")
     if not settings.webhook_url:
         missing.append("WEBHOOK_URL")
-    if not settings.exchange_api_key:
-        missing.append("EXCHANGE_API_KEY")
-    if not settings.exchange_api_secret:
-        missing.append("EXCHANGE_API_SECRET")
+    if not settings.has_any_exchange_credentials():
+        missing.append("EXCHANGE_API_KEY/SECRET (or BINANCE/BYBIT/OKX demo keys)")
     
     if missing and args.command != "test":
         logging.error(f"Missing required environment variables: {', '.join(missing)}")

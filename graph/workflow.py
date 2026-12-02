@@ -1,6 +1,8 @@
 """LangGraph workflow builder for breakout trading engine."""
 import asyncio
 import logging
+from contextlib import AsyncExitStack
+from pathlib import Path
 from typing import Any, Literal
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -97,19 +99,27 @@ def create_breakout_workflow() -> StateGraph:
     return workflow
 
 
-async def compile_workflow(checkpoint_db: str | None = None):
-    """Compile workflow with checkpointing."""
+async def compile_workflow(
+    checkpoint_db: str | None = None,
+    exit_stack: AsyncExitStack | None = None,
+):
+    """Compile workflow with SQLite async checkpointing."""
     settings = get_settings()
     db_path = checkpoint_db or settings.checkpoint_db
-    
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+
     workflow = create_breakout_workflow()
-    
-    # Use SQLite async checkpointer for persistence
-    checkpointer = AsyncSqliteSaver.from_conn_string(db_path)
-    
+
+    # Enter AsyncSqliteSaver async context manager
+    if exit_stack is None:
+        exit_stack = AsyncExitStack()
+    checkpointer = await exit_stack.enter_async_context(
+        AsyncSqliteSaver.from_conn_string(db_path)
+    )
+
     app = workflow.compile(checkpointer=checkpointer)
     logger.info(f"Workflow compiled with checkpointing: {db_path}")
-    
+
     return app
 
 
@@ -131,6 +141,7 @@ class BreakoutEngine:
         self.checkpoint_db = checkpoint_db
         self.use_memory = use_memory
         self.app = None
+        self._exit_stack: AsyncExitStack | None = None
         self._config = {"configurable": {"thread_id": "breakout_main"}}
     
     async def initialize(self):
@@ -138,7 +149,8 @@ class BreakoutEngine:
         if self.use_memory:
             self.app = await compile_workflow_memory()
         else:
-            self.app = await compile_workflow(self.checkpoint_db)
+            self._exit_stack = AsyncExitStack()
+            self.app = await compile_workflow(self.checkpoint_db, exit_stack=self._exit_stack)
     
     async def run_hourly_scan(self, initial_symbols: list[str] | None = None) -> CoinMonitorState:
         """Run the hourly trending scan and initialize monitoring."""
@@ -238,8 +250,16 @@ class BreakoutEngine:
             await self.app.aupdate_state(self._config, state)
     
     async def stop(self):
-        """Stop monitoring (no-op for single-cycle workflow)."""
-        logger.info("Engine stop requested (single-cycle workflow)")
+        """Stop monitoring and close checkpointer and market service resources."""
+        logger.info("Engine stop requested")
+        try:
+            from services.market_service import close_market_service
+            await close_market_service()
+        except Exception as e:
+            logger.warning(f"Error closing market service: {e}")
+        if self._exit_stack is not None:
+            await self._exit_stack.aclose()
+            self._exit_stack = None
 
 
 # Factory function

@@ -22,14 +22,15 @@ from typing import List, Optional
 from dataclasses import dataclass
 
 from config.settings import get_settings
+from services.market_service import MarketService
 
 settings = get_settings()
 
 # ─── Configuration from Settings ───
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-DB_PATH = "/data/trade.db"  # inside trade_db_api container
-EXCHANGE_ID = settings.exchange_id
+TELEGRAM_BOT_TOKEN = settings.telegram_bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = settings.telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
+DB_PATH = settings.trade_db_path or "/data/trade.db"
+SCANNER_DB_PATH = settings.scanner_db_path or "/scanner_data/momentum.db"
 TIMEFRAME = getattr(settings, "super_trend_timeframe", "15m")
 LOOKBACK = 100
 
@@ -205,40 +206,87 @@ async def send_telegram(msg: str) -> bool:
             return False
 
 
-async def run_scan():
-    """Single scan execution."""
+def _resolve_market_symbol(exchange: ccxt.Exchange, raw_symbol: str) -> Optional[str]:
+    """Resolve raw whitelist symbol (e.g. BTCUSDT) to a CCXT market symbol on `exchange`."""
+    markets = exchange.markets or {}
+    if raw_symbol in markets:
+        return raw_symbol
+    if raw_symbol.endswith("USDT") and "/" not in raw_symbol:
+        base = raw_symbol[:-4]
+        for candidate in (f"{base}/USDT:USDT", f"{base}/USDT"):
+            if candidate in markets:
+                return candidate
+    return None
+
+
+def _check_scanner_db() -> str:
+    """Verify read-only connectivity to momentum.db if mounted."""
+    if not os.path.exists(SCANNER_DB_PATH):
+        return "not mounted"
+    try:
+        conn = sqlite3.connect(f"file:{SCANNER_DB_PATH}?mode=ro", uri=True)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        tables = len(cur.fetchall())
+        conn.close()
+        return f"connected ({tables} tables)"
+    except Exception as e:
+        return f"error: {e}"
+
+
+async def run_scan(send_startup_msg: bool = False):
+    """Single scan execution across enabled exchanges (Binance, Bybit, OKX)."""
     log.info("Starting Supertrend Pump/Dump Scanner")
 
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         log.error("Telegram credentials not configured")
         return 0
 
-    # Load symbols
     symbols = get_whitelist_symbols()
     if not symbols:
         log.error("No symbols loaded")
         return 0
 
-    # Initialize exchange
-    exchange_class = getattr(ccxt, EXCHANGE_ID)
-    exchange = exchange_class({
-        "enableRateLimit": True,
-        "options": {"defaultType": settings.exchange_market_type},
-    })
-    await exchange.load_markets()
+    market_svc = MarketService(settings)
+    await market_svc._init_exchange()
+    exchanges = market_svc._exchanges
+    if not exchanges:
+        log.error("No exchanges initialized")
+        return 0
 
-    log.info(f"Analyzing {len(symbols)} symbols on {TIMEFRAME}...")
+    if send_startup_msg:
+        scanner_db_status = _check_scanner_db()
+        ex_summary = ", ".join(f"{k} ({len(v.markets)} mkts)" for k, v in exchanges.items())
+        startup_text = (
+            "✅ *Breakout Engine & Supertrend Scanner Active*\n"
+            f"• Exchanges (Demo): `{ex_summary}`\n"
+            f"• Trade DB (`trade.db`): `connected ({len(symbols)} whitelist symbols)`\n"
+            f"• Scanner DB (`momentum.db`): `{scanner_db_status}`\n"
+            f"• 9Router Model: `{settings.openrouter_model}`"
+        )
+        sent = await send_telegram(startup_text)
+        log.info(f"Startup Telegram confirmation sent={sent}")
+
+    log.info(f"Analyzing {len(symbols)} symbols on {TIMEFRAME} across {list(exchanges.keys())}...")
 
     signals_found = 0
     for symbol in symbols:
-        signal = await analyze_symbol(exchange, symbol)
+        signal = None
+        for ex_id, ex_client in exchanges.items():
+            resolved = _resolve_market_symbol(ex_client, symbol)
+            if not resolved:
+                continue
+            signal = await analyze_symbol(ex_client, resolved)
+            if signal:
+                signal.symbol = f"{symbol} ({ex_id})"
+                break
         if signal:
             signals_found += 1
             msg = format_signal_msg(signal)
             await send_telegram(msg)
             log.info(f"Signal sent: {signal.symbol} {signal.direction.upper()} @ {signal.entry}")
 
-    await exchange.close()
+    await market_svc.close()
     log.info(f"Scan complete. Signals found: {signals_found}")
     return signals_found
 
@@ -247,10 +295,12 @@ async def main():
     """Run continuous scanning loop."""
     interval = getattr(settings, "super_trend_scan_interval", 300)
     log.info(f"Supertrend scanner starting (interval={interval}s)")
+    first_run = True
 
     while True:
         try:
-            await run_scan()
+            await run_scan(send_startup_msg=first_run)
+            first_run = False
         except Exception as e:
             log.exception(f"Scan loop error: {e}")
         await asyncio.sleep(interval)
