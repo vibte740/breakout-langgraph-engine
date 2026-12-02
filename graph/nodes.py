@@ -1,5 +1,6 @@
 """LangGraph nodes for the breakout trading workflow."""
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime
@@ -7,6 +8,7 @@ from typing import Any
 
 from langchain_openai import ChatOpenAI
 from langgraph.types import Command
+from loguru import logger as gate_logger
 
 from config.settings import get_settings
 from models.state import (
@@ -38,28 +40,30 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
     market_service = await get_market_service()
     strategy_service = create_strategy_service(settings)
     
-    # Fetch OHLCV for all symbols concurrently
+    # Confirmation candles are not consumed by confirm_breakout (price-hold only),
+    # so skip the 15m fetch entirely and halve exchange round-trips.
     ohlcv_data = await market_service.fetch_all_market_data(
         symbols=symbols,
         primary_tf=settings.primary_timeframe,
-        confirm_tf=settings.confirmation_timeframe,
-        limit=100,
+        confirm_tf=None,
+        limit=120,
     )
     
     market_data_dict = {}
     errors = {}
     
     for symbol in symbols:
-        primary_ohlcv, confirm_ohlcv = ohlcv_data.get(symbol, ([], []))
+        primary_ohlcv, _ = ohlcv_data.get(symbol, ([], []))
         
         if not primary_ohlcv:
             errors[symbol] = "No OHLCV data returned"
             market_data_dict[symbol] = None
             continue
         
-        # Convert to DataFrame and calculate indicators
+        # Convert to DataFrame and evaluate closed candles only
         primary_df = market_service.ohlcv_to_dataframe(primary_ohlcv)
-        confirm_df = market_service.ohlcv_to_dataframe(confirm_ohlcv)
+        if settings.use_closed_candles and len(primary_df) > 1:
+            primary_df = primary_df.iloc[:-1]
         
         if primary_df.empty:
             errors[symbol] = "Empty primary timeframe data"
@@ -68,7 +72,8 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
         
         indicators = market_service.calculate_indicators(
             primary_df, 
-            atr_period=settings.atr_period
+            atr_period=settings.atr_period,
+            lookback=settings.breakout_lookback,
         )
         
         if not indicators:
@@ -130,12 +135,18 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             breakout_signals[symbol] = None
             continue
         
-        # Detect breakout
-        signal = strategy_service.detect_breakout(market_data)
+        # Detect breakout and capture the skip reason for structured logging
+        diagnostics: dict[str, Any] = {}
+        signal = strategy_service.detect_breakout(market_data, diagnostics=diagnostics)
         
         if signal:
             # Confirm on higher timeframe
             signal = strategy_service.confirm_breakout(signal, market_data)
+            gate_logger.bind(symbol=symbol, reason="pass").info(
+                "entry pass | {sym} {dir} vol={vol:.2f}x rr={rr:.2f} confirmed={conf}",
+                sym=symbol, dir=signal.direction.upper(),
+                vol=signal.volume_ratio, rr=signal.risk_reward, conf=signal.confirmed,
+            )
             logger.info(
                 f"Breakout detected: {symbol} {signal.direction.upper()} "
                 f"entry={signal.entry_price:.4f} SL={signal.stop_loss:.4f} "
@@ -143,7 +154,11 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                 f"confirmed={signal.confirmed} vol_ratio={signal.volume_ratio:.2f}"
             )
         else:
-            logger.debug(f"No breakout for {symbol}")
+            reason = diagnostics.get("reason", "no_breakout")
+            gate_logger.bind(symbol=symbol, reason=reason).debug(
+                "entry skip | {sym} reason={reason} vol={vol:.2f}x",
+                sym=symbol, reason=reason, vol=diagnostics.get("volume_ratio", 0.0),
+            )
         
         breakout_signals[symbol] = signal
     
@@ -185,14 +200,16 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
     )
     
     ai_decisions = {}
-    
-    for symbol, signal in candidates.items():
+    gate = asyncio.Semaphore(settings.ai_gatekeeper_max_concurrency)
+    strategy = StrategyService()
+
+    async def _evaluate(symbol: str, signal: Any) -> tuple[str, AIGatekeeperDecision | None]:
         market_data = market_data_dict.get(symbol)
         if not market_data:
-            continue
+            return symbol, None
         
         # Build prompt for AI gatekeeper
-        structure = StrategyService().evaluate_market_structure(market_data)
+        structure = strategy.evaluate_market_structure(market_data)
         
         prompt = f"""You are a high-frequency breakout filter. Analyze this potential trade and respond with JSON only.
 
@@ -229,10 +246,9 @@ RESPOND WITH EXACT JSON:
             content = response.content.strip()
             
             # Parse JSON from response
-            import json
             decision_data = json.loads(content)
             
-            ai_decisions[symbol] = AIGatekeeperDecision(
+            decision = AIGatekeeperDecision(
                 symbol=symbol,
                 action=decision_data.get("action", "reject"),
                 confidence=float(decision_data.get("confidence", 0.0)),
@@ -242,20 +258,36 @@ RESPOND WITH EXACT JSON:
             )
             
             logger.info(
-                f"AI Gatekeeper {symbol}: {ai_decisions[symbol].action.upper()} "
-                f"(confidence={ai_decisions[symbol].confidence:.2f}) - {ai_decisions[symbol].reasoning}"
+                f"AI Gatekeeper {symbol}: {decision.action.upper()} "
+                f"(confidence={decision.confidence:.2f}) - {decision.reasoning}"
             )
+            return symbol, decision
             
         except Exception as e:
             logger.error(f"AI Gatekeeper error for {symbol}: {e}")
-            ai_decisions[symbol] = AIGatekeeperDecision(
+            return symbol, AIGatekeeperDecision(
                 symbol=symbol,
                 action="reject",
                 confidence=0.0,
                 reasoning=f"AI error: {str(e)}",
                 risk_factors=["ai_unavailable"],
             )
-    
+
+    async def _bounded(symbol: str, signal: Any) -> tuple[str, AIGatekeeperDecision | None]:
+        async with gate:
+            return await _evaluate(symbol, signal)
+
+    results = await asyncio.gather(
+        *[_bounded(sym, sig) for sym, sig in candidates.items()],
+        return_exceptions=True,
+    )
+    for item in results:
+        if isinstance(item, Exception):
+            logger.error(f"AI Gatekeeper task error: {item}")
+            continue
+        sym, decision = item
+        ai_decisions[sym] = decision
+
     # Add None for non-candidates
     for symbol in symbols:
         if symbol not in ai_decisions:
@@ -279,6 +311,13 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
     execution_results = {}
     errors = dict(state.get("errors", {}))
     active_positions = state.get("active_positions", 0)
+    # Per-coin threads each carry their own counter, so reconcile against the
+    # in-process monitor to keep the global max-position cap honest.
+    try:
+        from services.position_monitor_service import get_position_monitor
+        active_positions = max(active_positions, len(get_position_monitor().active_positions))
+    except Exception:
+        pass
     last_dispatch_ts = dict(state.get("last_webhook_dispatch_ts", {}))
     last_direction = dict(state.get("last_breakout_direction", {}))
     thread_id = state.get("thread_id", "")
@@ -311,10 +350,21 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 status="rejected",
                 error=f"AI Gatekeeper: {reason}",
             )
+            gate_logger.bind(symbol=symbol, reason="ai_reject").info(
+                "execution skip | {sym} reason=ai_reject detail={detail}",
+                sym=symbol, detail=reason,
+            )
             continue
         
-        # Check position limit
+        # Check position limit (reconciled with live monitor at node entry).
+        # ponytail: two coins approved in the same gather can briefly overshoot
+        # by the per-cycle concurrency; add an atomic slot reservation if that
+        # window ever matters in practice.
         if active_positions >= settings.max_concurrent_positions:
+            gate_logger.bind(symbol=symbol, reason="max_positions").info(
+                "execution skip | {sym} reason=max_positions open={open}",
+                sym=symbol, open=active_positions,
+            )
             trade_decisions[symbol] = TradeDecision(
                 symbol=symbol,
                 direction=signal.direction,
@@ -361,15 +411,19 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         position_size_pct = (risk_amount / equity) * 100 if equity > 0 else 0
         perp_ticker = symbol.replace("/USDT:USDT", "USDT").replace("/", "")
 
-        # Check per-coin thread_id cooldown to prevent duplicate webhook dispatches
+        # Per-symbol cooldown blocks rapid re-entry AND same-symbol flips.
         prev_ts = float(last_dispatch_ts.get(symbol, 0.0))
         prev_dir = last_direction.get(symbol, "")
         elapsed = now_ts - prev_ts
-        if prev_ts > 0 and prev_dir == signal.direction and elapsed < settings.webhook_cooldown_seconds:
+        if prev_ts > 0 and elapsed < settings.webhook_cooldown_seconds:
             remaining = settings.webhook_cooldown_seconds - elapsed
             logger.info(
                 f"COOLDOWN SKIP [{thread_id}]: {perp_ticker} {signal.direction.upper()} "
-                f"({remaining:.0f}s remaining)"
+                f"(prev={prev_dir or 'n/a'}, {remaining:.0f}s remaining)"
+            )
+            gate_logger.bind(symbol=symbol, reason="cooldown").info(
+                "execution skip | {sym} reason=cooldown remaining={rem:.0f}s",
+                sym=symbol, rem=remaining,
             )
             trade_decisions[symbol] = TradeDecision(
                 symbol=symbol,
@@ -393,13 +447,34 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             )
             continue
 
+        # Resolve 5m multi-tier TP levels & fee-buffered breakeven
+        tiers = strategy_service.calculate_5m_sl_tp_tiers(
+            entry_price=signal.entry_price,
+            direction=signal.direction,
+            atr_5m=signal.atr,
+            swing_low_5m=market_data.swing_low_5m if market_data else signal.donchian_low,
+            swing_high_5m=market_data.swing_high_5m if market_data else signal.donchian_high,
+        )
+        # Signal already carries 5m-calibrated TP1; keep it when set so callers
+        # (and tests) get the level that was validated at detection time.
+        tp1_px = signal.take_profit_1 or signal.take_profit or tiers.tp1
+        tp2_px = signal.take_profit_2 or tiers.tp2
+        tp3_px = signal.take_profit_3 or tiers.tp3
+        be_px = signal.breakeven_price or tiers.breakeven_price
+        tp_shares = [tiers.tp1_close_pct, tiers.tp2_close_pct, tiers.tp3_close_pct]
+
         # Create approved perpetual trade decision
         trade_decision = TradeDecision(
             symbol=symbol,
             direction=signal.direction,
             entry_price=signal.entry_price,
             stop_loss=signal.stop_loss,
-            take_profit=signal.take_profit,
+            take_profit=tp1_px,
+            take_profit_1=tp1_px,
+            take_profit_2=tp2_px,
+            take_profit_3=tp3_px,
+            tp_allocations=tp_shares,
+            breakeven_price=be_px,
             risk_reward=signal.risk_reward,
             position_size_pct=position_size_pct,
             quantity=quantity,
@@ -423,10 +498,73 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             trade_decision.webhook_response = result
             last_dispatch_ts[symbol] = now_ts
             last_direction[symbol] = signal.direction
+
+            # Sync reduceOnly SL + TP1/TP2/TP3 orders on exchange adapter & register for 5m reversal monitor
+            if getattr(settings, "exchange_order_sync_enabled", True):
+                try:
+                    market_svc = await get_market_service()
+                    sync_res = await market_svc.place_protective_orders(
+                        exchange_id=exchange_name,
+                        symbol=symbol,
+                        direction=signal.direction,
+                        total_qty=quantity,
+                        sl_price=trade_decision.stop_loss,
+                        tp_levels=trade_decision._resolved_tp_levels(),
+                    )
+                    trade_decision.sl_order_id = sync_res.get("sl_order_id")
+                    trade_decision.tp_order_ids = sync_res.get("tp_order_ids", [])
+                except Exception as sync_err:
+                    logger.warning(f"Protective order sync skipped for {perp_ticker}: {sync_err}")
+
+            try:
+                from services.position_monitor_service import TrackedPosition, get_position_monitor
+                get_position_monitor().register_position(
+                    TrackedPosition(
+                        thread_id=thread_id,
+                        exchange=exchange_name,
+                        symbol=symbol,
+                        perp_ticker=perp_ticker,
+                        direction=signal.direction,
+                        entry_price=trade_decision.entry_price,
+                        quantity=quantity,
+                        remaining_qty=quantity,
+                        stop_loss=trade_decision.stop_loss,
+                        initial_sl=trade_decision.stop_loss,
+                        breakeven_price=be_px,
+                        tp1=tp1_px,
+                        tp2=tp2_px,
+                        tp3=tp3_px,
+                        tp1_close_pct=tp_shares[0],
+                        tp2_close_pct=tp_shares[1],
+                        tp3_close_pct=tp_shares[2],
+                        atr_5m=signal.atr,
+                        opened_at_ts=now_ts,
+                        sl_order_id=trade_decision.sl_order_id,
+                        tp_order_ids=list(trade_decision.tp_order_ids),
+                    )
+                )
+            except Exception as mon_err:
+                logger.warning(f"Position monitor registration warning: {mon_err}")
+
+            # Send complete POSITION_OPENED JSON payload to Telegram (non-blocking)
+            try:
+                from services.telegram_service import get_telegram_service
+                mode_label = "DEMO" if (settings.demo_only or settings.exchange_sandbox) else "LIVE"
+                opened_payload = trade_decision.to_opened_position_payload(
+                    mode=mode_label,
+                    webhook_result=result,
+                )
+                tg_svc = await get_telegram_service()
+                await tg_svc.send_position_opened(opened_payload)
+            except Exception as tg_err:
+                logger.warning(f"Telegram POSITION_OPENED alert error (non-blocking): {tg_err}")
+
             logger.info(
                 f"PERPETUAL TRADE EXECUTED [{thread_id}]: {exchange_name} {perp_ticker} "
-                f"{signal.direction.upper()} qty={quantity:.6f}"
+                f"{signal.direction.upper()} qty={quantity:.6f} "
+                f"SL={trade_decision.stop_loss:.4f} TP1={tp1_px:.4f} TP2={tp2_px:.4f} TP3={tp3_px:.4f}"
             )
+            active_positions += 1
         else:
             trade_decision.status = "failed"
             trade_decision.error = result.get("error", "Webhook failed")
@@ -434,7 +572,6 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
 
         trade_decisions[symbol] = trade_decision
         execution_results[symbol] = result
-        active_positions += 1
 
     return update_bulk_state(
         state,

@@ -209,10 +209,26 @@ class MarketService:
         self,
         symbols: list[str],
         primary_tf: str,
-        confirm_tf: str,
+        confirm_tf: str | None = None,
         limit: int = 100,
     ) -> dict[str, tuple[list[list[float]], list[list[float]]]]:
-        """Fetch OHLCV for multiple symbols concurrently."""
+        """Fetch OHLCV for multiple symbols concurrently.
+
+        When `confirm_tf` is None only the primary timeframe is fetched, halving
+        exchange calls for workflows that do not consume confirmation candles.
+        """
+        if confirm_tf is None:
+            tasks = [self.fetch_ohlcv(sym, primary_tf, limit) for sym in symbols]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            data = {}
+            for symbol, result in zip(symbols, results):
+                if isinstance(result, Exception):
+                    logger.error(f"Error fetching {symbol}: {result}")
+                    data[symbol] = ([], [])
+                else:
+                    data[symbol] = (result, [])
+            return data
+
         tasks = [
             self.fetch_multi_timeframe_ohlcv(sym, primary_tf, confirm_tf, limit)
             for sym in symbols
@@ -239,9 +255,23 @@ class MarketService:
         return df
 
     @staticmethod
-    def calculate_indicators(df: pd.DataFrame, atr_period: int = 14) -> dict[str, float]:
-        """Calculate technical indicators from OHLCV DataFrame."""
-        if df.empty or len(df) < max(atr_period, 50):
+    def calculate_indicators(
+        df: pd.DataFrame,
+        atr_period: int = 14,
+        lookback: int = 20,
+        closed_only: bool = False,
+    ) -> dict[str, float]:
+        """Calculate technical indicators from OHLCV DataFrame.
+
+        `closed_only=True` drops the still-forming final candle so volume and
+        breakout levels are comparable across scans. This is the difference
+        between a partial-candle volume ratio of ~0.0 and a real 1.75x spike.
+        """
+        if df.empty:
+            return {}
+        if closed_only and len(df) > 1:
+            df = df.iloc[:-1]
+        if len(df) < max(atr_period, 50):
             return {}
 
         # ATR
@@ -252,9 +282,21 @@ class MarketService:
         atr = true_range.rolling(atr_period).mean().iloc[-1]
         atr_pct = (atr / df["close"].iloc[-1]) * 100 if df["close"].iloc[-1] > 0 else 0
 
-        # EMAs
-        ema_20 = df["close"].ewm(span=20, adjust=False).mean().iloc[-1]
-        ema_50 = df["close"].ewm(span=50, adjust=False).mean().iloc[-1] if len(df) >= 50 else ema_20
+        # EMAs & MACD (12, 26, 9)
+        ema_9_s = df["close"].ewm(span=9, adjust=False).mean()
+        ema_20_s = df["close"].ewm(span=20, adjust=False).mean()
+        ema_50_s = df["close"].ewm(span=50, adjust=False).mean() if len(df) >= 50 else ema_20_s
+        ema_12_s = df["close"].ewm(span=12, adjust=False).mean()
+        ema_26_s = df["close"].ewm(span=26, adjust=False).mean()
+        macd_line = ema_12_s - ema_26_s
+        macd_signal = macd_line.ewm(span=9, adjust=False).mean()
+        macd_hist_s = macd_line - macd_signal
+
+        ema_9 = ema_9_s.iloc[-1]
+        ema_20 = ema_20_s.iloc[-1]
+        ema_50 = ema_50_s.iloc[-1]
+        macd_hist = macd_hist_s.iloc[-1]
+        macd_hist_prev = macd_hist_s.iloc[-2] if len(macd_hist_s) >= 2 else macd_hist
 
         # RSI
         delta = df["close"].diff()
@@ -278,17 +320,26 @@ class MarketService:
         volume_avg_20 = df["volume"].rolling(20).mean().iloc[-1]
         volume_current = df["volume"].iloc[-1]
 
-        # Donchian Channel
-        lookback = 20
-        donchian_high = df["high"].rolling(lookback).max().iloc[-1]
-        donchian_low = df["low"].rolling(lookback).min().iloc[-1]
+        # Donchian Channel (prior N bars) & recent 5m swing structure (prior 12 bars)
+        donchian_high = df["high"].shift(1).rolling(lookback).max().iloc[-1]
+        donchian_low = df["low"].shift(1).rolling(lookback).min().iloc[-1]
+        if pd.isna(donchian_high) or pd.isna(donchian_low):
+            donchian_high = df["high"].rolling(lookback).max().iloc[-1]
+            donchian_low = df["low"].rolling(lookback).min().iloc[-1]
         donchian_mid = (donchian_high + donchian_low) / 2
+
+        swing_window = min(12, max(2, len(df) - 1))
+        swing_high_5m = df["high"].iloc[-(swing_window + 1):-1].max()
+        swing_low_5m = df["low"].iloc[-(swing_window + 1):-1].min()
 
         return {
             "atr": float(atr) if not pd.isna(atr) else 0.0,
             "atr_pct": float(atr_pct) if not pd.isna(atr_pct) else 0.0,
+            "ema_9": float(ema_9) if not pd.isna(ema_9) else 0.0,
             "ema_20": float(ema_20) if not pd.isna(ema_20) else 0.0,
             "ema_50": float(ema_50) if not pd.isna(ema_50) else 0.0,
+            "macd_hist": float(macd_hist) if not pd.isna(macd_hist) else 0.0,
+            "macd_hist_prev": float(macd_hist_prev) if not pd.isna(macd_hist_prev) else 0.0,
             "rsi": float(rsi) if not pd.isna(rsi) else 50.0,
             "adx": float(adx) if not pd.isna(adx) else 0.0,
             "volume_avg_20": float(volume_avg_20) if not pd.isna(volume_avg_20) else 0.0,
@@ -296,7 +347,181 @@ class MarketService:
             "donchian_high": float(donchian_high) if not pd.isna(donchian_high) else 0.0,
             "donchian_low": float(donchian_low) if not pd.isna(donchian_low) else 0.0,
             "donchian_mid": float(donchian_mid) if not pd.isna(donchian_mid) else 0.0,
+            "swing_high_5m": float(swing_high_5m) if not pd.isna(swing_high_5m) else 0.0,
+            "swing_low_5m": float(swing_low_5m) if not pd.isna(swing_low_5m) else 0.0,
         }
+
+    # --- Exchange Protective Order & Reversal Sync (reduceOnly=True) ---
+
+    def get_exchange_client(self, exchange_id: str) -> ccxt.Exchange | None:
+        """Return initialized CCXT client for `exchange_id`."""
+        return self._exchanges.get(exchange_id.lower()) or self._exchange
+
+    async def place_protective_orders(
+        self,
+        *,
+        exchange_id: str,
+        symbol: str,
+        direction: str,
+        total_qty: float,
+        sl_price: float,
+        tp_levels: list[dict[str, float]],
+    ) -> dict[str, Any]:
+        """
+        Place reduceOnly=True Stop Loss and multi-tier Take Profit (TP1/TP2/TP3)
+        orders on the active exchange adapter.
+        """
+        client = self.get_exchange_client(exchange_id)
+        if not client or total_qty <= 0:
+            return {"sl_order_id": None, "tp_order_ids": []}
+
+        close_side = "sell" if direction.lower() in ("long", "buy") else "buy"
+        resolved_sym = symbol
+        if symbol not in (client.markets or {}) and f"{symbol}:USDT" in (client.markets or {}):
+            resolved_sym = f"{symbol}:USDT"
+
+        def _fmt_px(px: float) -> float:
+            try:
+                return float(client.price_to_precision(resolved_sym, px))
+            except Exception:
+                return round(px, 6)
+
+        def _fmt_qty(q: float) -> float:
+            try:
+                return float(client.amount_to_precision(resolved_sym, q))
+            except Exception:
+                return round(q, 6)
+
+        sl_order_id: str | None = None
+        tp_order_ids: list[str] = []
+
+        # 1. Place reduceOnly Stop Loss
+        async with self._rate_limited():
+            try:
+                sl_px = _fmt_px(sl_price)
+                sl_qty = _fmt_qty(total_qty)
+                sl_params: dict[str, Any] = {"reduceOnly": True, "stopLossPrice": sl_px, "stopPrice": sl_px}
+                if exchange_id.lower() == "bybit":
+                    sl_params["positionIdx"] = 0
+                sl_order = await client.create_order(
+                    resolved_sym, "market", close_side, sl_qty, None, sl_params
+                )
+                sl_order_id = str(sl_order.get("id") or "") or None
+            except Exception as e:
+                logger.warning(f"[{exchange_id}] reduceOnly SL placement note on {resolved_sym}: {e}")
+
+        # 2. Place reduceOnly TP1 / TP2 / TP3 orders
+        allocated = 0.0
+        for idx, tier in enumerate(tp_levels):
+            share = float(tier.get("close_pct", 0.0))
+            tp_px = _fmt_px(float(tier.get("price", 0.0)))
+            if tp_px <= 0 or share <= 0:
+                continue
+            raw_tier_qty = (total_qty - allocated) if idx == len(tp_levels) - 1 else (total_qty * share)
+            tier_qty = _fmt_qty(max(0.0, raw_tier_qty))
+            if tier_qty <= 0:
+                continue
+            allocated += tier_qty
+            async with self._rate_limited():
+                try:
+                    tp_params: dict[str, Any] = {"reduceOnly": True}
+                    if exchange_id.lower() == "bybit":
+                        tp_params["positionIdx"] = 0
+                    tp_order = await client.create_order(
+                        resolved_sym, "limit", close_side, tier_qty, tp_px, tp_params
+                    )
+                    oid = str(tp_order.get("id") or "")
+                    if oid:
+                        tp_order_ids.append(oid)
+                except Exception as e:
+                    logger.warning(
+                        f"[{exchange_id}] reduceOnly {tier.get('tier', 'TP')} placement note on {resolved_sym}: {e}"
+                    )
+
+        return {"sl_order_id": sl_order_id, "tp_order_ids": tp_order_ids}
+
+    async def update_stop_loss_reduce_only(
+        self,
+        *,
+        exchange_id: str,
+        symbol: str,
+        direction: str,
+        remaining_qty: float,
+        new_sl_price: float,
+        prev_sl_order_id: str | None = None,
+    ) -> str | None:
+        """Cancel prior SL order (if any) and place tightened reduceOnly=True SL."""
+        client = self.get_exchange_client(exchange_id)
+        if not client or remaining_qty <= 0:
+            return None
+        resolved_sym = symbol
+        if symbol not in (client.markets or {}) and f"{symbol}:USDT" in (client.markets or {}):
+            resolved_sym = f"{symbol}:USDT"
+        close_side = "sell" if direction.lower() in ("long", "buy") else "buy"
+
+        if prev_sl_order_id:
+            async with self._rate_limited():
+                try:
+                    await client.cancel_order(prev_sl_order_id, resolved_sym)
+                except Exception:
+                    pass
+
+        async with self._rate_limited():
+            try:
+                sl_px = float(client.price_to_precision(resolved_sym, new_sl_price))
+            except Exception:
+                sl_px = round(new_sl_price, 6)
+            try:
+                qty = float(client.amount_to_precision(resolved_sym, remaining_qty))
+            except Exception:
+                qty = round(remaining_qty, 6)
+            try:
+                params: dict[str, Any] = {"reduceOnly": True, "stopLossPrice": sl_px, "stopPrice": sl_px}
+                if exchange_id.lower() == "bybit":
+                    params["positionIdx"] = 0
+                res = await client.create_order(resolved_sym, "market", close_side, qty, None, params)
+                return str(res.get("id") or "") or None
+            except Exception as e:
+                logger.warning(f"[{exchange_id}] update_stop_loss_reduce_only failed on {resolved_sym}: {e}")
+                return None
+
+    async def close_position_reduce_only(
+        self,
+        *,
+        exchange_id: str,
+        symbol: str,
+        direction: str,
+        qty: float,
+    ) -> dict[str, Any]:
+        """Cancel open protective orders for `symbol` and flatten remaining qty with reduceOnly=True."""
+        client = self.get_exchange_client(exchange_id)
+        if not client or qty <= 0:
+            return {"closed": False, "reason": "no_client_or_qty"}
+        resolved_sym = symbol
+        if symbol not in (client.markets or {}) and f"{symbol}:USDT" in (client.markets or {}):
+            resolved_sym = f"{symbol}:USDT"
+        close_side = "sell" if direction.lower() in ("long", "buy") else "buy"
+
+        async with self._rate_limited():
+            try:
+                await client.cancel_all_orders(resolved_sym)
+            except Exception as e:
+                logger.debug(f"[{exchange_id}] cancel_all_orders({resolved_sym}) note: {e}")
+
+        async with self._rate_limited():
+            try:
+                fmt_qty = float(client.amount_to_precision(resolved_sym, qty))
+            except Exception:
+                fmt_qty = round(qty, 6)
+            try:
+                params: dict[str, Any] = {"reduceOnly": True}
+                if exchange_id.lower() == "bybit":
+                    params["positionIdx"] = 0
+                order = await client.create_order(resolved_sym, "market", close_side, fmt_qty, None, params)
+                return {"closed": True, "order": order}
+            except Exception as e:
+                logger.error(f"[{exchange_id}] close_position_reduce_only failed on {resolved_sym}: {e}")
+                return {"closed": False, "error": str(e)}
 
 
 # Singleton instance getter

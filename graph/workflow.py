@@ -1,6 +1,7 @@
 """LangGraph workflow builder for breakout trading engine."""
 import asyncio
 import logging
+import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, Literal
@@ -256,15 +257,22 @@ class BreakoutEngine:
         """
         from services.coin_universe_service import CoinUniverseService
         from services.market_service import get_market_service
+        from services.position_monitor_service import get_position_monitor
 
         settings = get_settings()
         interval = monitor_interval or settings.iteration_seconds
+        flat_interval = min(settings.flat_rescan_seconds, interval)
         semaphore = asyncio.Semaphore(settings.per_coin_max_concurrency)
         universe_service = CoinUniverseService(settings=settings)
+        pos_monitor = get_position_monitor()
         cycles = 0
+        candidates: list[Any] = []
+        universe_ts = 0.0
+        prev_open = 0
 
         logger.info(
-            f"Starting 60s per-coin perpetual monitoring (interval={interval}s, "
+            f"Starting per-coin perpetual monitoring (interval={interval}s, "
+            f"flat_rescan={flat_interval}s, universe_refresh={settings.universe_refresh_seconds}s, "
             f"min_market_cap=${settings.min_market_cap_usd:,.0f}, "
             f"concurrency={settings.per_coin_max_concurrency})"
         )
@@ -278,26 +286,60 @@ class BreakoutEngine:
 
         while cycles < (max_cycles or float('inf')):
             cycles += 1
+            cycle_started = time.monotonic()
             try:
                 market_service = await get_market_service()
-                candidates = await universe_service.get_eligible_perpetual_coins(
-                    exchanges=market_service._exchanges
-                )
-                if candidates:
+                # 1. Monitor open positions on closed 5m candles for reversal profit capture & SL/TP sync
+                await pos_monitor.check_open_positions(market_service)
+                open_now = len(pos_monitor.active_positions)
+                if open_now < prev_open:
                     logger.info(
-                        f"Cycle {cycles}: evaluating {len(candidates)} eligible PERPETUAL coins "
-                        f"(>$500M cap)"
+                        f"Position closed ({prev_open}->{open_now}); rescanning universe immediately"
                     )
-                    await asyncio.gather(*[_eval_bounded(c, cycles) for c in candidates])
+                    universe_ts = 0.0
+                prev_open = open_now
+
+                # 2. Refresh DB-sourced >$500M perpetual universe on a short TTL,
+                #    not every cycle (DB read + exchange market checks are the slow part).
+                now = time.monotonic()
+                if not candidates or now - universe_ts >= settings.universe_refresh_seconds:
+                    candidates = await universe_service.get_eligible_perpetual_coins(
+                        exchanges=market_service._exchanges
+                    )
+                    universe_ts = now
+                    if candidates:
+                        logger.info(
+                            f"Cycle {cycles}: universe refreshed -> {len(candidates)} eligible "
+                            f"PERPETUAL coins (>${settings.min_market_cap_usd:,.0f} cap)"
+                        )
+                    else:
+                        logger.warning(
+                            f"Cycle {cycles}: no eligible >${settings.min_market_cap_usd:,.0f} "
+                            f"perpetual coins found in DBs"
+                        )
                 else:
-                    logger.warning(f"Cycle {cycles}: no eligible >$500M perpetual coins found in DBs")
+                    logger.debug(f"Cycle {cycles}: reusing {len(candidates)} cached candidates")
+
+                # 3. Evaluate all candidates concurrently (bounded by semaphore)
+                if candidates:
+                    await asyncio.gather(*[_eval_bounded(c, cycles) for c in candidates])
             except Exception as e:
                 logger.error(f"Monitor cycle {cycles} error: {e}")
+                universe_ts = 0.0  # force universe retry next loop
+
+            elapsed = time.monotonic() - cycle_started
+            open_count = len(pos_monitor.active_positions)
+            logger.info(
+                f"Cycle {cycles} done in {elapsed:.1f}s "
+                f"({len(candidates)} coins, {open_count} open)"
+            )
 
             if cycles >= (max_cycles or float('inf')):
                 break
 
-            await asyncio.sleep(interval)
+            # Flat: poll fast for the next setup. In-position: normal cadence.
+            sleep_for = flat_interval if open_count == 0 else interval
+            await asyncio.sleep(max(0.0, sleep_for - elapsed))
 
         logger.info(f"Continuous monitoring stopped after {cycles} cycles")
     
@@ -323,13 +365,23 @@ class BreakoutEngine:
             await self.app.aupdate_state(self._config, state)
     
     async def stop(self):
-        """Stop monitoring and close checkpointer and market service resources."""
+        """Stop monitoring and close checkpointer, market, webhook, and Telegram resources."""
         logger.info("Engine stop requested")
         try:
             from services.market_service import close_market_service
             await close_market_service()
         except Exception as e:
             logger.warning(f"Error closing market service: {e}")
+        try:
+            from services.webhook_service import close_webhook_service
+            await close_webhook_service()
+        except Exception as e:
+            logger.warning(f"Error closing webhook service: {e}")
+        try:
+            from services.telegram_service import close_telegram_service
+            await close_telegram_service()
+        except Exception as e:
+            logger.warning(f"Error closing telegram service: {e}")
         if self._exit_stack is not None:
             await self._exit_stack.aclose()
             self._exit_stack = None

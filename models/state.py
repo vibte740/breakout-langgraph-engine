@@ -1,6 +1,7 @@
 """LangGraph state schema and Pydantic models for trade decisions."""
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
+import json
 from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field, field_validator
@@ -33,11 +34,16 @@ class MarketData(BaseModel):
     ema_50: float
     rsi: float
     adx: float
+    ema_9: float = 0.0
+    macd_hist: float = 0.0
+    macd_hist_prev: float = 0.0
+    swing_high_5m: float = 0.0
+    swing_low_5m: float = 0.0
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
 
 class BreakoutSignal(BaseModel):
-    """Deterministic breakout detection result."""
+    """Deterministic breakout detection result with 5m multi-tier TP levels."""
     symbol: str
     direction: Literal["long", "short"]
     entry_price: float
@@ -48,6 +54,10 @@ class BreakoutSignal(BaseModel):
     atr_pct: float
     stop_loss: float
     take_profit: float
+    take_profit_1: float = 0.0
+    take_profit_2: float = 0.0
+    take_profit_3: float = 0.0
+    breakeven_price: float = 0.0
     risk_reward: float
     donchian_high: float
     donchian_low: float
@@ -81,6 +91,11 @@ class TradeDecision(BaseModel):
     entry_price: float
     stop_loss: float
     take_profit: float
+    take_profit_1: float = 0.0
+    take_profit_2: float = 0.0
+    take_profit_3: float = 0.0
+    tp_allocations: list[float] = Field(default_factory=lambda: [0.45, 0.30, 0.25])
+    breakeven_price: float = 0.0
     risk_reward: float
     position_size_pct: float  # % of equity
     quantity: float  # Contract/coin quantity
@@ -96,10 +111,26 @@ class TradeDecision(BaseModel):
     perp_ticker: str = ""
     leverage: int = 5
     margin_mode: str = "isolated"
+    order_id: str | None = None
+    position_id: str | None = None
+    sl_order_id: str | None = None
+    tp_order_ids: list[str] = Field(default_factory=list)
+
+    def _resolved_tp_levels(self) -> list[dict[str, float]]:
+        tp1 = self.take_profit_1 or self.signal.take_profit_1 or self.take_profit
+        tp2 = self.take_profit_2 or self.signal.take_profit_2 or self.take_profit
+        tp3 = self.take_profit_3 or self.signal.take_profit_3 or self.take_profit
+        shares = self.tp_allocations if len(self.tp_allocations) == 3 else [0.45, 0.30, 0.25]
+        return [
+            {"tier": "TP1", "price": tp1, "close_pct": shares[0]},
+            {"tier": "TP2", "price": tp2, "close_pct": shares[1]},
+            {"tier": "TP3", "price": tp3, "close_pct": shares[2]},
+        ]
 
     def to_webhook_payload(self) -> dict[str, Any]:
         """Convert to perpetual webhook payload for external trading bot."""
         ticker = self.perp_ticker or self.symbol.replace("/USDT:USDT", "USDT").replace("/", "")
+        tp_levels = self._resolved_tp_levels()
         return {
             "session_id": self.thread_id,
             "thread_id": self.thread_id,
@@ -112,13 +143,18 @@ class TradeDecision(BaseModel):
             "entry": self.entry_price,
             "entry_price": self.entry_price,
             "stop_loss": self.stop_loss,
-            "take_profit": self.take_profit,
+            "take_profit": tp_levels[0]["price"],
+            "tp1": tp_levels[0]["price"],
+            "tp2": tp_levels[1]["price"],
+            "tp3": tp_levels[2]["price"],
+            "tp_levels": tp_levels,
+            "breakeven_price": self.breakeven_price or self.signal.breakeven_price,
             "confidence": self.ai_decision.confidence if self.ai_decision else 0.0,
             "quantity": self.quantity,
             "leverage": self.leverage,
             "margin_mode": self.margin_mode,
             "risk_reward": self.risk_reward,
-            "strategy": "breakout_langgraph",
+            "strategy": "breakout_langgraph_5m",
             "timestamp": self.timestamp.isoformat(),
             "metadata": {
                 "breakout_strength": self.signal.breakout_strength,
@@ -128,6 +164,91 @@ class TradeDecision(BaseModel):
                 "ai_reasoning": self.ai_decision.reasoning if self.ai_decision else None,
             },
         }
+
+    def to_opened_position_payload(
+        self,
+        *,
+        mode: str = "DEMO",
+        webhook_result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build complete structured POSITION_OPENED payload for Telegram & audit logging."""
+        ticker = self.perp_ticker or self.symbol.replace("/USDT:USDT", "USDT").replace("/", "")
+        tp_levels = self._resolved_tp_levels()
+        resp_body = (webhook_result or {}).get("response")
+        resp_dict = resp_body if isinstance(resp_body, dict) else {}
+
+        resolved_order_id = (
+            self.order_id
+            or resp_dict.get("order_id")
+            or resp_dict.get("orderId")
+            or resp_dict.get("id")
+        )
+        resolved_pos_id = (
+            self.position_id
+            or resp_dict.get("position_id")
+            or resp_dict.get("trade_id")
+            or self.thread_id
+        )
+        ts_utc = (
+            self.timestamp.replace(tzinfo=timezone.utc).isoformat()
+            if self.timestamp.tzinfo is None
+            else self.timestamp.astimezone(timezone.utc).isoformat()
+        )
+        notional_val = round(float(self.entry_price) * float(self.quantity), 4)
+
+        return {
+            "event": "POSITION_OPENED",
+            "timestamp_utc": ts_utc,
+            "opened_at": ts_utc,
+            "exchange": self.exchange,
+            "broker": self.exchange,
+            "mode": mode.upper(),
+            "market_type": self.market_type,
+            "symbol": ticker,
+            "ccxt_symbol": self.symbol,
+            "thread_id": self.thread_id,
+            "session_id": self.thread_id,
+            "strategy": "breakout_langgraph_5m",
+            "side": "LONG" if self.direction == "long" else "SHORT",
+            "leverage": self.leverage,
+            "margin_mode": self.margin_mode,
+            "entry_price": self.entry_price,
+            "quantity": self.quantity,
+            "filled_qty": self.quantity,
+            "notional_value": notional_val,
+            "stop_loss": self.stop_loss,
+            "take_profit": tp_levels[0]["price"],
+            "tp1": tp_levels[0]["price"],
+            "tp2": tp_levels[1]["price"],
+            "tp3": tp_levels[2]["price"],
+            "tp_levels": tp_levels,
+            "breakeven_price": self.breakeven_price or self.signal.breakeven_price,
+            "order_id": resolved_order_id,
+            "position_id": resolved_pos_id,
+            "sl_order_id": self.sl_order_id,
+            "tp_order_ids": self.tp_order_ids,
+            "ai_decision": {
+                "action": self.ai_decision.action if self.ai_decision else None,
+                "confidence": self.ai_decision.confidence if self.ai_decision else None,
+                "reasoning": self.ai_decision.reasoning if self.ai_decision else None,
+                "risk_factors": self.ai_decision.risk_factors if self.ai_decision else [],
+            },
+            "metadata": {
+                "risk_reward": self.risk_reward,
+                "position_size_pct": self.position_size_pct,
+                "breakout_price": self.signal.breakout_price,
+                "breakout_strength_atr": self.signal.breakout_strength,
+                "volume_ratio": self.signal.volume_ratio,
+                "atr_5m": self.signal.atr,
+                "atr_pct": self.signal.atr_pct,
+                "webhook_status_code": (webhook_result or {}).get("status_code"),
+            },
+        }
+
+
+def serialize_position_json(payload: dict[str, Any]) -> str:
+    """Safely serialize any opened-position payload to indented JSON without TypeError."""
+    return json.dumps(payload, indent=2, default=str)
 
 
 # LangGraph State Schema (TypedDict for graph state)

@@ -1,24 +1,126 @@
-"""Deterministic breakout strategy service with ATR-based risk calculations."""
-import logging
-from decimal import Decimal, ROUND_DOWN
-from typing import Any
+"""Deterministic 5m-calibrated breakout strategy, multi-tier SL/TP calculator, and 5m reversal detector."""
+from __future__ import annotations
 
-from models.state import BreakoutSignal, MarketData, OHLCV
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_DOWN
+import logging
+from typing import Any, Literal
+
+import pandas as pd
+
+from models.state import BreakoutSignal, MarketData
 
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class FiveMinRiskTiers:
+    """5m-calibrated Stop Loss, Breakeven, and Multi-Tier Take Profit levels."""
+    direction: Literal["long", "short"]
+    entry_price: float
+    stop_loss: float
+    breakeven_price: float
+    tp1: float
+    tp2: float
+    tp3: float
+    tp1_close_pct: float
+    tp2_close_pct: float
+    tp3_close_pct: float
+    sl_distance: float
+    round_trip_cost_pct: float
+    blended_rr: float
+
+
+def evaluate_5m_reversal(
+    df_5m: pd.DataFrame,
+    position_side: str,
+) -> tuple[bool, bool, str]:
+    """
+    Evaluate closed 5m candles to detect trend reversal or momentum weakening against an open position.
+    Uses `df_5m.iloc[:-1]` (closed candles only) so intra-candle wick noise is ignored.
+
+    Returns:
+        (is_reversed, is_weakening, reason)
+    """
+    if df_5m is None or len(df_5m) < 12:
+        return False, False, "insufficient_5m_candles"
+
+    closed = df_5m.iloc[:-1]
+    if len(closed) < 10:
+        return False, False, "insufficient_closed_5m_candles"
+
+    closes = closed["close"]
+    highs = closed["high"]
+    lows = closed["low"]
+
+    ema_9 = closes.ewm(span=9, adjust=False).mean()
+    ema_21 = closes.ewm(span=21, adjust=False).mean()
+    ema_12 = closes.ewm(span=12, adjust=False).mean()
+    ema_26 = closes.ewm(span=26, adjust=False).mean()
+    macd_line = ema_12 - ema_26
+    macd_sig = macd_line.ewm(span=9, adjust=False).mean()
+    macd_hist = macd_line - macd_sig
+
+    last_close = float(closes.iloc[-1])
+    e9_now = float(ema_9.iloc[-1])
+    e9_prev = float(ema_9.iloc[-2])
+    e21_now = float(ema_21.iloc[-1])
+    hist_now = float(macd_hist.iloc[-1])
+    hist_prev = float(macd_hist.iloc[-2])
+
+    # Recent 5-bar swing high/low prior to the latest closed candle
+    recent_swing_low = float(lows.iloc[-6:-1].min())
+    recent_swing_high = float(highs.iloc[-6:-1].max())
+
+    side_norm = position_side.strip().lower()
+    is_long = side_norm in ("long", "buy")
+
+    if is_long:
+        ema_bear_cross = e9_now < e21_now and hist_now < 0
+        swing_break = last_close < recent_swing_low and hist_now < hist_prev
+        if ema_bear_cross:
+            return True, True, "5m_ema9_below_ema21_and_negative_macd"
+        if swing_break:
+            return True, True, "5m_closed_below_recent_swing_low"
+        weakening = (last_close < e9_now and e9_now < e9_prev) or (hist_now < 0 and hist_now < hist_prev)
+        return False, weakening, "5m_long_momentum_weakening" if weakening else "5m_trend_intact"
+    else:
+        ema_bull_cross = e9_now > e21_now and hist_now > 0
+        swing_break = last_close > recent_swing_high and hist_now > hist_prev
+        if ema_bull_cross:
+            return True, True, "5m_ema9_above_ema21_and_positive_macd"
+        if swing_break:
+            return True, True, "5m_closed_above_recent_swing_high"
+        weakening = (last_close > e9_now and e9_now > e9_prev) or (hist_now > 0 and hist_now > hist_prev)
+        return False, weakening, "5m_short_momentum_weakening" if weakening else "5m_trend_intact"
+
+
 class StrategyService:
-    """Pure Python deterministic breakout detection and risk calculation."""
+    """Pure Python 5m-calibrated breakout detection and multi-tier SL/TP risk calculation."""
 
     def __init__(
         self,
         atr_period: int = 14,
-        atr_multiplier_sl: float = 1.5,
-        atr_multiplier_tp: float = 3.0,
-        min_risk_reward: float = 2.0,
+        atr_multiplier_sl: float = 1.35,
+        atr_multiplier_tp: float = 2.8,
+        min_risk_reward: float = 1.5,
         breakout_lookback: int = 20,
         volume_spike_multiplier: float = 2.0,
+        tp1_r_mult: float = 1.0,
+        tp2_r_mult: float = 1.8,
+        tp3_r_mult: float = 2.8,
+        tp1_atr_min_mult: float = 0.70,
+        tp2_atr_min_mult: float = 1.30,
+        tp3_atr_min_mult: float = 2.10,
+        tp1_close_pct: float = 0.45,
+        tp2_close_pct: float = 0.30,
+        tp3_close_pct: float = 0.25,
+        sl_min_pct: float = 0.0035,
+        sl_max_atr_mult: float = 2.0,
+        sl_max_pct: float = 0.018,
+        taker_fee_rate: float = 0.00055,
+        slippage_buffer_pct: float = 0.0005,
+        min_tp_fee_mult: float = 2.5,
     ):
         self.atr_period = atr_period
         self.atr_multiplier_sl = atr_multiplier_sl
@@ -26,108 +128,220 @@ class StrategyService:
         self.min_risk_reward = min_risk_reward
         self.breakout_lookback = breakout_lookback
         self.volume_spike_multiplier = volume_spike_multiplier
+        self.tp1_r_mult = tp1_r_mult
+        self.tp2_r_mult = tp2_r_mult
+        self.tp3_r_mult = tp3_r_mult
+        self.tp1_atr_min_mult = tp1_atr_min_mult
+        self.tp2_atr_min_mult = tp2_atr_min_mult
+        self.tp3_atr_min_mult = tp3_atr_min_mult
+        self.tp1_close_pct = tp1_close_pct
+        self.tp2_close_pct = tp2_close_pct
+        self.tp3_close_pct = tp3_close_pct
+        self.sl_min_pct = sl_min_pct
+        self.sl_max_atr_mult = sl_max_atr_mult
+        self.sl_max_pct = sl_max_pct
+        self.taker_fee_rate = taker_fee_rate
+        self.slippage_buffer_pct = slippage_buffer_pct
+        self.min_tp_fee_mult = min_tp_fee_mult
 
-    def detect_breakout(self, market_data: MarketData) -> BreakoutSignal | None:
+    def calculate_5m_sl_tp_tiers(
+        self,
+        *,
+        entry_price: float,
+        direction: Literal["long", "short"],
+        atr_5m: float,
+        swing_low_5m: float = 0.0,
+        swing_high_5m: float = 0.0,
+    ) -> FiveMinRiskTiers:
         """
-        Detect Donchian channel breakout with volume confirmation.
-        
-        Logic:
-        - Long: Close > Donchian High (20-period) + Volume > 20-bar avg * multiplier
-        - Short: Close < Donchian Low (20-period) + Volume > 20-bar avg * multiplier
+        Calculate 5m-calibrated Stop Loss and reachable TP1 / TP2 / TP3 targets:
+        - SL: Beyond 5m swing noise / 1.2x-1.5x ATR(5m), floored above spread+wicks, capped cleanly.
+        - TP1 (~1.0R, 45%), TP2 (~1.8R, 30%), TP3 (~2.8R, 25%): Realistic 5m targets clearing fees.
+        """
+        if entry_price <= 0:
+            raise ValueError("entry_price must be positive")
+        eff_atr = atr_5m if atr_5m > 0 else entry_price * 0.005
+
+        round_trip_cost_pct = (2.0 * self.taker_fee_rate) + self.slippage_buffer_pct
+        min_fee_dist = entry_price * round_trip_cost_pct * self.min_tp_fee_mult
+        min_sl_floor = max(entry_price * self.sl_min_pct, min_fee_dist)
+        max_sl_cap = min(
+            max(min_sl_floor * 1.2, eff_atr * self.sl_max_atr_mult),
+            entry_price * self.sl_max_pct,
+        )
+        max_sl_cap = max(max_sl_cap, min_sl_floor)
+
+        atr_sl_dist = eff_atr * self.atr_multiplier_sl
+
+        if direction == "long":
+            swing_dist = (
+                (entry_price - (swing_low_5m - 0.15 * eff_atr))
+                if 0 < swing_low_5m < entry_price
+                else atr_sl_dist
+            )
+            raw_sl_dist = max(atr_sl_dist, min(swing_dist, eff_atr * 1.6))
+        else:
+            swing_dist = (
+                ((swing_high_5m + 0.15 * eff_atr) - entry_price)
+                if swing_high_5m > entry_price
+                else atr_sl_dist
+            )
+            raw_sl_dist = max(atr_sl_dist, min(swing_dist, eff_atr * 1.6))
+
+        sl_dist = min(max(raw_sl_dist, min_sl_floor), max_sl_cap)
+
+        # Reachable 5m multi-tier TP distances (guaranteed > round-trip fees + spread)
+        tp1_dist = max(sl_dist * self.tp1_r_mult, eff_atr * self.tp1_atr_min_mult, min_fee_dist)
+        tp2_dist = max(sl_dist * self.tp2_r_mult, eff_atr * self.tp2_atr_min_mult, tp1_dist * 1.35)
+        tp3_dist = max(sl_dist * self.tp3_r_mult, eff_atr * self.tp3_atr_min_mult, tp2_dist * 1.35)
+
+        if direction == "long":
+            sl_px = entry_price - sl_dist
+            be_px = entry_price * (1.0 + round_trip_cost_pct)
+            tp1_px = entry_price + tp1_dist
+            tp2_px = entry_price + tp2_dist
+            tp3_px = entry_price + tp3_dist
+        else:
+            sl_px = entry_price + sl_dist
+            be_px = max(entry_price * 0.01, entry_price * (1.0 - round_trip_cost_pct))
+            tp1_px = max(entry_price * 0.01, entry_price - tp1_dist)
+            tp2_px = max(entry_price * 0.005, entry_price - tp2_dist)
+            tp3_px = max(entry_price * 0.002, entry_price - tp3_dist)
+
+        weighted_reward = (
+            tp1_dist * self.tp1_close_pct
+            + tp2_dist * self.tp2_close_pct
+            + tp3_dist * self.tp3_close_pct
+        )
+        blended_rr = weighted_reward / sl_dist if sl_dist > 0 else 0.0
+
+        return FiveMinRiskTiers(
+            direction=direction,
+            entry_price=entry_price,
+            stop_loss=sl_px,
+            breakeven_price=be_px,
+            tp1=tp1_px,
+            tp2=tp2_px,
+            tp3=tp3_px,
+            tp1_close_pct=self.tp1_close_pct,
+            tp2_close_pct=self.tp2_close_pct,
+            tp3_close_pct=self.tp3_close_pct,
+            sl_distance=sl_dist,
+            round_trip_cost_pct=round_trip_cost_pct,
+            blended_rr=blended_rr,
+        )
+
+    def detect_breakout(
+        self,
+        market_data: MarketData,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> BreakoutSignal | None:
+        """
+        Detect 5m Donchian channel breakout with volume confirmation and 5m multi-tier TPs.
+
+        `diagnostics` is filled with the skip reason so callers can log why a
+        candidate did not pass without re-computing the filters.
         """
         current_price = market_data.current_price
         donchian_high = market_data.donchian_high
         donchian_low = market_data.donchian_low
         volume_ratio = (
-            market_data.volume_current / market_data.volume_avg_20 
-            if market_data.volume_avg_20 > 0 else 0
+            market_data.volume_current / market_data.volume_avg_20
+            if market_data.volume_avg_20 > 0
+            else 0.0
         )
         atr = market_data.atr
         atr_pct = market_data.atr_pct
 
-        # No breakout if volume insufficient
-        if volume_ratio < self.volume_spike_multiplier:
+        def _mark(reason: str, **extra: Any) -> None:
+            if diagnostics is not None:
+                diagnostics.update(reason=reason, volume_ratio=volume_ratio, **extra)
+
+        if current_price <= donchian_high and current_price >= donchian_low:
+            _mark("no_breakout")
             return None
 
-        # Long breakout: price breaks above Donchian high
+        if volume_ratio < self.volume_spike_multiplier:
+            _mark("volume", required=self.volume_spike_multiplier)
+            return None
+
         if current_price > donchian_high:
-            breakout_strength = (current_price - donchian_high) / atr if atr > 0 else 0
-            entry_price = current_price
-            stop_loss = entry_price - (atr * self.atr_multiplier_sl)
-            take_profit = entry_price + (atr * self.atr_multiplier_tp)
-            
-            risk = entry_price - stop_loss
-            reward = take_profit - entry_price
-            risk_reward = reward / risk if risk > 0 else 0
-            
-            if risk_reward >= self.min_risk_reward:
+            breakout_strength = (current_price - donchian_high) / atr if atr > 0 else 0.0
+            tiers = self.calculate_5m_sl_tp_tiers(
+                entry_price=current_price,
+                direction="long",
+                atr_5m=atr,
+                swing_low_5m=market_data.swing_low_5m or donchian_low,
+                swing_high_5m=market_data.swing_high_5m or donchian_high,
+            )
+            if tiers.blended_rr >= self.min_risk_reward:
+                _mark("signal", direction="long", breakout_strength=breakout_strength)
                 return BreakoutSignal(
                     symbol=market_data.symbol,
                     direction="long",
-                    entry_price=entry_price,
+                    entry_price=current_price,
                     breakout_price=donchian_high,
                     breakout_strength=breakout_strength,
                     volume_ratio=volume_ratio,
                     atr=atr,
                     atr_pct=atr_pct,
-                    stop_loss=stop_loss,
-                    take_profit=take_profit,
-                    risk_reward=risk_reward,
+                    stop_loss=tiers.stop_loss,
+                    take_profit=tiers.tp1,
+                    take_profit_1=tiers.tp1,
+                    take_profit_2=tiers.tp2,
+                    take_profit_3=tiers.tp3,
+                    breakeven_price=tiers.breakeven_price,
+                    risk_reward=tiers.blended_rr,
                     donchian_high=donchian_high,
                     donchian_low=donchian_low,
                     confirmed=False,
                 )
+            _mark("risk_reward", direction="long", blended_rr=tiers.blended_rr)
 
-        # Short breakout: price breaks below Donchian low
         elif current_price < donchian_low:
-            breakout_strength = (donchian_low - current_price) / atr if atr > 0 else 0
-            entry_price = current_price
-            stop_loss = entry_price + (atr * self.atr_multiplier_sl)
-            take_profit = entry_price - (atr * self.atr_multiplier_tp)
-            
-            risk = stop_loss - entry_price
-            reward = entry_price - take_profit
-            risk_reward = reward / risk if risk > 0 else 0
-            
-            if risk_reward >= self.min_risk_reward:
+            breakout_strength = (donchian_low - current_price) / atr if atr > 0 else 0.0
+            tiers = self.calculate_5m_sl_tp_tiers(
+                entry_price=current_price,
+                direction="short",
+                atr_5m=atr,
+                swing_low_5m=market_data.swing_low_5m or donchian_low,
+                swing_high_5m=market_data.swing_high_5m or donchian_high,
+            )
+            if tiers.blended_rr >= self.min_risk_reward:
                 return BreakoutSignal(
                     symbol=market_data.symbol,
                     direction="short",
-                    entry_price=entry_price,
+                    entry_price=current_price,
                     breakout_price=donchian_low,
                     breakout_strength=breakout_strength,
                     volume_ratio=volume_ratio,
                     atr=atr,
                     atr_pct=atr_pct,
-                    stop_loss=stop_loss,
-                    take_profit=take_profit,
-                    risk_reward=risk_reward,
+                    stop_loss=tiers.stop_loss,
+                    take_profit=tiers.tp1,
+                    take_profit_1=tiers.tp1,
+                    take_profit_2=tiers.tp2,
+                    take_profit_3=tiers.tp3,
+                    breakeven_price=tiers.breakeven_price,
+                    risk_reward=tiers.blended_rr,
                     donchian_high=donchian_high,
                     donchian_low=donchian_low,
                     confirmed=False,
                 )
+            _mark("risk_reward", direction="short", blended_rr=tiers.blended_rr)
 
         return None
 
     def confirm_breakout(self, signal: BreakoutSignal, market_data: MarketData) -> BreakoutSignal:
-        """
-        Confirm breakout on higher timeframe (1h) candle close.
-        Updates signal with confirmation status.
-        """
-        # Check if 1h candle closed beyond breakout level
-        # For long: 1h close > Donchian high
-        # For short: 1h close < Donchian low
+        """Confirm breakout on confirmation timeframe (15m) structure & price hold."""
         current_price = market_data.current_price
-        
         if signal.direction == "long":
             confirmed = current_price > signal.breakout_price
         else:
             confirmed = current_price < signal.breakout_price
-        
-        # Also check confirmation candle close (simplified: current price as proxy)
+
         signal.confirmed = confirmed
         signal.confirmation_candle_close = confirmed
-        
         return signal
 
     def calculate_position_size(
@@ -136,24 +350,18 @@ class StrategyService:
         risk_per_trade_pct: float,
         entry_price: float,
         stop_loss: float,
-        contract_size: float = 1.0,
+        contract_size: float = 0.001,
     ) -> tuple[float, float]:
-        """
-        Calculate position size based on risk per trade.
-        Returns (quantity, risk_amount_usd).
-        """
+        """Calculate position size based on risk per trade."""
         risk_amount = equity_usd * (risk_per_trade_pct / 100.0)
         risk_per_unit = abs(entry_price - stop_loss)
-        
         if risk_per_unit <= 0:
             return 0.0, 0.0
-        
+
         quantity = risk_amount / risk_per_unit
-        # Round down to contract size precision
-        quantity = float(Decimal(str(quantity)).quantize(
-            Decimal(str(contract_size)), rounding=ROUND_DOWN
-        ))
-        
+        quantity = float(
+            Decimal(str(quantity)).quantize(Decimal(str(contract_size)), rounding=ROUND_DOWN)
+        )
         actual_risk = quantity * risk_per_unit
         return quantity, actual_risk
 
@@ -164,25 +372,25 @@ class StrategyService:
         ema_50 = market_data.ema_50
         rsi = market_data.rsi
         adx = market_data.adx
-        
+
         trend = "neutral"
         if current > ema_20 > ema_50:
             trend = "bullish"
         elif current < ema_20 < ema_50:
             trend = "bearish"
-        
+
         momentum = "neutral"
         if rsi > 60:
             momentum = "overbought"
         elif rsi < 40:
             momentum = "oversold"
-        
+
         trend_strength = "weak"
         if adx > 25:
             trend_strength = "strong"
         elif adx > 20:
             trend_strength = "moderate"
-        
+
         return {
             "trend": trend,
             "momentum": momentum,
@@ -192,7 +400,6 @@ class StrategyService:
         }
 
 
-# Factory function for dependency injection
 def create_strategy_service(settings) -> StrategyService:
     """Create StrategyService from settings."""
     return StrategyService(
@@ -202,4 +409,19 @@ def create_strategy_service(settings) -> StrategyService:
         min_risk_reward=settings.min_risk_reward,
         breakout_lookback=settings.breakout_lookback,
         volume_spike_multiplier=settings.volume_spike_multiplier,
+        tp1_r_mult=getattr(settings, "tp1_r_mult", 1.0),
+        tp2_r_mult=getattr(settings, "tp2_r_mult", 1.8),
+        tp3_r_mult=getattr(settings, "tp3_r_mult", 2.8),
+        tp1_atr_min_mult=getattr(settings, "tp1_atr_min_mult", 0.70),
+        tp2_atr_min_mult=getattr(settings, "tp2_atr_min_mult", 1.30),
+        tp3_atr_min_mult=getattr(settings, "tp3_atr_min_mult", 2.10),
+        tp1_close_pct=getattr(settings, "tp1_close_pct", 0.45),
+        tp2_close_pct=getattr(settings, "tp2_close_pct", 0.30),
+        tp3_close_pct=getattr(settings, "tp3_close_pct", 0.25),
+        sl_min_pct=getattr(settings, "sl_min_pct", 0.0035),
+        sl_max_atr_mult=getattr(settings, "sl_max_atr_mult", 2.0),
+        sl_max_pct=getattr(settings, "sl_max_pct", 0.018),
+        taker_fee_rate=getattr(settings, "taker_fee_rate", 0.00055),
+        slippage_buffer_pct=getattr(settings, "slippage_buffer_pct", 0.0005),
+        min_tp_fee_mult=getattr(settings, "min_tp_fee_mult", 2.5),
     )

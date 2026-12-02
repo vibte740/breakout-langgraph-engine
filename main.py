@@ -165,7 +165,7 @@ def parse_args() -> argparse.Namespace:
     
     # Monitor command
     monitor_parser = subparsers.add_parser("monitor", help="Run continuous monitor loop")
-    monitor_parser.add_argument("--interval", type=int, default=60, help="Monitor interval (seconds)")
+    monitor_parser.add_argument("--interval", type=int, default=20, help="Monitor interval (seconds)")
     monitor_parser.add_argument("--max-cycles", type=int, help="Max cycles (default: infinite)")
     monitor_parser.add_argument("--memory", action="store_true", help="Use in-memory checkpointer")
     
