@@ -919,35 +919,44 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 except Exception as sync_err:
                     logger.warning(f"Protective order sync skipped for {perp_ticker}: {sync_err}")
 
-            try:
-                from services.position_monitor_service import TrackedPosition, get_position_monitor
-                get_position_monitor().register_position(
-                    TrackedPosition(
-                        thread_id=thread_id,
-                        exchange=exchange_name,
-                        symbol=symbol,
-                        perp_ticker=perp_ticker,
-                        direction=signal.direction,
-                        entry_price=trade_decision.entry_price,
-                        quantity=quantity,
-                        remaining_qty=quantity,
-                        stop_loss=trade_decision.stop_loss,
-                        initial_sl=trade_decision.stop_loss,
-                        breakeven_price=be_px,
-                        tp1=tp1_px,
-                        tp2=tp2_px,
-                        tp3=tp3_px,
-                        tp1_close_pct=tp_shares[0],
-                        tp2_close_pct=tp_shares[1],
-                        tp3_close_pct=tp_shares[2],
-                        atr_5m=signal.atr,
-                        opened_at_ts=now_ts,
-                        sl_order_id=trade_decision.sl_order_id,
-                        tp_order_ids=list(trade_decision.tp_order_ids),
+            # Register immediately only for a synchronous real execution. Async
+            # 202 queued acks are registered by the 1s live-position sync once
+            # the exchange actually shows the position (prevents phantom slots).
+            resp_for_reg = result.get("response") if isinstance(result.get("response"), dict) else {}
+            queued_ack = (
+                result.get("status_code") == 202
+                or str(resp_for_reg.get("status") or "").lower() == "queued"
+            )
+            if not queued_ack:
+                try:
+                    from services.position_monitor_service import TrackedPosition, get_position_monitor
+                    get_position_monitor().register_position(
+                        TrackedPosition(
+                            thread_id=thread_id,
+                            exchange=exchange_name,
+                            symbol=symbol,
+                            perp_ticker=perp_ticker,
+                            direction=signal.direction,
+                            entry_price=trade_decision.entry_price,
+                            quantity=quantity,
+                            remaining_qty=quantity,
+                            stop_loss=trade_decision.stop_loss,
+                            initial_sl=trade_decision.stop_loss,
+                            breakeven_price=be_px,
+                            tp1=tp1_px,
+                            tp2=tp2_px,
+                            tp3=tp3_px,
+                            tp1_close_pct=tp_shares[0],
+                            tp2_close_pct=tp_shares[1],
+                            tp3_close_pct=tp_shares[2],
+                            atr_5m=signal.atr,
+                            opened_at_ts=now_ts,
+                            sl_order_id=trade_decision.sl_order_id,
+                            tp_order_ids=list(trade_decision.tp_order_ids),
+                        )
                     )
-                )
-            except Exception as mon_err:
-                logger.warning(f"Position monitor registration warning: {mon_err}")
+                except Exception as mon_err:
+                    logger.warning(f"Position monitor registration warning: {mon_err}")
 
             # Send the compact POSITION_OPENED alert to Telegram (non-blocking).
             # Only on a REAL exchange order/fill — never on queued/dry-run acks,
