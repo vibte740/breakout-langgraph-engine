@@ -53,6 +53,32 @@ async def test_webhook_service_injects_lg_origin_and_secret():
     assert result["success"] is True
     assert captured["origin"] == "lg"
     assert captured["secret"] == "test-secret"
+    assert captured["mode"] == "LIVE"
+    assert captured["size_mode"] == "balance_pct"
+    assert captured["balance_pct"] == pytest.approx(0.25)
+    assert captured["leverage"] == 5
+    assert captured["margin_mode"] == "isolated"
+    assert "margin_usdt" not in captured
+
+
+@pytest.mark.asyncio
+async def test_webhook_service_broker_mode_targets_live_endpoint():
+    service = WebhookService(
+        settings=Settings(
+            webhook_url="https://receiver.example/webhook/all",
+            webhook_secret="test-secret",
+            live_webhook_mode="broker",
+        )
+    )
+    captured: dict = {}
+
+    async def _fake_post(url, payload, headers):
+        captured["url"] = url
+        return _FakeResponse()
+
+    service._post_with_retry = _fake_post  # type: ignore[assignment]
+    await service.send_signal({"symbol": "ETHUSDT", "side": "LONG", "exchange": "okx"})
+    assert captured["url"] == "https://receiver.example/webhook/okx"
 
 
 @pytest.mark.asyncio

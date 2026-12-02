@@ -65,7 +65,9 @@ class Settings(BaseSettings):
     webhook_timeout: float = Field(default=3.0, description="Webhook request timeout (seconds)")
     webhook_max_retries: int = Field(default=3, description="Max webhook retry attempts")
     webhook_retry_delay: float = Field(default=0.5, description="Base retry delay (seconds)")
-    webhook_margin_usdt: float = Field(default=75.0, description="Per-trade margin USDT sent to receiver (=> ~$375 notional at 5x)")
+    webhook_margin_usdt: float = Field(default=0.0, description="Deprecated fixed margin; receiver now sizes from balance_pct")
+    position_balance_pct: float = Field(default=0.25, description="Fraction of target account balance used as initial margin per trade")
+    live_webhook_mode: Literal["all", "broker"] = Field(default="all", description="Dispatch LIVE signals to /webhook/all (dual-mode) or /webhook/{broker}")
 
     # Risk Parameters (1m trigger / 5m-15m structure)
     risk_per_trade_pct: float = Field(default=1.0, description="Risk per trade as % of equity")

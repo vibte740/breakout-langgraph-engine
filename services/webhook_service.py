@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from typing import Any
+import urllib.parse
 
 import httpx
 from tenacity import (
@@ -54,6 +55,22 @@ class WebhookService:
         ).hexdigest()
         return signature
 
+    def _resolve_target_url(self, payload: dict[str, Any]) -> str:
+        """Resolve the primary dual-mode URL or a broker-specific LIVE endpoint."""
+        base = str(self.settings.webhook_url or "").strip()
+        mode = str(getattr(self.settings, "live_webhook_mode", "all") or "all").lower()
+        broker = str(payload.get("exchange") or "").strip().lower()
+        if mode == "broker" and broker in {"bybit", "okx"} and base:
+            try:
+                parts = urllib.parse.urlsplit(base)
+                if parts.scheme and parts.netloc:
+                    return urllib.parse.urlunsplit(
+                        (parts.scheme, parts.netloc, f"/webhook/{broker}", "", "")
+                    )
+            except Exception:
+                pass
+        return base
+
     @retry(
         wait=wait_exponential_jitter(initial=0.5, max=3.0),
         stop=stop_after_attempt(3),
@@ -76,22 +93,30 @@ class WebhookService:
         ``url`` overrides the configured ``WEBHOOK_URL`` for a single dispatch
         (used to target one broker endpoint and avoid cross-broker duplicates).
         """
-        target_url = url or self.settings.webhook_url
-        if not target_url:
+        if not self.settings.webhook_url:
             return {"success": False, "error": "Webhook URL not configured"}
 
         # Inject the shared webhook secret into the JSON body — the execution
         # receiver validates payload["secret"] (not just the HMAC header).
         if isinstance(payload, dict):
-            if not str(payload.get("origin") or "").strip():
-                payload = {**payload, "origin": "lg"}
+            payload = {
+                **payload,
+                "origin": str(payload.get("origin") or "lg").strip() or "lg",
+                "mode": "LIVE",
+                "size_mode": "balance_pct",
+                "balance_pct": float(
+                    getattr(self.settings, "position_balance_pct", 0.25) or 0.25
+                ),
+                "leverage": int(
+                    getattr(self.settings, "target_leverage", 5) or 5
+                ),
+                "margin_mode": "isolated",
+                "market_type": "PERPETUAL",
+            }
             if self.settings.webhook_secret:
                 payload = {**payload, "secret": self.settings.webhook_secret}
-            # Receiver uses balance_pct sizing; pass an explicit margin so the
-            # resulting notional stays in the $250-$500 fast-scalp band.
-            margin = float(getattr(self.settings, "webhook_margin_usdt", 0.0) or 0.0)
-            if margin > 0 and "margin_usdt" not in payload and "margin_pct" not in payload:
-                payload = {**payload, "margin_usdt": margin}
+
+        target_url = url or self._resolve_target_url(payload)
 
         # Add signature if secret configured
         headers = {"Content-Type": "application/json"}
