@@ -73,6 +73,11 @@ class Settings(BaseSettings):
     atr_multiplier_sl: float = Field(default=1.35, description="ATR(5m) multiplier for Stop Loss (1.2x-1.5x)")
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(5m) multiplier for runner TP3")
     min_risk_reward: float = Field(default=1.2, description="Minimum blended risk:reward ratio (fast 5m scalping)")
+    # Deterministic ROI-based brackets (ROI measured on margin)
+    sl_roi_pct: float = Field(default=0.08, description="Stop-loss ROI fraction (8% of margin)")
+    tp1_roi_pct: float = Field(default=0.12, description="TP1 ROI fraction (12% of margin)")
+    tp2_roi_pct: float = Field(default=0.14, description="TP2 ROI fraction (14% of margin)")
+    use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
     tp3_r_mult: float = Field(default=2.8, description="TP3 R-multiple target (~2.8R)")
@@ -104,7 +109,7 @@ class Settings(BaseSettings):
     strict_fresh_pulse_gate: bool = Field(default=False, description="Reject entries when the 1m breakout pulse is stale (disabled to restore flow)")
     max_chase_atr_mult: float = Field(default=0.25, description="Max entry distance past breakout level in ATR(5m)")
     max_chase_pct: float = Field(default=0.0015, description="Max entry distance past breakout level as fraction (0.15%)")
-    tp_pullback_factor: float = Field(default=0.85, description="Pull TP1 closer to entry (0.85 = 15% tighter)")
+    tp_pullback_factor: float = Field(default=1.0, description="TP pullback factor (1.0 = exact ROI levels; <1 tightens)")
 
     # Step-down profit floor monitor
     profit_floor_usdt: float = Field(default=0.80, description="Profit high-water floor (USDT)")

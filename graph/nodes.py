@@ -23,6 +23,7 @@ from models.state import (
     update_bulk_state,
 )
 from services.market_service import MarketService, get_market_service
+from services.roi_levels import compute_roi_levels, validate_roi_levels
 from services.strategy_service import StrategyService, create_strategy_service
 from services.webhook_service import WebhookService, get_webhook_service
 
@@ -176,6 +177,35 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
         if signal:
             # Confirm on higher timeframe
             signal = strategy_service.confirm_breakout(signal, market_data)
+
+            # Deterministic ROI brackets: replace ATR/random levels with exact
+            # 8% ROI SL, 12% ROI TP1 and 14% ROI TP2 at the target leverage.
+            if getattr(settings, "use_roi_sl_tp", True):
+                try:
+                    levels = compute_roi_levels(
+                        signal.entry_price,
+                        signal.direction,
+                        getattr(settings, "target_leverage", settings.default_leverage),
+                        sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
+                        tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.12),
+                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.14),
+                    )
+                    signal.stop_loss = levels.sl
+                    signal.take_profit = levels.tp1
+                    signal.take_profit_1 = levels.tp1
+                    signal.take_profit_2 = levels.tp2
+                    signal.take_profit_3 = levels.tp2
+                    signal.breakeven_price = signal.entry_price
+                    signal.risk_reward = (levels.tp1_price_pct / levels.sl_price_pct) if levels.sl_price_pct > 0 else 0.0
+                except Exception as roi_exc:
+                    gate_logger.bind(symbol=symbol, reason="roi_level_error").warning(
+                        "roi level computation failed | {sym} error={err}", sym=symbol, err=roi_exc
+                    )
+                    signal = None
+            if signal is None:
+                breakout_signals[symbol] = None
+                continue
+
             gate_logger.bind(symbol=symbol, reason="pass").info(
                 "entry pass | {sym} {dir} vol={vol:.2f}x rr={rr:.2f} confirmed={conf}",
                 sym=symbol, dir=signal.direction.upper(),
@@ -399,7 +429,56 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         if not signal or not signal.confirmed:
             trade_decisions[symbol] = None
             continue
-        
+
+        # Deterministic ROI guard: normalize/replace any ATR or payload-derived
+        # SL/TP with the exact 8% / 12% / 14% ROI levels before sizing/order.
+        if getattr(settings, "use_roi_sl_tp", True):
+            try:
+                roi_levels = compute_roi_levels(
+                    signal.entry_price,
+                    signal.direction,
+                    getattr(settings, "target_leverage", settings.default_leverage),
+                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
+                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.12),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.14),
+                )
+                changed = (
+                    abs(float(signal.stop_loss) - roi_levels.sl) > 1e-9
+                    or abs(float(signal.take_profit or 0) - roi_levels.tp1) > 1e-9
+                )
+                signal.stop_loss = roi_levels.sl
+                signal.take_profit = roi_levels.tp1
+                signal.take_profit_1 = roi_levels.tp1
+                signal.take_profit_2 = roi_levels.tp2
+                signal.take_profit_3 = roi_levels.tp2
+                signal.breakeven_price = signal.entry_price
+                signal.risk_reward = 0.12 / 0.08
+                if changed:
+                    logger.info(
+                        f"ROI SL/TP normalized {symbol}: SL={roi_levels.sl:.8g} "
+                        f"TP1={roi_levels.tp1:.8g} TP2={roi_levels.tp2:.8g}"
+                    )
+            except Exception as roi_exc:
+                gate_logger.bind(symbol=symbol, reason="invalid_roi_sl_tp").warning(
+                    "execution skip | {sym} reason=invalid_roi_sl_tp detail={detail}",
+                    sym=symbol, detail=roi_exc,
+                )
+                trade_decisions[symbol] = TradeDecision(
+                    symbol=symbol,
+                    direction=signal.direction,
+                    entry_price=signal.entry_price,
+                    stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit,
+                    risk_reward=signal.risk_reward,
+                    position_size_pct=0.0,
+                    quantity=0.0,
+                    signal=signal,
+                    ai_decision=ai_decision,
+                    status="rejected",
+                    error=f"invalid_roi_sl_tp: {roi_exc}",
+                )
+                continue
+
         # Check AI gatekeeper decision
         if not ai_decision or ai_decision.action != "approve":
             reason = ai_decision.reasoning if ai_decision else "No breakout signal"

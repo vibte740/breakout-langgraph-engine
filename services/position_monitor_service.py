@@ -9,6 +9,7 @@ from typing import Any
 
 from config.settings import get_settings
 from services.profit_floor_store import ProfitFloorStore, resolve_profit_floor_db
+from services.roi_levels import SL_ROI_PCT, TP1_ROI_PCT, TP2_ROI_PCT, compute_roi_levels
 from services.strategy_service import evaluate_5m_reversal
 from services.symbol_standby_store import (
     DEFAULT_STANDBY_SECONDS,
@@ -620,6 +621,73 @@ class PositionMonitorService:
             "positions": live,
         }
 
+    async def reconcile_roi_levels(
+        self,
+        market_service: Any,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """One-time diagnostic: compare live SL/TP against exact 8/12/14 ROI levels.
+
+        Non-destructive: logs mismatches and returns the expected vs actual
+        levels. New/repaired positions are placed with the exact ROI levels by
+        ``_ensure_protective_orders`` and the receiver's strict guard.
+        """
+        fetch = getattr(market_service, "fetch_open_positions", None)
+        if fetch is None:
+            return []
+        try:
+            live = await fetch()
+        except Exception as exc:
+            logger.warning(f"reconcile_roi_levels fetch failed: {exc}")
+            return []
+        results: list[dict[str, Any]] = []
+        for lp in live:
+            broker = str(lp.get("broker") or "").lower()
+            symbol = str(lp.get("symbol") or "")
+            entry = float(lp.get("entry_price") or 0.0)
+            lev = float(lp.get("leverage") or getattr(self.settings, "target_leverage", 10) or 10)
+            side = str(lp.get("side") or "long")
+            if not broker or not symbol or entry <= 0:
+                continue
+            try:
+                levels = compute_roi_levels(
+                    entry,
+                    side,
+                    lev,
+                    sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", SL_ROI_PCT)),
+                    tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", TP1_ROI_PCT)),
+                    tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", TP2_ROI_PCT)),
+                )
+            except Exception:
+                continue
+            actual_sl = float(lp.get("stop_loss") or 0.0)
+            actual_tp = float(lp.get("take_profit") or 0.0)
+            sl_ok = actual_sl > 0 and abs(actual_sl - levels.sl) <= max(entry * 1e-5, 1e-9)
+            tp_ok = actual_tp > 0 and abs(actual_tp - levels.tp1) <= max(entry * 1e-5, 1e-9)
+            results.append(
+                {
+                    "broker": broker,
+                    "symbol": symbol,
+                    "side": side,
+                    "entry_price": entry,
+                    "leverage": lev,
+                    "expected_sl": levels.sl,
+                    "expected_tp1": levels.tp1,
+                    "expected_tp2": levels.tp2,
+                    "actual_sl": actual_sl,
+                    "actual_tp1": actual_tp,
+                    "match": bool(sl_ok and tp_ok),
+                }
+            )
+            if not (sl_ok and tp_ok):
+                logger.warning(
+                    f"ROI_RECONCILE_MISMATCH | {broker.upper()} | {symbol} | {side.upper()} {lev:g}x | "
+                    f"expected SL={levels.sl:.8g} TP1={levels.tp1:.8g} TP2={levels.tp2:.8g} | "
+                    f"actual SL={actual_sl:.8g} TP1={actual_tp:.8g} | "
+                    f"reason={'SL/TP differ from 8%/12%/14% ROI'}"
+                )
+        return results
+
     async def _ensure_protective_orders(
         self,
         market_service: Any,
@@ -641,18 +709,30 @@ class PositionMonitorService:
         if has_sl and has_tp:
             return False
 
-        # Compute safe fallbacks. SL must remain tighter than the 10x
-        # liquidation buffer (default 4.5%).
-        max_sl_pct = float(getattr(self.settings, "max_sl_distance_pct", 0.045) or 0.045)
-        sl_pct = min(DEFAULT_SL_PCT, max_sl_pct)
-        sl_price = float(pos.stop_loss or 0.0)
-        if sl_price <= 0:
-            sl_price = entry * (1 - sl_pct) if is_long else entry * (1 + sl_pct)
-        tp_price = float(pos.tp1 or 0.0)
-        if tp_price <= 0:
-            tp_price = entry * (1 + DEFAULT_TP_PCT) if is_long else entry * (1 - DEFAULT_TP_PCT)
-
-        tp_levels = [{"tier": "TP1", "price": tp_price, "close_pct": 1.0}]
+        # Deterministic ROI fallbacks: 8% ROI SL, 12% ROI TP1, 14% ROI TP2.
+        lev = float(
+            pos.leverage
+            or lp.get("leverage")
+            or getattr(self.settings, "target_leverage", 10)
+            or 10
+        )
+        try:
+            levels = compute_roi_levels(
+                entry,
+                pos.direction,
+                lev,
+                sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", SL_ROI_PCT)),
+                tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", TP1_ROI_PCT)),
+                tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", TP2_ROI_PCT)),
+            )
+        except Exception as exc:
+            logger.warning(f"ROI level repair skipped for {broker}:{pos.symbol}: {exc}")
+            return False
+        sl_price = float(pos.stop_loss or 0.0) if has_sl else levels.sl
+        tp_levels = [
+            {"tier": "TP1", "price": levels.tp1, "close_pct": 0.5},
+            {"tier": "TP2", "price": levels.tp2, "close_pct": 0.5},
+        ]
         res = await market_service.place_protective_orders(
             exchange_id=broker,
             symbol=pos.symbol,
@@ -677,11 +757,13 @@ class PositionMonitorService:
         if not has_sl:
             pos.stop_loss = sl_price
         if not has_tp:
-            pos.tp1 = pos.tp2 = pos.tp3 = tp_price
+            pos.tp1 = levels.tp1
+            pos.tp2 = levels.tp2
+            pos.tp3 = levels.tp2
         logger.info(
             f"Protective orders attached [{broker}:{pos.symbol}] "
             f"place_sl={not has_sl} place_tp={not has_tp} "
-            f"SL={sl_price:.8g} TP={tp_price:.8g}"
+            f"SL={sl_price:.8g} TP1={levels.tp1:.8g} TP2={levels.tp2:.8g} lev={lev:g}x"
         )
         return True
 
