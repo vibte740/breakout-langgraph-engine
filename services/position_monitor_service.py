@@ -100,6 +100,9 @@ class PositionMonitorService:
         self._closing: set[str] = set()
         self._profit_store: ProfitFloorStore | None = store
         self._standby_store: SymbolStandbyStore | None = standby_store
+        # Throttle protective-order repair attempts per position (exchange/network
+        # errors must not be retried every 1s tick).
+        self._protective_retry_after: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Persistence + cross-broker helpers
@@ -197,6 +200,7 @@ class PositionMonitorService:
         """Remove local state, delete persisted peak, and start a per-symbol cooldown."""
         self._positions.pop(key, None)
         self._closing.discard(key)
+        self._protective_retry_after.pop(key, None)
         try:
             self.get_store().delete(
                 pos.exchange, pos.symbol, pos.direction, pos.entry_price
@@ -578,11 +582,17 @@ class PositionMonitorService:
                     now_ts=now,
                 )
 
-            if protect:
+            if protect and now >= float(self._protective_retry_after.get(key, 0.0)):
                 try:
                     if await self._ensure_protective_orders(market_service, lp, pos):
                         protected += 1
+                        self._protective_retry_after[key] = now + 300.0
+                    else:
+                        # Retry at most once per minute; avoids hammering the
+                        # exchange when a broker rejects reduceOnly brackets.
+                        self._protective_retry_after[key] = now + 60.0
                 except Exception as exc:
+                    self._protective_retry_after[key] = now + 60.0
                     logger.warning(f"Protective order check failed for {key}: {exc}")
 
         # Purge positions that vanished from the exchange (SL/TP/manual close).
@@ -657,6 +667,13 @@ class PositionMonitorService:
             pos.sl_order_id = str(res["sl_order_id"])
         if res.get("tp_order_ids"):
             pos.tp_order_ids = [str(x) for x in res["tp_order_ids"]]
+        placed_any = bool(res.get("sl_order_id") or res.get("tp_order_ids"))
+        if not placed_any:
+            logger.warning(
+                f"Protective order repair failed [{broker}:{pos.symbol}] "
+                f"(exchange rejected reduceOnly brackets); retrying in 60s"
+            )
+            return False
         if not has_sl:
             pos.stop_loss = sl_price
         if not has_tp:
