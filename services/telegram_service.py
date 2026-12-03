@@ -78,7 +78,7 @@ def format_guardian_action_message(
     except (TypeError, ValueError):
         conf = 0.0
 
-    if str(action or "").upper() in {"EXIT_ON_BOUNCE", "REGIME_FLIP_HARD_EXIT"}:
+    if str(action or "").upper() in {"EXIT_ON_BOUNCE", "REGIME_FLIP_HARD_EXIT", "PROFIT_TAKE_NO_TP_FALLBACK"}:
         new_sl_txt = "CLOSED (reduce-only)"
         new_roi_txt = "n/a"
     else:

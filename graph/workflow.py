@@ -352,6 +352,7 @@ class BreakoutEngine:
         from services.live_status_service import reset_cycle, write_live_status
         from services.live_position_guardian import get_live_position_guardian
         from services.opportunity_hunter import get_opportunity_hunter
+        from services.self_improvement_loop import get_self_improvement_loop
         from services.replenishment import (
             ACTIVE_BROKERS,
             ReplenishTracker,
@@ -426,6 +427,7 @@ class BreakoutEngine:
         # without restarting either container.
         guardian = None
         hunter = None
+        self_improver = None
         if str(os.getenv("LIVE_GUARDIAN_ENABLED", "true")).strip().lower() in {
             "1",
             "true",
@@ -478,6 +480,33 @@ class BreakoutEngine:
                 hunter = None
                 logger.warning(f"OPPORTUNITY_HUNTER_START_FAILED: {hunter_err}")
 
+        # Closed-loop self-improvement: immediate startup run, then every 3 min
+        # plus an automatic trigger whenever a live position closes.
+        if str(os.getenv("SELF_IMPROVEMENT_ENABLED", "true")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            try:
+                si_market = await get_market_service()
+                si_tg = None
+                try:
+                    from services.telegram_service import get_telegram_service
+
+                    si_tg = await get_telegram_service()
+                except Exception:
+                    si_tg = None
+                self_improver = await get_self_improvement_loop(
+                    settings=settings,
+                    market_service=si_market,
+                    telegram_service=si_tg,
+                )
+                await self_improver.start()
+            except Exception as si_err:
+                self_improver = None
+                logger.warning(f"SELF_IMPROVEMENT_START_FAILED: {si_err}")
+
         async def _write_status(
             cycle_num: int,
             market_service: Any,
@@ -518,7 +547,7 @@ class BreakoutEngine:
                             lev,
                             sl_roi_pct=settings.sl_roi_pct,
                             tp1_roi_pct=settings.tp1_roi_pct,
-                            tp2_roi_pct=settings.tp2_roi_pct,
+                            tp2_roi_pct=0.0,
                         )
                         tp2 = levels.tp2
                         if tp1 <= 0:
@@ -787,6 +816,11 @@ class BreakoutEngine:
                     await hunter.stop()
                 except Exception as hunter_stop_err:
                     logger.warning(f"OPPORTUNITY_HUNTER_STOP_FAILED: {hunter_stop_err}")
+            if self_improver is not None:
+                try:
+                    await self_improver.stop()
+                except Exception as si_stop_err:
+                    logger.warning(f"SELF_IMPROVEMENT_STOP_FAILED: {si_stop_err}")
 
         logger.info(f"Continuous monitoring stopped after {cycles} cycles")
     

@@ -1,0 +1,18 @@
+{
+  "policy_updated": true,
+  "strategy_mode": "CAPITAL_PROTECTION_STANDBY",
+  "allowed_sides": [
+    "LONG"
+  ],
+  "block_short_if_1h_pump_above_pct": 2.0,
+  "require_htf_ema_vwap_alignment": true,
+  "sl_atr_multiplier": 1.8,
+  "sl_roi_min": 0.08,
+  "sl_roi_max": 0.12,
+  "single_tp_only": true,
+  "tp1_roi": 0.12,
+  "post_close_symbol_cooldown_minutes": 30,
+  "max_margin_usdt": 6.0,
+  "diagnosis_summary": "15 trades, 4W/11L, WR 26.7%, PF 0.138, net -3.51 USDT. All 11 losses are SHORT; avg loss 0.37 > 2.6x avg win 0.14 confirms inverted R/R driven by 5 premature manual exits (cutting winners before TP1) and 3 revenge re-entries. Shorts are fighting a broad up-regime; open VVV SHORT is -0.26% ROI with close above 15m EMA20/VWAP and 1h EMA20/EMA50. Disable SHORTs, hold capital-protection standby, keep single TP1 at 12% ROI, ATR 8-12% ROI stop, 30m cooldown, $6 max margin.",
+  "expected_impact": "Eliminates the 100% SHORT loss cluster and counter-trend pump shorts; 30m cooldown blocks revenge re-entry bleed; single TP1 forces full winner capture to restore positive risk/reward before SHORTs are re-enabled."
+}

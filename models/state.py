@@ -70,6 +70,12 @@ class MarketData(BaseModel):
     vwap_1h: float = 0.0
     adx_1h: float = 0.0
     volume_ratio_1h: float = 0.0
+    change_1h_pct: float = 0.0
+    change_4h_pct: float = 0.0
+    rsi_15m: float = 50.0
+    atr_pct_15m: float = 0.0
+    ema20_slope_15m: float = 0.0
+    higher_highs_lows_15m: bool = False
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
 
@@ -147,7 +153,7 @@ class TradeDecision(BaseModel):
     take_profit_1: float = 0.0
     take_profit_2: float = 0.0
     take_profit_3: float = 0.0
-    tp_allocations: list[float] = Field(default_factory=lambda: [0.50, 0.50, 0.0])
+    tp_allocations: list[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0])
     breakeven_price: float = 0.0
     risk_reward: float
     position_size_pct: float  # % of equity
@@ -171,9 +177,9 @@ class TradeDecision(BaseModel):
 
     def _resolved_tp_levels(self) -> list[dict[str, float]]:
         tp1 = self.take_profit_1 or self.signal.take_profit_1 or self.take_profit
-        tp2 = self.take_profit_2 or self.signal.take_profit_2 or self.take_profit
-        tp3 = self.take_profit_3 or self.signal.take_profit_3 or self.take_profit
-        shares = self.tp_allocations if len(self.tp_allocations) == 3 else [0.50, 0.50, 0.0]
+        tp2 = 0.0
+        tp3 = 0.0
+        shares = [1.0, 0.0, 0.0]
         return [
             {"tier": "TP1", "price": tp1, "close_pct": shares[0]},
             {"tier": "TP2", "price": tp2, "close_pct": shares[1]},
@@ -209,14 +215,15 @@ class TradeDecision(BaseModel):
             "stop_loss": self.stop_loss,
             "take_profit": tp_levels[0]["price"],
             "tp1": tp_levels[0]["price"],
-            "tp2": tp_levels[1]["price"],
-            "tp3": tp_levels[2]["price"],
+            "tp2": 0,
+            "tp3": 0,
             "tp_levels": tp_levels,
+            "single_tp": True,
             "sl_roi_pct": round(sl_roi_pct, 4),
             "tp1_roi_pct": round(tp1_roi_pct, 4),
-            "tp2_roi_pct": round(tp2_roi_pct, 4),
-            "tp1_close_pct": self.tp_allocations[0] if self.tp_allocations else 0.50,
-            "tp2_close_pct": self.tp_allocations[1] if len(self.tp_allocations) > 1 else 0.50,
+            "tp2_roi_pct": 0.0,
+            "tp1_close_pct": 1.0,
+            "tp2_close_pct": 0.0,
             "breakeven_price": self.breakeven_price or self.signal.breakeven_price,
             "confidence": self.ai_decision.confidence if self.ai_decision else 0.0,
             "quantity": self.quantity,
@@ -308,9 +315,10 @@ class TradeDecision(BaseModel):
             "stop_loss": self.stop_loss,
             "take_profit": tp_levels[0]["price"],
             "tp1": tp_levels[0]["price"],
-            "tp2": tp_levels[1]["price"],
-            "tp3": tp_levels[2]["price"],
+            "tp2": 0,
+            "tp3": 0,
             "tp_levels": tp_levels,
+            "single_tp": True,
             "breakeven_price": self.breakeven_price or self.signal.breakeven_price,
             "order_id": resolved_order_id,
             "position_id": resolved_pos_id,

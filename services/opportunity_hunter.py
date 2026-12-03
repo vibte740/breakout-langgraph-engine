@@ -645,6 +645,21 @@ class OpportunityHunter:
             self._to_df(raw1h)
         ) if self._strategy is not None else 0.0
         lower_bb, upper_bb, mid_bb = self._bollinger(raw15)
+        change_1h = change_4h = 0.0
+        if len(raw1h) >= 6:
+            c0 = float(raw1h[-2][4])
+            c1 = float(raw1h[-3][4])
+            c4 = float(raw1h[-6][4])
+            if c1 > 0:
+                change_1h = (c0 / c1 - 1.0) * 100.0
+            if c4 > 0:
+                change_4h = (c0 / c4 - 1.0) * 100.0
+        hh_hl = False
+        if len(raw15) >= 3:
+            hh_hl = (
+                float(raw15[-2][2]) > float(raw15[-3][2])
+                and float(raw15[-2][3]) > float(raw15[-3][3])
+            )
         setup = self._detect_setup(
             snap5=snap5,
             snap15=snap15,
@@ -654,6 +669,9 @@ class OpportunityHunter:
             vwap1h=vwap1h,
             lower_bb=lower_bb,
             upper_bb=upper_bb,
+            change_1h_pct=change_1h,
+            change_4h_pct=change_4h,
+            higher_highs_lows=hh_hl,
         )
         if setup is None and aggressive_flat:
             lower_bb5, upper_bb5, _mid_bb5 = self._bollinger(raw5)
@@ -674,21 +692,21 @@ class OpportunityHunter:
         atr = float(snap5.atr or snap15.atr or entry * 0.001)
         symbol = str(getattr(candidate, "perp_ccxt", "") or "")
         ticker = str(getattr(candidate, "perp_ticker", "") or symbol.replace("/USDT:USDT", "USDT"))
+        from services.market_structure import atr_calibrated_levels
+
         try:
-            levels = compute_roi_levels(
-                entry,
-                direction,
-                float(getattr(self.settings, "target_leverage", 5) or 5),
-                sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.08)),
-                tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", 0.09)),
-                tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.15)),
+            levels = atr_calibrated_levels(
+                entry_price=entry,
+                direction=direction,
+                atr_pct_15m=float(snap15.atr_pct),
+                leverage=float(getattr(self.settings, "target_leverage", 5) or 5),
             )
         except Exception:
             return None
+        if levels is None:
+            return None
         min_rr = float(getattr(self.settings, "hunter_min_rr", MIN_SUPERVISOR_RR) or MIN_SUPERVISOR_RR)
-        blended_rr = (
-            (0.5 * levels.tp1_price_pct + 0.5 * levels.tp2_price_pct) / max(levels.sl_price_pct, 1e-9)
-        )
+        blended_rr = levels.tp1_roi_pct / max(levels.sl_roi_pct, 1e-9)
         if blended_rr < min_rr:
             return None
         ev_score = score_candidate_ev(
@@ -708,11 +726,11 @@ class OpportunityHunter:
             volume_ratio=float(snap15.volume_ratio),
             atr=atr,
             atr_pct=float(snap5.atr_pct),
-            stop_loss=levels.sl,
-            take_profit=levels.tp1,
-            take_profit_1=levels.tp1,
-            take_profit_2=levels.tp2,
-            take_profit_3=levels.tp2,
+            stop_loss=levels.sl_price,
+            take_profit=levels.tp1_price,
+            take_profit_1=levels.tp1_price,
+            take_profit_2=0.0,
+            take_profit_3=0.0,
             breakeven_price=entry,
             risk_reward=round(blended_rr, 3),
             donchian_high=float(snap15.swing_high),
@@ -785,6 +803,7 @@ class OpportunityHunter:
             vwap_15m=float(vwap15),
             adx_15m=float(snap15.adx),
             volume_ratio_15m=float(snap15.volume_ratio),
+            atr_pct_15m=float(snap15.atr_pct),
             closed_candle_close_1h=float(snap1h.close),
             ema_20_1h=float(snap1h.ema20),
             ema_50_1h=float(snap1h.ema50),
@@ -821,20 +840,37 @@ class OpportunityHunter:
         vwap1h: float,
         lower_bb: float,
         upper_bb: float,
+        change_1h_pct: float = 0.0,
+        change_4h_pct: float = 0.0,
+        higher_highs_lows: bool = False,
     ) -> tuple[str, str, float] | None:
         close15 = float(snap15.close)
         long_regime = (
             snap15.ema20 > snap15.ema50
             and snap1h.ema20 > snap1h.ema50
+            and close15 > snap15.ema20
+            and snap1h.close > snap1h.ema20
             and (not vwap15 or close15 >= vwap15 * 0.998)
             and (not vwap1h or close15 >= vwap1h * 0.995)
         )
         short_regime = (
             snap15.ema20 < snap15.ema50
             and snap1h.ema20 < snap1h.ema50
+            and close15 < snap15.ema20
+            and snap1h.close < snap1h.ema20
             and (not vwap15 or close15 <= vwap15 * 1.002)
             and (not vwap1h or close15 <= vwap1h * 1.005)
         )
+        if long_regime and change_1h_pct <= -2.5:
+            return None
+        if short_regime and (
+            change_1h_pct >= 2.5
+            or change_4h_pct >= 5.0
+            or float(snap15.rsi) > 58.0
+            or higher_highs_lows
+        ):
+            return None
+
         bullish5 = (
             last5["close"] > last5["open"]
             and (last5["lower_wick"] >= 0.28 or last5["close"] > float(snap5.ema20))

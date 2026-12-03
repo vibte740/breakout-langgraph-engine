@@ -13,6 +13,7 @@ from graph.guardian_graph import (
     ACTION_HOLD,
     ACTION_RATCHET_PROFIT,
     ACTION_REGIME_FLIP_EXIT,
+    ACTION_PROFIT_TAKE_NO_TP,
     ACTION_RESTORE_SL,
     ACTION_WIDEN_SL,
     GuardianGraphRunner,
@@ -428,3 +429,42 @@ def test_mature_position_with_meaningful_loss_can_regime_flip_exit():
     assert result["action"] == ACTION_REGIME_FLIP_EXIT
     assert result["executed"] is True
     assert gateway.actions[0]["action"] == "CLOSE"
+
+
+def test_profitable_position_without_any_tp_takes_profit_fallback():
+    gateway = _FakeGateway()
+    # SHORT +4% ROI (mark 0.992 at 5x), no TP legs at all.
+    pos = _position(mark_price=0.992, current_sl=0.985, tp_count=0)
+
+    async def _run():
+        runner = GuardianGraphRunner(
+            gateway=gateway, ai_enabled=False, use_memory=True, state_path=None
+        )
+        try:
+            return await runner.ainvoke({"position": pos})
+        finally:
+            await runner.close()
+
+    result = asyncio.run(_run())
+    assert result["action"] == ACTION_PROFIT_TAKE_NO_TP
+    assert result["executed"] is True
+    assert gateway.actions[0]["action"] == "CLOSE"
+    assert "Profit Take Fallback" in gateway.telegram[0] or "PROFIT_TAKE_NO_TP_FALLBACK" in gateway.telegram[0]
+
+
+def test_profitable_position_with_tps_present_is_not_fallback_closed():
+    gateway = _FakeGateway()
+    pos = _position(mark_price=0.992, current_sl=0.985, tp_count=2)
+
+    async def _run():
+        runner = GuardianGraphRunner(
+            gateway=gateway, ai_enabled=False, use_memory=True, state_path=None
+        )
+        try:
+            return await runner.ainvoke({"position": pos})
+        finally:
+            await runner.close()
+
+    result = asyncio.run(_run())
+    assert result["action"] != ACTION_PROFIT_TAKE_NO_TP
+    assert not gateway.actions

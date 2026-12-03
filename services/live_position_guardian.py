@@ -11,7 +11,7 @@ Responsibilities
 ----------------
 1. **Zero orphaned positions** - any live position with a missing/zero SL or
    missing TP legs is immediately protected with native reduce-only orders
-   (6.5% ROI SL, 9%/15% ROI TP1/TP2).
+   (SL plus single 100% TP1).
 2. **Anti stop-hunt** - when price is being wicked toward the 6.5% ROI SL by a
    low-conviction liquidity sweep while the 15m HTF trend still agrees with
    the position, widen the exchange-side SL to 7.5% ROI (hard cap 7.5% ROI)
@@ -71,11 +71,11 @@ TP2_ROI = 0.15                 # 15% ROI = 3.00% price at 5x
 ANTI_HUNT_TRIGGER_ROI = -6.0   # enter stop-hunt defence zone
 ANTI_HUNT_TARGET_ROI = -10.0   # widen from 8% -> 10% ROI hard cap
 ANTI_HUNT_SECOND_TARGET_ROI = -10.0
-MAX_DYNAMIC_SL_ROI = 0.10      # ABSOLUTE HARD CAP: never widen past 10.0% ROI
+MAX_DYNAMIC_SL_ROI = 0.12      # ATR-calibrated hard cap: 12.0% ROI
 MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
 RESTORE_SL_ROI = -8.0          # restore tighter 8% SL once recovered
 RESTORE_TRIGGER_ROI = -4.0
-PROFIT_LOCK_TRIGGER_ROI = 8.0
+PROFIT_LOCK_TRIGGER_ROI = 6.0
 PROFIT_LOCK_ROI = 3.0
 PROFIT_LOCK_MAX_ROI = 5.0
 BREAKEVEN_LOCK_ROI = 0.5
@@ -913,6 +913,9 @@ class ReceiverGateway:
             "action": action,
             "reason": reason,
             "sl_roi_pct": sl_roi_pct,
+            "tp1_roi_pct": 10.0,
+            "single_tp": True,
+            "tp2_roi_pct": 0.0,
         }
         if str(action).upper() == "CLOSE":
             # Per-position proof-of-intent: prevents stale loops / accidental
@@ -927,6 +930,12 @@ class ReceiverGateway:
                 }
             )
         return await self._post("/internal/guardian/apply", payload)
+
+    async def list_closed_trades(self, limit: int = 15) -> list[dict[str, Any]]:
+        """Last closed LIVE trades from the receiver's trade journal."""
+        data = await self._post("/internal/closed-trades", {"limit": int(limit)})
+        trades = data.get("trades") if isinstance(data, dict) else []
+        return [dict(t) for t in trades] if isinstance(trades, list) else []
 
     async def publish_state(self, state: dict[str, Any]) -> None:
         await self._post("/internal/guardian/state", state)

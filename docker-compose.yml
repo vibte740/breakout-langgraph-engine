@@ -1,9 +1,38 @@
 services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant-trade-memory
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - ./data/qdrant_storage:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333; printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3; grep -q \"200 OK\" <&3'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # Main Breakout LangGraph Engine
   breakout-engine:
     build: .
     container_name: breakout-langgraph-engine
     env_file: .env
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    environment:
+      QDRANT_URL: http://qdrant-trade-memory:6333
+      QDRANT_CACHE_DIR: /app/data/hf_cache
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs

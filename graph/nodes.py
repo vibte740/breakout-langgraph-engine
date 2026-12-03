@@ -32,6 +32,7 @@ from services.llm_service import (
 from services.live_status_service import record_candidate, record_gatekeeper
 from services.market_service import MarketService, get_market_service
 from services.roi_levels import compute_roi_levels, validate_roi_levels
+from services.market_structure import atr_calibrated_levels, opposing_swing_blocks_tp1
 from services.strategy_service import StrategyService, create_strategy_service
 from services.risk_guards import entry_time_allowed
 from services.webhook_service import WebhookService, get_webhook_service
@@ -183,6 +184,28 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
             and str(bias_15m.get("bos", "none")) != "none"
             else "none"
         )
+        change_1h_pct = 0.0
+        change_4h_pct = 0.0
+        if not regime_df.empty and len(regime_df) >= 5:
+            c_now = float(regime_df["close"].iloc[-1])
+            c_1h = float(regime_df["close"].iloc[-2])
+            c_4h = float(regime_df["close"].iloc[-5])
+            if c_1h > 0:
+                change_1h_pct = (c_now / c_1h - 1.0) * 100.0
+            if c_4h > 0:
+                change_4h_pct = (c_now / c_4h - 1.0) * 100.0
+        ema20_slope_15m = 0.0
+        if not confirm_df.empty and len(confirm_df) >= 4:
+            ema20_series = confirm_df["close"].astype(float).ewm(span=20, adjust=False).mean()
+            base = float(ema20_series.iloc[-4])
+            if base > 0:
+                ema20_slope_15m = ((float(ema20_series.iloc[-1]) - base) / base) * 100.0
+        higher_highs_lows_15m = False
+        if not confirm_df.empty and len(confirm_df) >= 2:
+            higher_highs_lows_15m = bool(
+                float(confirm_df["high"].iloc[-1]) > float(confirm_df["high"].iloc[-2])
+                and float(confirm_df["low"].iloc[-1]) > float(confirm_df["low"].iloc[-2])
+            )
 
         # Build MarketData object. Indicators/breakout structure use the
         # just-closed 5m candle above, but current_price stays live (the forming
@@ -241,6 +264,12 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
             vwap_1h=vwap_1h,
             adx_1h=float(indicators_1h.get("adx", 0.0) or 0.0),
             volume_ratio_1h=volume_ratio_1h,
+            change_1h_pct=change_1h_pct,
+            change_4h_pct=change_4h_pct,
+            rsi_15m=float(indicators_15m.get("rsi", 50.0) or 50.0),
+            atr_pct_15m=float(indicators_15m.get("atr_pct", 0.0) or 0.0),
+            ema20_slope_15m=ema20_slope_15m,
+            higher_highs_lows_15m=higher_highs_lows_15m,
             **indicators,
         )
         
@@ -399,37 +428,37 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             # Confirm on higher timeframe
             signal = strategy_service.confirm_breakout(signal, market_data)
 
-            # Deterministic ROI brackets: 6.5% ROI SL (7.5% hard cap), 9% ROI TP1 and
-            # 15% ROI TP2 at 5x isolated leverage (1.60% / 1.80% / 3.00% price).
+            # ATR(14,15m)-calibrated stop and single 100% TP1. Formula:
+            # sl_pct=clamp(1.8*ATR%,1.8%,2.4%), tp1_pct=clamp(1.5*sl_pct,2.6%,3.6%).
             if getattr(settings, "use_roi_sl_tp", True):
                 try:
-                    levels = compute_roi_levels(
-                        signal.entry_price,
-                        signal.direction,
-                        getattr(settings, "target_leverage", settings.default_leverage),
-                        sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                        tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.09),
-                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
+                    levels = atr_calibrated_levels(
+                        entry_price=signal.entry_price,
+                        direction=signal.direction,
+                        atr_pct_15m=float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
+                        leverage=float(getattr(settings, "target_leverage", 5)),
                     )
-                    signal.stop_loss = levels.sl
-                    signal.take_profit = levels.tp1
-                    signal.take_profit_1 = levels.tp1
-                    signal.take_profit_2 = levels.tp2
-                    signal.take_profit_3 = levels.tp2
+                    if levels is None:
+                        raise ValueError("atr_levels_unavailable")
+                    if opposing_swing_blocks_tp1(
+                        direction=signal.direction,
+                        entry_price=signal.entry_price,
+                        tp1_price=levels.tp1_price,
+                        market_data=market_data,
+                    ):
+                        raise ValueError("opposing_swing_blocks_tp1")
+                    signal.stop_loss = levels.sl_price
+                    signal.take_profit = levels.tp1_price
+                    signal.take_profit_1 = levels.tp1_price
+                    signal.take_profit_2 = 0.0
+                    signal.take_profit_3 = 0.0
                     signal.breakeven_price = signal.entry_price
-                    w1 = float(getattr(settings, "tp1_close_pct", 0.50) or 0.0)
-                    w2 = float(getattr(settings, "tp2_close_pct", 0.50) or 0.0)
-                    blended = (
-                        (levels.tp1_price_pct * w1 + levels.tp2_price_pct * w2)
-                        / (levels.sl_price_pct * (w1 + w2))
-                        if levels.sl_price_pct > 0 and (w1 + w2) > 0
-                        else 0.0
-                    )
-                    signal.risk_reward = blended
+                    signal.risk_reward = levels.tp1_roi_pct / levels.sl_roi_pct
                 except Exception as roi_exc:
-                    status_reason = "roi_level_error"
-                    gate_logger.bind(symbol=symbol, reason="roi_level_error").warning(
-                        "roi level computation failed | {sym} error={err}", sym=symbol, err=roi_exc
+                    status_reason = "atr_sl_tp_error"
+                    gate_logger.bind(symbol=symbol, reason="atr_sl_tp_error").warning(
+                        "ATR SL/TP computation failed | {sym} error={err}",
+                        sym=symbol, err=roi_exc,
                     )
                     signal = None
             if signal is None:
@@ -583,7 +612,30 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
         
         # Build prompt for AI gatekeeper
         structure = strategy.evaluate_market_structure(market_data)
-        
+        rag_context = ""
+        try:
+            import os as _os
+
+            if str(_os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() in {"0", "false", "no", "off"}:
+                raise RuntimeError("Qdrant RAG disabled")
+            from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+            rag_candidate = {
+                "symbol": symbol,
+                "side": signal.direction.upper(),
+                "strategy": getattr(signal, "setup_type", "mtf_regime_momentum"),
+                "change_1h_pct": getattr(market_data, "change_1h_pct", 0.0),
+                "atr_pct": getattr(market_data, "atr_pct_15m", 0.0),
+                "bias_15m": getattr(market_data, "bias_15m_trend", "neutral"),
+                "bias_1h": getattr(market_data, "bias_1h_trend", "neutral"),
+            }
+            rag = await asyncio.to_thread(
+                get_qdrant_rag_memory().retrieve_similar_experiences, rag_candidate
+            )
+            rag_context = str(rag.get("context_block") or "")
+        except Exception as rag_err:
+            logger.debug(f"Qdrant RAG retrieval skipped for {symbol}: {rag_err}")
+
         prompt = f"""You are a disciplined 15-minute perpetual regime-momentum gatekeeper. The strategy is mtf_regime_momentum_15m: BIDIRECTIONAL, regime-aligned, never counter-trend.
 
 SYMBOL: {symbol}
@@ -596,7 +648,7 @@ VOLUME RATIO (15m): {signal.volume_ratio:.2f}x avg (require >= 1.60x)
 ATR: {signal.atr:.6f} ({signal.atr_pct:.2f}%)
 STOP LOSS: {signal.stop_loss:.6f}
 TAKE PROFIT: {signal.take_profit:.6f}
-RISK:REWARD: {signal.risk_reward:.2f} (require >= 1.60)
+RISK:REWARD: {signal.risk_reward:.2f} (require >= 1.50)
 
 REGIME (must agree on BOTH 15m and 1h):
 - 15m trend: {market_data.bias_15m_trend} | close={market_data.closed_candle_close_15m:.6g} EMA20={market_data.ema_20_15m:.6g} EMA50={market_data.ema_50_15m:.6g} VWAP={market_data.vwap_15m:.6g} ADX={market_data.adx_15m:.1f}
@@ -604,15 +656,23 @@ REGIME (must agree on BOTH 15m and 1h):
 - 5m bias: {market_data.bias_5m_trend} (BOS: {market_data.bias_5m_bos})
 - 15m BOS: {market_data.bias_15m_bos} | 15m CHOCH: {market_data.bias_15m_choch} | 1h BOS: {market_data.bias_1h_bos}
 - ADX(14) 15m: {market_data.adx_15m:.1f} (require >= 22)
+- CHANGE 1h: {market_data.change_1h_pct:+.2f}% | CHANGE 4h: {market_data.change_4h_pct:+.2f}% | RSI(14) 15m: {market_data.rsi_15m:.1f}
+- EMA20 slope 15m: {market_data.ema20_slope_15m:+.3f}% | ATR% 15m: {market_data.atr_pct_15m:.2f}%
+- Last two 15m candles higher-highs/higher-lows: {market_data.higher_highs_lows_15m}
 
 HARD REJECTION RULES:
 1. For LONG, 15m AND 1h must both satisfy close > EMA20 > EMA50 and close > VWAP. For SHORT, the exact mirror (close < EMA20 < EMA50 and close < VWAP).
+1b. ZERO-TOLERANCE: If a coin is pumping (change_1h_pct > +2.0% or close > ema20_15m or close > vwap_15m), you MUST output REJECT for any SHORT signal. Never short a pumping coin.
 2. Reject ANY counter-trend entry, including a SHORT while either 15m or 1h is bullish.
 3. Reject if R:R < 1.60.
 4. Reject if 15m ADX < 22, volume < 1.60x, or no fresh 15m BOS/CHOCH in the trade direction.
 5. Reject obvious exhaustion (RSI > 80 long / < 20 short) or illiquid wick traps.
 
-Approve only a clean bidirectional regime continuation with immediate TP1 9% ROI / TP2 15% ROI room.
+Approve only a clean bidirectional regime continuation with immediate single TP1 10% ROI (100% close) room.
+
+{rag_context}
+
+Consult the retrieved Qdrant RAG Memory above. If similar setups in this regime repeatedly hit SL or violate learned lessons (e.g., shorting a pumping coin or re-entering too soon), output REJECT with the exact historical evidence.
 
 RESPOND WITH EXACT JSON (no markdown, no prose):
 {{"action": "APPROVE" | "REJECT", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
@@ -953,64 +1013,45 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             )
             continue
 
-        # Deterministic ROI guard: normalize/replace any ATR or payload-derived
-        # SL/TP with the exact 6.5% / 9% / 15% ROI levels before sizing/order.
+        # ATR-calibrated stop and single 100% TP1, executed authoritatively at
+        # order time so a stale checkpoint cannot restore fixed 6.5% brackets.
         if getattr(settings, "use_roi_sl_tp", True):
             try:
-                roi_levels = compute_roi_levels(
-                    signal.entry_price,
-                    signal.direction,
-                    getattr(settings, "target_leverage", settings.default_leverage),
-                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.09),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
-                )
-                changed = (
-                    abs(float(signal.stop_loss) - roi_levels.sl) > 1e-9
-                    or abs(float(signal.take_profit or 0) - roi_levels.tp1) > 1e-9
-                )
-                signal.stop_loss = roi_levels.sl
-                signal.take_profit = roi_levels.tp1
-                signal.take_profit_1 = roi_levels.tp1
-                signal.take_profit_2 = roi_levels.tp2
-                signal.take_profit_3 = roi_levels.tp2
-                signal.breakeven_price = signal.entry_price
-                w1 = float(getattr(settings, "tp1_close_pct", 0.50) or 0.0)
-                w2 = float(getattr(settings, "tp2_close_pct", 0.50) or 0.0)
-                signal.risk_reward = (
-                    (roi_levels.tp1_price_pct * w1 + roi_levels.tp2_price_pct * w2)
-                    / (roi_levels.sl_price_pct * (w1 + w2))
-                    if roi_levels.sl_price_pct > 0 and (w1 + w2) > 0
-                    else 0.0
-                )
                 lev = float(getattr(settings, "target_leverage", settings.default_leverage))
-                valid_roi, roi_reason = validate_roi_levels(
-                    signal.entry_price,
-                    signal.direction,
-                    lev,
-                    signal.stop_loss,
-                    signal.take_profit_1,
-                    signal.take_profit_2,
-                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.09),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
+                atr_levels = atr_calibrated_levels(
+                    entry_price=signal.entry_price,
+                    direction=signal.direction,
+                    atr_pct_15m=float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
+                    leverage=lev,
                 )
-                if not valid_roi:
-                    raise ValueError(roi_reason)
-                if roi_levels.sl_price_pct >= (0.90 / max(1.0, lev)):
-                    raise ValueError(
-                        f"sl_distance_pct={roi_levels.sl_price_pct:.4f} exceeds isolated liquidation safety"
-                    )
-                if changed:
-                    logger.info(
-                        f"ROI SL/TP normalized {symbol}: SL={roi_levels.sl:.8g} "
-                        f"TP1={roi_levels.tp1:.8g} TP2={roi_levels.tp2:.8g}"
-                    )
-                if float(signal.risk_reward) < float(getattr(settings, "min_risk_reward", 1.6)):
+                if atr_levels is None:
+                    raise ValueError("atr_levels_unavailable")
+                if opposing_swing_blocks_tp1(
+                    direction=signal.direction,
+                    entry_price=signal.entry_price,
+                    tp1_price=atr_levels.tp1_price,
+                    market_data=market_data,
+                ):
+                    raise ValueError("opposing_swing_blocks_tp1")
+                signal.stop_loss = atr_levels.sl_price
+                signal.take_profit = atr_levels.tp1_price
+                signal.take_profit_1 = atr_levels.tp1_price
+                signal.take_profit_2 = 0.0
+                signal.take_profit_3 = 0.0
+                signal.breakeven_price = signal.entry_price
+                signal.risk_reward = atr_levels.tp1_roi_pct / atr_levels.sl_roi_pct
+                if atr_levels.sl_price_pct >= (0.90 / max(1.0, lev)):
+                    raise ValueError("sl_distance_exceeds_liquidation_safety")
+                if float(signal.risk_reward) < float(getattr(settings, "min_risk_reward", 1.5)):
                     raise ValueError(
                         f"risk_reward={signal.risk_reward:.2f} below minimum "
-                        f"{float(getattr(settings, 'min_risk_reward', 1.6)):.2f}"
+                        f"{float(getattr(settings, 'min_risk_reward', 1.5)):.2f}"
                     )
+                logger.info(
+                    f"ATR SL/TP applied {symbol}: ATR15m={atr_levels.atr_pct_15m:.2f}% "
+                    f"SL={atr_levels.sl_price:.8g} ({atr_levels.sl_roi_pct:.1f}% ROI) "
+                    f"TP1={atr_levels.tp1_price:.8g} ({atr_levels.tp1_roi_pct:.1f}% ROI) TP2=disabled"
+                )
             except Exception as roi_exc:
                 gate_logger.bind(symbol=symbol, reason="invalid_roi_sl_tp").warning(
                     "execution skip | {sym} reason=invalid_roi_sl_tp detail={detail}",
@@ -1452,16 +1493,15 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Signal already carries 5m-calibrated TP1; keep it when set so callers
         # (and tests) get the level that was validated at detection time.
         tp1_px = signal.take_profit_1 or signal.take_profit or tiers.tp1
-        tp2_px = signal.take_profit_2 or tiers.tp2
-        tp3_px = signal.take_profit_3 or tiers.tp3
+        # LangGraph is single-TP only: 100% closes at TP1.
+        tp2_px = 0.0
+        tp3_px = 0.0
         # Pull TPs closer to entry for fast 5m scalps (default 0.85x distance).
         tp_factor = float(getattr(settings, "tp_pullback_factor", 1.0) or 1.0)
         if 0 < tp_factor < 1 and signal.entry_price > 0:
             tp1_px = signal.entry_price + (tp1_px - signal.entry_price) * tp_factor
-            tp2_px = signal.entry_price + (tp2_px - signal.entry_price) * tp_factor
-            tp3_px = signal.entry_price + (tp3_px - signal.entry_price) * tp_factor
         be_px = signal.breakeven_price or tiers.breakeven_price
-        tp_shares = [tiers.tp1_close_pct, tiers.tp2_close_pct, tiers.tp3_close_pct]
+        tp_shares = [1.0, 0.0, 0.0]
 
         # Create approved perpetual trade decision
         trade_decision = TradeDecision(

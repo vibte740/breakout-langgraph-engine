@@ -17,6 +17,7 @@ from tenacity import (
 
 from config.settings import get_settings
 from services.roi_levels import validate_roi_levels
+from services.strategy_policy import policy_get
 from services.risk_guards import (
     HARD_MAX_LEVERAGE,
     MAX_MARGIN_USDT,
@@ -85,7 +86,7 @@ class WebhookService:
         sl = float(payload.get("stop_loss") or payload.get("sl") or 0.0)
         tp1 = float(payload.get("tp1") or payload.get("take_profit") or 0.0)
         tp2 = float(payload.get("tp2") or 0.0)
-        if entry <= 0 or sl <= 0 or tp1 <= 0 or tp2 <= 0:
+        if entry <= 0 or sl <= 0 or tp1 <= 0:
             # Auto-fallback payloads are completed by the receiver.
             return True, "roi_levels_not_in_payload"
         side = str(payload.get("side") or "").strip().lower()
@@ -102,7 +103,7 @@ class WebhookService:
             tp2,
             sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.08)),
             tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", 0.09)),
-            tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.15)),
+            tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.0)),
         )
 
     @retry(
@@ -148,11 +149,13 @@ class WebhookService:
         # a uniform $5-$7 margin ($25-$35 notional) on every broker. Never
         # inherit an 8x/10x leverage or a $15 Binance margin from env/payload.
         leverage = HARD_MAX_LEVERAGE
+        policy_margin = float(policy_get("max_margin_usdt", MAX_MARGIN_USDT) or MAX_MARGIN_USDT)
         margin_usdt = float(
-            getattr(self.settings, "max_position_margin_usdt", MAX_MARGIN_USDT)
-            or MAX_MARGIN_USDT
+            getattr(self.settings, "max_position_margin_usdt", policy_margin)
+            or policy_margin
         )
-        margin_usdt = max(MIN_MARGIN_USDT, min(MAX_MARGIN_USDT, margin_usdt))
+        margin_cap = min(MAX_MARGIN_USDT, max(MIN_MARGIN_USDT, policy_margin))
+        margin_usdt = max(MIN_MARGIN_USDT, min(margin_cap, margin_usdt))
         max_notional = max(MIN_NOTIONAL_USDT, min(MAX_NOTIONAL_USDT, margin_usdt * leverage))
 
         # Inject the shared webhook secret into the JSON body — the execution
@@ -171,11 +174,13 @@ class WebhookService:
                 "max_notional_usdt": max_notional,
                 "margin_mode": "isolated",
                 "market_type": "PERPETUAL",
-                "sl_roi_pct": round(min(0.10, float(getattr(self.settings, "sl_roi_pct", 0.08))) * 100.0, 4),
-                "tp1_roi_pct": round(float(getattr(self.settings, "tp1_roi_pct", 0.09)) * 100.0, 4),
-                "tp2_roi_pct": round(float(getattr(self.settings, "tp2_roi_pct", 0.15)) * 100.0, 4),
-                "tp1_close_pct": float(getattr(self.settings, "tp1_close_pct", 0.50)),
-                "tp2_close_pct": float(getattr(self.settings, "tp2_close_pct", 0.50)),
+                "sl_roi_pct": round(float(getattr(self.settings, "sl_roi_pct", 0.065)) * 100.0, 4),
+                "tp1_roi_pct": round(float(policy_get("tp1_roi", 0.12)) * 100.0, 4),
+                "single_tp": bool(policy_get("single_tp_only", True)),
+                "tp2": 0,
+                "tp2_roi_pct": 0.0,
+                "tp1_close_pct": 1.0,
+                "tp2_close_pct": 0.0,
             }
             if self.settings.webhook_secret:
                 payload = {**payload, "secret": self.settings.webhook_secret}

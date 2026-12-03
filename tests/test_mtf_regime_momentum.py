@@ -88,6 +88,11 @@ def _bearish_market(**overrides) -> MarketData:
         ema_50_1h=1.0,
         vwap_1h=0.99,
         adx_1h=23.0,
+        ema20_slope_15m=-0.2,
+        rsi_15m=50.0,
+        change_1h_pct=0.0,
+        change_4h_pct=0.0,
+        higher_highs_lows_15m=False,
     )
     data.update(overrides)
     return _market(**data)
@@ -167,21 +172,21 @@ def test_two_same_side_sls_block_direction_and_require_opposite_bos(tmp_path):
 def test_new_roi_profile_and_guardian_cap():
     levels = compute_roi_levels(100.0, "long", 5)
     assert levels.sl == pytest.approx(98.40)
-    assert levels.tp1 == pytest.approx(101.80)
-    assert levels.tp2 == pytest.approx(103.00)
+    assert levels.tp1 == pytest.approx(102.00)
+    assert levels.tp2 == pytest.approx(0.0)
     assert levels.sl_price_pct == pytest.approx(0.016)
-    assert MAX_DYNAMIC_SL_ROI == 0.10
+    assert MAX_DYNAMIC_SL_ROI == 0.12
 
 
 def test_uniform_five_to_seven_margin_across_brokers():
     assert MIN_MARGIN_USDT == 5.0
-    assert MAX_MARGIN_USDT == 7.0
+    assert MAX_MARGIN_USDT == 6.0
     assert MIN_NOTIONAL_USDT == 25.0
-    assert MAX_NOTIONAL_USDT == 35.0
+    assert MAX_NOTIONAL_USDT == 30.0
     assert clamp_trade_margin(3.0) == 5.0
-    assert clamp_trade_margin(6.0) == 6.0
-    assert clamp_trade_margin(15.0) == 7.0
-    assert clamp_trade_notional(75.0) == 35.0
+    assert clamp_trade_margin(5.5) == 5.5
+    assert clamp_trade_margin(15.0) == 6.0
+    assert clamp_trade_notional(75.0) == 30.0
 
     settings = Settings(
         _env_file=None,
@@ -190,8 +195,8 @@ def test_uniform_five_to_seven_margin_across_brokers():
         binance_balance_pct=0.28,
         position_balance_pct=0.28,
     )
-    assert settings.max_position_margin_usdt == 7.0
-    assert settings.max_position_notional_usd == 35.0
+    assert settings.max_position_margin_usdt == 6.0
+    assert settings.max_position_notional_usd == 30.0
     assert settings.sl_roi_pct == 0.08
-    assert settings.tp1_roi_pct == 0.09
-    assert settings.tp2_roi_pct == 0.15
+    assert settings.tp1_roi_pct == 0.10
+    assert settings.tp2_roi_pct == 0.0

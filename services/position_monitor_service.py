@@ -12,6 +12,7 @@ from config.settings import get_settings
 from services.profit_floor_store import ProfitFloorStore, resolve_profit_floor_db
 from services.roi_levels import SL_ROI_PCT, TP1_ROI_PCT, TP2_ROI_PCT, compute_roi_levels
 from services.strategy_service import evaluate_5m_reversal
+from services.strategy_policy import policy_get
 from services.symbol_standby_store import (
     DEFAULT_STANDBY_SECONDS,
     SymbolStandbyStore,
@@ -252,16 +253,38 @@ class PositionMonitorService:
             )
         except Exception:
             pass
+        default_cooldown = getattr(
+            self.settings, "symbol_post_close_cooldown_seconds", None
+        )
+        if default_cooldown is None:
+            default_cooldown = float(
+                getattr(self.settings, "post_profit_floor_cooldown_seconds", 180)
+            )
+        else:
+            default_cooldown = float(
+                policy_get("post_close_symbol_cooldown_minutes", 30) or 30
+            ) * 60.0
         cooldown = (
             float(cooldown_seconds)
             if cooldown_seconds is not None
-            else float(getattr(self.settings, "post_profit_floor_cooldown_seconds", 180))
+            else float(default_cooldown)
         )
         if cooldown > 0:
-            cooldown = max(180.0, min(900.0, cooldown))
+            cooldown = max(180.0, min(3600.0, cooldown))
         now = now_ts if now_ts is not None else time.time()
         if cooldown > 0:
             self._cooldown_until[_normalize_symbol(pos.perp_ticker or pos.symbol)] = now + cooldown
+            # Persist the post-close lock so a restart / other agent cannot
+            # immediately re-enter the same symbol (AAVE 21:17 -> 21:43 case).
+            try:
+                self.get_standby_store().set(
+                    pos.perp_ticker or pos.symbol,
+                    seconds=int(cooldown),
+                    reason="post_close_cooldown",
+                    now=now,
+                )
+            except Exception as standby_err:
+                logger.debug(f"post-close standby write skipped: {standby_err}")
 
         # Purge any stuck per-coin LangGraph thread_id execution lock
         if self._thread_purge_callback is not None:

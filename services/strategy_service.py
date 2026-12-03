@@ -600,6 +600,12 @@ class StrategyService:
             return None
 
         direction = "long" if long_aligned else "short"
+        from services.market_structure import anti_pump_rejection
+
+        pump_reject = anti_pump_rejection(market_data, direction)
+        if pump_reject:
+            _mark(pump_reject, direction=direction)
+            return None
         swing_high = float(market_data.bias_15m_swing_high or 0.0)
         swing_low = float(market_data.bias_15m_swing_low or 0.0)
         bos15 = str(market_data.bias_15m_bos or "none").lower()

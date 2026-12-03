@@ -88,12 +88,12 @@ class Settings(BaseSettings):
     atr_period: int = Field(default=14, description="ATR calculation period")
     atr_multiplier_sl: float = Field(default=1.35, description="ATR(1m) multiplier for Stop Loss")
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
-    min_risk_reward: float = Field(default=1.6, description="Minimum blended risk:reward ratio for mtf regime momentum")
+    min_risk_reward: float = Field(default=1.5, description="Minimum blended risk:reward ratio for mtf regime momentum")
     # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
     sl_roi_pct: float = Field(default=0.08, description="Stop-loss ROI fraction (8.0% of margin -> 1.60% price at 5x)")
     max_dynamic_sl_roi: float = Field(default=0.10, description="Absolute hard ceiling for dynamic SL ROI (10.0% of margin max)")
-    tp1_roi_pct: float = Field(default=0.09, description="TP1 ROI fraction (9% of margin -> 1.80% price at 5x, close 50%)")
-    tp2_roi_pct: float = Field(default=0.15, description="TP2 ROI fraction (15% of margin -> 3.00% price at 5x, close remaining 50%)")
+    tp1_roi_pct: float = Field(default=0.10, description="Single take-profit ROI fraction (10% of margin -> 2.00% price at 5x, close 100%)")
+    tp2_roi_pct: float = Field(default=0.0, description="TP2 disabled for LangGraph: single 100% TP1 only")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
@@ -101,9 +101,9 @@ class Settings(BaseSettings):
     tp1_atr_min_mult: float = Field(default=0.70, description="Minimum ATR(5m) multiple for TP1")
     tp2_atr_min_mult: float = Field(default=1.30, description="Minimum ATR(5m) multiple for TP2")
     tp3_atr_min_mult: float = Field(default=2.10, description="Minimum ATR(5m) multiple for TP3")
-    tp1_close_pct: float = Field(default=0.50, description="Fraction closed at TP1 (50%)")
-    tp2_close_pct: float = Field(default=0.50, description="Fraction closed at TP2 (remaining 50%)")
-    tp3_close_pct: float = Field(default=0.0, description="Fraction closed at TP3 (0%: TP2 closes the position)")
+    tp1_close_pct: float = Field(default=1.0, description="Fraction closed at TP1 (100%)")
+    tp2_close_pct: float = Field(default=0.0, description="TP2 disabled for LangGraph")
+    tp3_close_pct: float = Field(default=0.0, description="TP3 disabled for LangGraph")
     sl_min_pct: float = Field(default=0.0035, description="Minimum SL distance as fraction of entry (0.35%)")
     sl_max_atr_mult: float = Field(default=2.0, description="Hard cap on SL distance in ATR(1m) multiples")
     sl_max_pct: float = Field(default=0.018, description="Hard cap on SL distance as fraction of entry (1.8%)")
@@ -128,10 +128,10 @@ class Settings(BaseSettings):
     # Position Sizing: uniform $5-$7 margin ($25-$35 notional) at 5x isolated.
     # Balance-pct sizing is bounded by these hard limits so a winner and a loser
     # always carry the same dollar weight on Binance, Bybit and OKX.
-    max_position_notional_usd: float = Field(default=35.0, description="Hard cap per-position notional in USD ($35 at 5x = $7 margin)")
+    max_position_notional_usd: float = Field(default=30.0, description="Hard cap per-position notional in USD ($30 at 5x = $6 margin)")
     min_position_notional_usd: float = Field(default=25.0, description="Minimum per-position notional in USD ($25 at 5x = $5 margin)")
     min_position_margin_usdt: float = Field(default=5.0, description="Minimum initial margin per position in USDT")
-    max_position_margin_usdt: float = Field(default=7.0, description="Maximum initial margin per position in USDT")
+    max_position_margin_usdt: float = Field(default=6.0, description="Maximum initial margin per position in USDT")
     min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
     blocked_symbols: str = Field(
         default=(
@@ -229,6 +229,7 @@ class Settings(BaseSettings):
     circuit_breaker_block_seconds: int = Field(default=7200, description="Direction block duration after two same-side SLs")
     circuit_breaker_same_side_hits: int = Field(default=2, description="Same-side SL hits required to arm the breaker")
     circuit_breaker_enabled: bool = Field(default=True, description="Enable the same-side SL circuit breaker")
+    symbol_post_close_cooldown_seconds: int = Field(default=1800, description="Block same-symbol re-entry after any LangGraph close")
     guardian_regime_flip_min_hold_seconds: float = Field(default=300.0, description="Minimum LIVE position age before a regime-flip market exit")
     guardian_regime_flip_min_loss_roi: float = Field(default=1.5, description="Minimum loss magnitude (ROI %) before a regime-flip market exit")
 
@@ -342,13 +343,13 @@ class Settings(BaseSettings):
         self.binance_leverage = max(1, min(HARD_MAX_LEVERAGE, int(self.binance_leverage)))
         if self.max_position_margin_usdt > 0:
             self.max_position_margin_usdt = min(
-                7.0, max(self.min_position_margin_usdt, self.max_position_margin_usdt)
+                6.0, max(self.min_position_margin_usdt, self.max_position_margin_usdt)
             )
         if self.min_position_margin_usdt > self.max_position_margin_usdt:
             self.min_position_margin_usdt = self.max_position_margin_usdt
         if self.max_position_notional_usd > 0:
             self.max_position_notional_usd = min(
-                35.0,
+                30.0,
                 max(self.min_position_notional_usd, self.max_position_notional_usd),
             )
         if self.min_position_notional_usd > self.max_position_notional_usd:

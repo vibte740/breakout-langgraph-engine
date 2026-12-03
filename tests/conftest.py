@@ -19,3 +19,17 @@ def _disable_wall_clock_session_guards(monkeypatch):
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_strategy_policy(tmp_path, monkeypatch):
+    """Keep tests deterministic from the live self-improved policy file."""
+    import json
+
+    from services.strategy_policy import DEFAULT_POLICY
+
+    path = tmp_path / "live_strategy_policy.json"
+    path.write_text(json.dumps(DEFAULT_POLICY, indent=2), encoding="utf-8")
+    monkeypatch.setenv("LIVE_STRATEGY_POLICY_PATH", str(path))
+    monkeypatch.setenv("QDRANT_RAG_ENABLED", "false")
+    yield

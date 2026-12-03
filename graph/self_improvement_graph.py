@@ -1,0 +1,725 @@
+"""LangGraph closed-loop self-improvement brain.
+
+Every 3 minutes (and immediately after a LIVE position closes) the graph:
+
+    collect_telemetry_and_outcomes
+        -> diagnose_failures
+        -> deepseek_strategy_optimizer
+        -> apply_policy_and_notify
+
+It mutates ``data/live_strategy_policy.json`` atomically. Trading gates read
+that file on every tick, so changes apply without a restart.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import AsyncExitStack
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Awaitable, Callable, Protocol, TypedDict
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, StateGraph
+
+from services.llm_service import clamp_confidence, extract_json_object, format_llm_error
+from services.strategy_policy import (
+    DEFAULT_POLICY,
+    load_policy,
+    policy_get,
+    resolve_policy_path,
+    save_policy,
+)
+
+try:  # pragma: no cover
+    from langchain_openai import ChatOpenAI
+except Exception:  # pragma: no cover
+    ChatOpenAI = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
+
+DEEPSEEK_TIMEOUT_SECONDS = 15.0
+SELF_IMPROVE_THREAD_ID = "self_improve:global"
+
+
+class SelfImprovementState(TypedDict, total=False):
+    run_id: str
+    timestamp_utc: str
+    trigger: str
+    report: dict[str, Any]
+    metrics: dict[str, Any]
+    failures: list[str]
+    current_policy: dict[str, Any]
+    proposed_policy: dict[str, Any]
+    policy_updated: bool
+    strategy_mode: str
+    diagnosis_summary: str
+    expected_impact: str
+    ai_used: bool
+    ai_error: str
+    changes: dict[str, Any]
+    applied_path: str
+    notified: bool
+    errors: list[str]
+
+
+class SelfImproveGateway(Protocol):
+    async def list_live_positions(self) -> list[dict[str, Any]]: ...
+    async def list_closed_trades(self, limit: int = 15) -> list[dict[str, Any]]: ...
+
+
+def _f(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number == number else default
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{int(time.time() * 1000)}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def resolve_history_paths() -> tuple[Path, Path]:
+    policy_path = resolve_policy_path()
+    return (
+        policy_path.parent / "strategy_evolution_history.jsonl",
+        policy_path.parent / "self_improvement.sqlite",
+    )
+
+
+def compute_trade_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute closed-trade KPIs, filtering ghost Side='-' rows."""
+    clean = [
+        t for t in trades
+        if str(t.get("side") or "").strip().upper() not in {"", "-", "NONE", "N/A"}
+        and (t.get("net_realized_pnl") is not None or t.get("realized_pnl") is not None)
+    ]
+    pnls = [_f(t.get("net_realized_pnl", t.get("realized_pnl", 0.0))) for t in clean]
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p < 0]
+    net = sum(pnls)
+    gross_win = sum(wins)
+    gross_loss = abs(sum(losses))
+    consecutive_losses = 0
+    for trade in sorted(clean, key=lambda x: _f(x.get("time_ms")), reverse=True):
+        pnl = _f(trade.get("net_realized_pnl", trade.get("realized_pnl", 0.0)))
+        if pnl < 0:
+            consecutive_losses += 1
+        else:
+            break
+
+    # Revenge re-entry: a new trade on the same symbol within 30m of a close.
+    by_symbol: dict[str, list[float]] = {}
+    for t in clean:
+        sym = str(t.get("symbol") or "").upper()
+        ts = _f(t.get("time_ms")) / 1000.0
+        if sym and ts > 0:
+            by_symbol.setdefault(sym, []).append(ts)
+    revenge = 0
+    for sym, times in by_symbol.items():
+        ordered = sorted(times)
+        for prev, nxt in zip(ordered, ordered[1:]):
+            if 0 < nxt - prev < 1800:
+                revenge += 1
+
+    premature = 0
+    losing_sides: list[str] = []
+    pump_short_losses = 0
+    tp2_runner_losses = 0
+    for t in clean:
+        side = str(t.get("side") or "").upper()
+        pnl = _f(t.get("net_realized_pnl", t.get("realized_pnl", 0.0)))
+        roi = _f(t.get("roi_pct"))
+        if pnl < 0:
+            losing_sides.append(side)
+            if side == "SHORT" and (
+                _f(t.get("change_1h_pct")) >= 2.0
+                or _f(t.get("close_15m")) > _f(t.get("ema_20_15m"))
+                or _f(t.get("close_15m")) > _f(t.get("vwap_15m"))
+            ):
+                pump_short_losses += 1
+        if abs(roi) <= 1.5 and pnl < 0:
+            premature += 1
+        if _f(t.get("tp2")) > 0 and str(t.get("exit_reason")) != "TP":
+            tp2_runner_losses += 1
+
+    return {
+        "trades": len(clean),
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate": round(len(wins) / len(clean), 4) if clean else 0.0,
+        "profit_factor": round(gross_win / gross_loss, 4) if gross_loss > 0 else (999.0 if gross_win > 0 else 0.0),
+        "net_pnl_last_15": round(net, 6),
+        "avg_win_usdt": round(gross_win / len(wins), 6) if wins else 0.0,
+        "avg_loss_usdt": round(gross_loss / len(losses), 6) if losses else 0.0,
+        "consecutive_losses": consecutive_losses,
+        "losing_sides": losing_sides,
+        "revenge_reentry_losses": revenge,
+        "premature_manual_exits": premature,
+        "pump_short_losses": pump_short_losses,
+        "tp2_runner_losses": tp2_runner_losses,
+    }
+
+
+def diagnose_failures(report: dict[str, Any], policy: dict[str, Any]) -> list[str]:
+    """Deterministic diagnosis of the current live failure patterns."""
+    metrics = report.get("metrics") or compute_trade_metrics(report.get("closed_trades") or [])
+    failures: list[str] = []
+    if int(metrics.get("pump_short_losses") or 0) > 0:
+        failures.append("COUNTER_TREND_PUMP_SHORTS")
+    open_positions = report.get("open_positions") or []
+    for pos in open_positions:
+        if str(pos.get("side")).upper() == "SHORT" and (
+            _f(pos.get("change_1h_pct")) >= 2.0
+            or _f(pos.get("close_15m")) > _f(pos.get("ema_20_15m"))
+            or _f(pos.get("close_15m")) > _f(pos.get("vwap_15m"))
+        ):
+            failures.append("COUNTER_TREND_PUMP_SHORTS")
+            break
+    if _f(metrics.get("avg_loss_usdt")) > _f(metrics.get("avg_win_usdt")) and int(metrics.get("losses") or 0) > 0:
+        failures.append("INVERTED_RISK_REWARD")
+    if any(_f(p.get("unrealized_roi")) <= -6.0 for p in open_positions):
+        failures.append("INVERTED_RISK_REWARD")
+    if int(metrics.get("revenge_reentry_losses") or 0) > 0:
+        failures.append("REVENGE_REENTRY_BLEED")
+    if int(metrics.get("tp2_runner_losses") or 0) > 0 or not bool(policy.get("single_tp_only", True)):
+        failures.append("TP2_RUNNER_GIVEBACK")
+    return list(dict.fromkeys(failures))
+
+
+def fallback_policy_mutation(
+    report: dict[str, Any],
+    failures: list[str],
+    current_policy: dict[str, Any],
+) -> dict[str, Any]:
+    """Deterministic policy mutator used when DeepSeek is unavailable."""
+    policy = {**DEFAULT_POLICY, **(current_policy or {})}
+    summary: list[str] = []
+    if "COUNTER_TREND_PUMP_SHORTS" in failures:
+        policy["require_htf_ema_vwap_alignment"] = True
+        policy["block_short_if_1h_pump_above_pct"] = min(
+            2.0, _f(policy.get("block_short_if_1h_pump_above_pct"), 2.0)
+        )
+        policy["strategy_mode"] = "TREND_PULLBACK_15M"
+        summary.append("blocked counter-trend SHORTs into 15m/1h pumps")
+    if "INVERTED_RISK_REWARD" in failures:
+        policy["sl_atr_multiplier"] = 1.8
+        policy["sl_roi_min"] = 0.08
+        policy["sl_roi_max"] = 0.12
+        policy["single_tp_only"] = True
+        policy["tp1_roi"] = max(0.12, _f(policy.get("tp1_roi"), 0.12))
+        summary.append("ATR-sized SL 8-12% ROI and single TP1 >=12% ROI")
+    if "REVENGE_REENTRY_BLEED" in failures:
+        policy["post_close_symbol_cooldown_minutes"] = 30
+        summary.append("enforced 30m post-close symbol cooldown")
+    if "TP2_RUNNER_GIVEBACK" in failures:
+        policy["single_tp_only"] = True
+        policy["tp2_roi"] = 0.0
+        summary.append("removed TP2 runner; 100% exits at TP1")
+    metrics = report.get("metrics") or {}
+    if int(metrics.get("consecutive_losses") or 0) >= 4 or _f(metrics.get("net_pnl_last_15")) < -3.0:
+        policy["strategy_mode"] = "CAPITAL_PROTECTION_STANDBY"
+        policy["max_margin_usdt"] = 5.0
+        summary.append("capital-protection standby after consecutive losses")
+    policy.update(
+        {
+            "policy_updated": True,
+            "single_tp_only": True,
+            "max_margin_usdt": min(6.0, max(5.0, _f(policy.get("max_margin_usdt"), 6.0))),
+            "post_close_symbol_cooldown_minutes": max(
+                30, int(policy.get("post_close_symbol_cooldown_minutes") or 30)
+            ),
+            "diagnosis_summary": "; ".join(summary) or "No new failure pattern; baseline maintained.",
+            "expected_impact": "Reduce counter-trend/re-entry bleed and protect TP profits.",
+        }
+    )
+    return policy
+
+
+def _policy_changes(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    keys = set(before) | set(after)
+    return {
+        key: {"before": before.get(key), "after": after.get(key)}
+        for key in sorted(keys)
+        if before.get(key) != after.get(key)
+        and key not in {"diagnosis_summary", "expected_impact"}
+    }
+
+
+async def _default_telemetry(
+    *,
+    settings: Any,
+    gateway: SelfImproveGateway,
+    market_service: Any | None,
+) -> dict[str, Any]:
+    positions = await gateway.list_live_positions()
+    trades = await gateway.list_closed_trades(15)
+    open_reports: list[dict[str, Any]] = []
+    if market_service is not None:
+        from services.live_position_guardian import build_timeframe_snapshot, compute_roi_pct
+        from services.opportunity_hunter import OpportunityHunter
+        from services.strategy_service import StrategyService
+
+        strategy = StrategyService()
+        for pos in positions[:10]:
+            sym = str(pos.get("symbol") or "")
+            ccxt = (
+                f"{sym[:-4]}/USDT:USDT"
+                if sym.upper().endswith("USDT") and "/" not in sym
+                else sym
+            )
+            entry = _f(pos.get("entry_price"))
+            mark = _f(pos.get("mark_price"), entry)
+            side = str(pos.get("side") or "").upper()
+            item = {
+                **pos,
+                "unrealized_roi": compute_roi_pct(entry, mark, side, _f(pos.get("leverage"), 5.0)),
+                "close_15m": 0.0,
+                "ema_20_15m": 0.0,
+                "ema_50_15m": 0.0,
+                "vwap_15m": 0.0,
+                "close_1h": 0.0,
+                "ema_20_1h": 0.0,
+                "ema_50_1h": 0.0,
+                "change_1h_pct": 0.0,
+                "atr_pct_15m": 0.0,
+            }
+            try:
+                raw15, raw1h = await asyncio.gather(
+                    market_service.fetch_ohlcv(ccxt, "15m", limit=100),
+                    market_service.fetch_ohlcv(ccxt, "1h", limit=100),
+                )
+                s15 = build_timeframe_snapshot(raw15, "15m")
+                s1h = build_timeframe_snapshot(raw1h, "1h")
+                if s15:
+                    item.update(
+                        close_15m=s15.close,
+                        ema_20_15m=s15.ema20,
+                        ema_50_15m=s15.ema50,
+                        vwap_15m=strategy.calculate_vwap(OpportunityHunter._to_df(raw15)),
+                        atr_pct_15m=s15.atr_pct,
+                        rsi_15m=s15.rsi,
+                    )
+                if s1h:
+                    item.update(
+                        close_1h=s1h.close,
+                        ema_20_1h=s1h.ema20,
+                        ema_50_1h=s1h.ema50,
+                    )
+                if raw1h and len(raw1h) >= 3:
+                    c0 = float(raw1h[-2][4])
+                    c1 = float(raw1h[-3][4])
+                    if c1 > 0:
+                        item["change_1h_pct"] = (c0 / c1 - 1.0) * 100.0
+            except Exception as exc:
+                item["regime_error"] = str(exc)
+            open_reports.append(item)
+    else:
+        open_reports = positions
+    metrics = compute_trade_metrics(trades)
+    return {
+        "open_positions": open_reports,
+        "closed_trades": trades,
+        "metrics": metrics,
+    }
+
+
+def create_self_improvement_graph(
+    *,
+    settings: Any | None = None,
+    gateway: SelfImproveGateway | None = None,
+    market_service: Any | None = None,
+    telegram_service: Any | None = None,
+    llm: Any | None = None,
+    telemetry_loader: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+) -> StateGraph:
+    """Build the 4-node self-improvement StateGraph."""
+    runtime: dict[str, Any] = {"llm": llm}
+
+    def _get_settings() -> Any:
+        if settings is not None:
+            return settings
+        from config.settings import get_settings
+
+        return get_settings()
+
+    def _get_llm() -> Any | None:
+        if runtime.get("llm") is not None:
+            return runtime["llm"]
+        cfg = _get_settings()
+        api_key = str(getattr(cfg, "deepseek_api_key", "") or "").strip()
+        if not api_key or ChatOpenAI is None:
+            return None
+        try:
+            runtime["llm"] = ChatOpenAI(
+                api_key=api_key,
+                base_url=str(getattr(cfg, "deepseek_api_base", "") or "https://api.deepseek.com"),
+                model=str(getattr(cfg, "deepseek_model", "") or "deepseek-chat"),
+                temperature=0.0,
+                max_tokens=700,
+                timeout=DEEPSEEK_TIMEOUT_SECONDS,
+                max_retries=0,
+            )
+        except Exception as exc:
+            logger.warning("self-improvement ChatOpenAI init failed: %s", exc)
+            return None
+        return runtime["llm"]
+
+    async def collect_telemetry_and_outcomes_node(state: SelfImprovementState) -> dict[str, Any]:
+        errors = list(state.get("errors") or [])
+        try:
+            if telemetry_loader is not None:
+                report = await telemetry_loader()
+            elif gateway is not None:
+                report = await _default_telemetry(
+                    settings=_get_settings(), gateway=gateway, market_service=market_service
+                )
+            else:
+                report = {"open_positions": [], "closed_trades": [], "metrics": compute_trade_metrics([])}
+        except Exception as exc:
+            errors.append(f"collect_telemetry: {exc}")
+            report = {"open_positions": [], "closed_trades": [], "metrics": compute_trade_metrics([])}
+        report.setdefault("metrics", compute_trade_metrics(report.get("closed_trades") or []))
+        rag_memory = None
+        try:
+            import os as _os
+
+            if str(_os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() in {"0", "false", "no", "off"}:
+                raise RuntimeError("Qdrant RAG disabled")
+            from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+            rag_memory = get_qdrant_rag_memory()
+            await asyncio.to_thread(
+                lambda: [
+                    rag_memory.upsert_trade(t)
+                    for t in (report.get("closed_trades") or [])
+                ]
+            )
+            await asyncio.to_thread(rag_memory.ingest_runtime_logs)
+            rag_query = {
+                "symbol": "GLOBAL",
+                "side": "SHORT",
+                "strategy": "self_improvement",
+                "change_1h_pct": max(
+                    [_f(p.get("change_1h_pct")) for p in (report.get("open_positions") or [])]
+                    or [0.0]
+                ),
+                "atr_pct": max(
+                    [_f(p.get("atr_pct_15m")) for p in (report.get("open_positions") or [])]
+                    or [0.0]
+                ),
+            }
+            report["rag_memory"] = await asyncio.to_thread(
+                rag_memory.retrieve_similar_experiences, rag_query
+            )
+        except Exception as rag_err:
+            errors.append(f"qdrant_rag: {rag_err}")
+        return {
+            "report": report,
+            "metrics": report["metrics"],
+            "errors": errors,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        }
+
+    async def diagnose_failures_node(state: SelfImprovementState) -> dict[str, Any]:
+        policy = load_policy(force=True)
+        report = state.get("report") or {}
+        failures = diagnose_failures(report, policy)
+        return {
+            "current_policy": policy,
+            "failures": failures,
+        }
+
+    async def deepseek_strategy_optimizer_node(state: SelfImprovementState) -> dict[str, Any]:
+        report = state.get("report") or {}
+        policy = dict(state.get("current_policy") or load_policy(force=True))
+        failures = state.get("failures") or []
+        fallback = fallback_policy_mutation(report, failures, policy)
+        llm = _get_llm()
+        if llm is None:
+            return {
+                "proposed_policy": fallback,
+                "policy_updated": True,
+                "strategy_mode": fallback.get("strategy_mode"),
+                "diagnosis_summary": fallback.get("diagnosis_summary"),
+                "expected_impact": fallback.get("expected_impact"),
+                "ai_used": False,
+            }
+        prompt = f"""You are an autonomous quantitative portfolio optimizer for a LIVE 5x isolated perpetual trader.
+Diagnose the failures and update the live strategy policy to stop losses and maximize net profit.
+
+CURRENT POLICY:
+{json.dumps(policy, indent=2)}
+
+LIVE METRICS:
+{json.dumps(report.get("metrics") or {}, indent=2)}
+
+OPEN POSITIONS / LIVE REGIME:
+{json.dumps(report.get("open_positions") or [], indent=2)[:8000]}
+
+LAST 15 CLOSED TRADES:
+{json.dumps(report.get("closed_trades") or [], indent=2)[:12000]}
+
+DETECTED FAILURES: {failures}
+
+ZERO-TOLERANCE RULES:
+- Never allow counter-trend SHORTs into pumping coins. If change_1h_pct > +2% or close > 15m EMA20/VWAP, reject SHORT.
+- single_tp_only MUST be true; never restore TP2.
+- ATR stop must be 8%-12% ROI at 5x.
+- Enforce a 30-minute post-close symbol cooldown.
+- max_margin_usdt <= 6.0 at 5x isolated.
+
+Return EXACT JSON only:
+{{"policy_updated":true,"strategy_mode":"TREND_PULLBACK_15M"|"MEAN_REVERSION_RANGE"|"CAPITAL_PROTECTION_STANDBY","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.0,"require_htf_ema_vwap_alignment":true,"sl_atr_multiplier":1.8,"sl_roi_min":0.08,"sl_roi_max":0.12,"single_tp_only":true,"tp1_roi":0.12,"post_close_symbol_cooldown_minutes":30,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
+        try:
+            resp = await asyncio.wait_for(llm.ainvoke(prompt), timeout=DEEPSEEK_TIMEOUT_SECONDS)
+            content = getattr(resp, "content", resp)
+            parsed = extract_json_object(content if isinstance(content, str) else str(content))
+            if not parsed:
+                raise ValueError("DeepSeek returned no JSON")
+            proposal = {**fallback, **parsed}
+            proposal["single_tp_only"] = True
+            proposal["policy_updated"] = True
+            return {
+                "proposed_policy": proposal,
+                "policy_updated": bool(parsed.get("policy_updated", True)),
+                "strategy_mode": proposal.get("strategy_mode"),
+                "diagnosis_summary": str(proposal.get("diagnosis_summary") or fallback["diagnosis_summary"]),
+                "expected_impact": str(proposal.get("expected_impact") or fallback["expected_impact"]),
+                "ai_used": True,
+            }
+        except Exception as exc:
+            logger.warning("SELF_IMPROVE_AI_FALLBACK | %s", format_llm_error(exc))
+            return {
+                "proposed_policy": fallback,
+                "policy_updated": True,
+                "strategy_mode": fallback.get("strategy_mode"),
+                "diagnosis_summary": fallback.get("diagnosis_summary"),
+                "expected_impact": fallback.get("expected_impact"),
+                "ai_used": False,
+                "ai_error": format_llm_error(exc),
+            }
+
+    async def apply_policy_and_notify_node(state: SelfImprovementState) -> dict[str, Any]:
+        current = dict(state.get("current_policy") or {})
+        proposed = dict(state.get("proposed_policy") or {})
+        changes = _policy_changes(current, proposed)
+        path = save_policy(proposed)
+        run_id = state.get("run_id") or f"si-{int(time.time())}"
+        entry = {
+            "run_id": run_id,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "trigger": state.get("trigger") or "periodic",
+            "failures": state.get("failures") or [],
+            "before": current,
+            "after": proposed,
+            "changes": changes,
+            "diagnosis_summary": state.get("diagnosis_summary"),
+            "expected_impact": state.get("expected_impact"),
+            "ai_used": bool(state.get("ai_used")),
+        }
+        hist_path, db_path = resolve_history_paths()
+        try:
+            with hist_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, default=str) + "\n")
+        except Exception as exc:
+            logger.warning("self-improvement history append failed: %s", exc)
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS strategy_evolution_history "
+                "(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, run_id TEXT, trigger TEXT, "
+                "failures TEXT, before_json TEXT, after_json TEXT, changes_json TEXT, diagnosis TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO strategy_evolution_history "
+                "(ts, run_id, trigger, failures, before_json, after_json, changes_json, diagnosis) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    entry["timestamp_utc"], run_id, entry["trigger"],
+                    json.dumps(entry["failures"]),
+                    json.dumps(current, default=str), json.dumps(proposed, default=str),
+                    json.dumps(changes, default=str), entry["diagnosis_summary"] or "",
+                ),
+            )
+            conn.commit()
+            conn.close()
+        except Exception as exc:
+            logger.warning("self-improvement SQLite audit failed: %s", exc)
+
+        try:
+            import os as _os
+
+            if str(_os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() in {"0", "false", "no", "off"}:
+                raise RuntimeError("Qdrant RAG disabled")
+            from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+            get_qdrant_rag_memory().record_lesson(
+                {
+                    "diagnosis_summary": entry["diagnosis_summary"],
+                    "failures": entry["failures"],
+                    "policy_before": current,
+                    "policy_after": proposed,
+                    "expected_impact": entry["expected_impact"],
+                    "trigger": entry["trigger"],
+                    "timestamp": int(time.time() * 1000),
+                    "narrative": (
+                        f"Self-improvement lesson [{entry['trigger']}]: "
+                        f"{entry['diagnosis_summary']} Failures={entry['failures']}"
+                    ),
+                }
+            )
+        except Exception as rag_err:
+            logger.warning("self-improvement Qdrant lesson write failed: %s", rag_err)
+
+        notified = False
+        if telegram_service is not None and changes:
+            try:
+                changed_lines = "\n".join(
+                    f"• {k}: {v['before']} ➡️ {v['after']}" for k, v in changes.items()
+                )
+                text = (
+                    "🧠 <b>Self-Improvement Policy Mutated</b>\n"
+                    f"• Trigger: {entry['trigger']}\n"
+                    f"• Failures: {', '.join(entry['failures']) or 'none'}\n"
+                    f"• Diagnosis: {entry['diagnosis_summary']}\n"
+                    f"{changed_lines}"
+                )
+                notified = bool(await telegram_service.send_html_messages([text]))
+            except Exception as exc:
+                logger.warning("self-improvement Telegram failed: %s", exc)
+        return {
+            "changes": changes,
+            "applied_path": str(path),
+            "notified": notified,
+        }
+
+    workflow = StateGraph(SelfImprovementState)
+    workflow.add_node("collect_telemetry_and_outcomes_node", collect_telemetry_and_outcomes_node)
+    workflow.add_node("diagnose_failures_node", diagnose_failures_node)
+    workflow.add_node("deepseek_strategy_optimizer_node", deepseek_strategy_optimizer_node)
+    workflow.add_node("apply_policy_and_notify_node", apply_policy_and_notify_node)
+    workflow.set_entry_point("collect_telemetry_and_outcomes_node")
+    workflow.add_edge("collect_telemetry_and_outcomes_node", "diagnose_failures_node")
+
+    def _route_after_diagnose(state: SelfImprovementState) -> str:
+        failures = state.get("failures") or []
+        report = state.get("report") or {}
+        open_drawdown = any(_f(p.get("unrealized_roi")) <= -5.0 for p in (report.get("open_positions") or []))
+        return "optimize" if (failures or open_drawdown) else "end"
+
+    workflow.add_conditional_edges(
+        "diagnose_failures_node",
+        _route_after_diagnose,
+        {"optimize": "deepseek_strategy_optimizer_node", "end": END},
+    )
+
+    def _route_after_optimizer(state: SelfImprovementState) -> str:
+        return "apply" if bool(state.get("policy_updated", True)) else "end"
+
+    workflow.add_conditional_edges(
+        "deepseek_strategy_optimizer_node",
+        _route_after_optimizer,
+        {"apply": "apply_policy_and_notify_node", "end": END},
+    )
+    workflow.add_edge("apply_policy_and_notify_node", END)
+    return workflow
+
+
+class SelfImprovementGraphRunner:
+    """Persistent runner using thread_id ``self_improve:global``."""
+
+    def __init__(
+        self,
+        *,
+        settings: Any | None = None,
+        gateway: SelfImproveGateway | None = None,
+        market_service: Any | None = None,
+        telegram_service: Any | None = None,
+        llm: Any | None = None,
+        telemetry_loader: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        checkpoint_db: str | Path | None = None,
+        use_memory: bool = False,
+    ) -> None:
+        self.settings = settings
+        self.gateway = gateway
+        self.market_service = market_service
+        self.telegram_service = telegram_service
+        self.llm = llm
+        self.telemetry_loader = telemetry_loader
+        self.checkpoint_db = checkpoint_db
+        self.use_memory = use_memory
+        self._app: Any | None = None
+        self._exit_stack: AsyncExitStack | None = None
+        self._lock = asyncio.Lock()
+
+    async def start(self) -> Any:
+        if self._app is not None:
+            return self._app
+        async with self._lock:
+            if self._app is not None:
+                return self._app
+            workflow = create_self_improvement_graph(
+                settings=self.settings,
+                gateway=self.gateway,
+                market_service=self.market_service,
+                telegram_service=self.telegram_service,
+                llm=self.llm,
+                telemetry_loader=self.telemetry_loader,
+            )
+            if self.use_memory:
+                self._app = workflow.compile(checkpointer=MemorySaver())
+                return self._app
+            cfg = self.settings
+            if cfg is None:
+                from config.settings import get_settings
+
+                cfg = get_settings()
+            db_path = self.checkpoint_db or getattr(cfg, "checkpoint_db", "data/breakout_checkpoints.sqlite")
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            self._exit_stack = AsyncExitStack()
+            checkpointer = await self._exit_stack.enter_async_context(
+                AsyncSqliteSaver.from_conn_string(str(db_path))
+            )
+            self._app = workflow.compile(checkpointer=checkpointer)
+            return self._app
+
+    async def close(self) -> None:
+        stack, self._exit_stack = self._exit_stack, None
+        self._app = None
+        if stack is not None:
+            await stack.aclose()
+
+    async def run(self, *, trigger: str = "periodic") -> dict[str, Any]:
+        app = await self.start()
+        initial: SelfImprovementState = {
+            "run_id": f"si-{int(time.time() * 1000)}",
+            "trigger": trigger,
+            "errors": [],
+        }
+        result = await app.ainvoke(
+            initial,
+            config={"configurable": {"thread_id": SELF_IMPROVE_THREAD_ID}},
+        )
+        return dict(result or {})
+
+
+__all__ = [
+    "DEEPSEEK_TIMEOUT_SECONDS",
+    "SELF_IMPROVE_THREAD_ID",
+    "SelfImprovementGraphRunner",
+    "SelfImprovementState",
+    "compute_trade_metrics",
+    "create_self_improvement_graph",
+    "diagnose_failures",
+    "fallback_policy_mutation",
+]

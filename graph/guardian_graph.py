@@ -48,6 +48,7 @@ try:  # pragma: no cover - import guard for minimal test environments
 except Exception:  # pragma: no cover
     ChatOpenAI = None  # type: ignore[assignment]
 
+from services.strategy_policy import policy_get
 from services.llm_service import (
     DEFAULT_DEEPSEEK_API_BASE,
     DEFAULT_DEEPSEEK_MODEL,
@@ -69,6 +70,7 @@ ACTION_TIGHTEN_BREAKEVEN = "TIGHTEN_TO_BREAKEVEN"
 ACTION_RATCHET_PROFIT = "RATCHET_PROFIT_SL"
 ACTION_EXIT = "EXIT_ON_BOUNCE"
 ACTION_REGIME_FLIP_EXIT = "REGIME_FLIP_HARD_EXIT"
+ACTION_PROFIT_TAKE_NO_TP = "PROFIT_TAKE_NO_TP_FALLBACK"
 ACTION_HOLD = "HOLD_SL"
 ACTION_NONE = "NO_ACTION"
 
@@ -80,6 +82,7 @@ GUARDIAN_ACTIONS = (
     ACTION_RATCHET_PROFIT,
     ACTION_EXIT,
     ACTION_REGIME_FLIP_EXIT,
+    ACTION_PROFIT_TAKE_NO_TP,
 )
 
 # Router wording aliases accepted from operators / older state.
@@ -97,6 +100,7 @@ ACTION_ALIASES: dict[str, str] = {
     "RATCHET_PROFIT_SL_3_TO_5_ROI": ACTION_RATCHET_PROFIT,
     "EXIT_ON_BOUNCE": ACTION_EXIT,
     "REGIME_FLIP_HARD_EXIT": ACTION_REGIME_FLIP_EXIT,
+    "PROFIT_TAKE_NO_TP_FALLBACK": ACTION_PROFIT_TAKE_NO_TP,
     "CLOSE": ACTION_EXIT,
     "HOLD": ACTION_HOLD,
     "HOLD_SL": ACTION_HOLD,
@@ -114,12 +118,13 @@ RECEIVER_ACTION: dict[str, str] = {
     ACTION_RATCHET_PROFIT: "TIGHTEN_SL",
     ACTION_EXIT: "CLOSE",
     ACTION_REGIME_FLIP_EXIT: "CLOSE",
+    ACTION_PROFIT_TAKE_NO_TP: "CLOSE",
 }
 
 INITIAL_SL_ROI_FRACTION = 0.08
-MAX_DYNAMIC_SL_ROI = 0.10          # absolute hard cap: 10.0% ROI on margin
+MAX_DYNAMIC_SL_ROI = 0.12          # ATR SL hard cap: 12.0% ROI on margin
 MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
-PROFIT_LOCK_TRIGGER_ROI = 8.0      # percent ROI on margin
+PROFIT_LOCK_TRIGGER_ROI = 6.0      # move to breakeven+0.5% at +6% ROI
 DANGER_AI_ROI = -6.0               # percent ROI on margin
 REGIME_FLIP_MIN_HOLD_SECONDS = 300.0  # one closed 15m candle
 REGIME_FLIP_MIN_LOSS_ROI = -1.5       # do not fee-burn on tiny noise
@@ -134,6 +139,7 @@ DEFAULT_AI_ACTIONS = {
     ACTION_TIGHTEN_BREAKEVEN,
     ACTION_EXIT,
     ACTION_REGIME_FLIP_EXIT,
+    ACTION_PROFIT_TAKE_NO_TP,
     ACTION_HOLD,
 }
 
@@ -253,6 +259,13 @@ def _normalize_action(value: Any) -> str:
     return ACTION_ALIASES.get(raw, raw)
 
 
+def _policy_sl_cap_fraction() -> float:
+    try:
+        return max(0.01, min(0.20, float(policy_get("sl_roi_max", MAX_DYNAMIC_SL_ROI))))
+    except (TypeError, ValueError):
+        return MAX_DYNAMIC_SL_ROI
+
+
 def clamp_target_sl_roi(value: Any) -> float:
     """Clamp a signed SL ROI fraction inside the 7.5% hard cap.
 
@@ -262,18 +275,19 @@ def clamp_target_sl_roi(value: Any) -> float:
     number = _f(value, 0.0)
     if abs(number) > 1.0:  # tolerate callers sending percent (e.g. 10.0)
         number = number / 100.0
-    number = max(-MAX_DYNAMIC_SL_ROI, min(MAX_DYNAMIC_SL_ROI, number))
+    cap = _policy_sl_cap_fraction()
+    number = max(-cap, min(cap, number))
     return round(number, 6)
 
 
 def _signed_percent(action: str, target_fraction: float | None) -> float | None:
     """Translate a canonical action + magnitude into a signed ROI percentage."""
-    if action in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_HOLD, ACTION_NONE}:
+    if action in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_HOLD, ACTION_NONE}:
         return None
     if target_fraction is None:
         return None
     magnitude = abs(float(target_fraction)) * 100.0
-    magnitude = min(magnitude, MAX_DYNAMIC_SL_ROI * 100.0)
+    magnitude = min(magnitude, _policy_sl_cap_fraction() * 100.0)
     if action in {ACTION_WIDEN_SL, ACTION_RESTORE_SL, ACTION_ATTACH_MISSING_SL}:
         return -round(magnitude, 4)
     return round(magnitude, 4)
@@ -297,7 +311,7 @@ def _default_target_fraction(action: str, state: GuardianState) -> float | None:
     if action == ACTION_TIGHTEN_BREAKEVEN:
         return 0.005
     if action == ACTION_RATCHET_PROFIT:
-        return 0.05 if roi >= 10.0 else 0.03
+        return 0.005
     return None
 
 
@@ -316,7 +330,7 @@ def _resolved_target(action: str, state: GuardianState) -> float | None:
 def _badge_for(action: str, state: GuardianState) -> str:
     roi = _f(state.get("unrealized_roi"))
     if action == ACTION_ATTACH_MISSING_SL:
-        return "🛡️ Protected | Native SL 6.5% + TP1/TP2 attached"
+        return "🛡️ Protected | Native SL + single 100% TP1 attached"
     if action == ACTION_WIDEN_SL:
         target = _resolved_target(action, state) or INITIAL_SL_ROI_FRACTION
         return f"🛡️ Anti-Hunt Active | SL 6.5%→{abs(target) * 100:.0f}% ROI"
@@ -325,10 +339,11 @@ def _badge_for(action: str, state: GuardianState) -> str:
     if action == ACTION_TIGHTEN_BREAKEVEN:
         return "⚠️ Regime Flip | Profit locked at breakeven+fees"
     if action == ACTION_RATCHET_PROFIT:
-        target = _resolved_target(action, state) or 0.03
-        return f"🔒 Profit Lock | SL +{abs(target) * 100:.0f}% ROI"
+        return "🔒 Breakeven Lock | SL +0.5% ROI"
     if action == ACTION_REGIME_FLIP_EXIT:
         return f"🚨 Regime Flip Hard Exit | Closing at {roi:+.2f}% ROI"
+    if action == ACTION_PROFIT_TAKE_NO_TP:
+        return f"💰 Profit Take Fallback | No TP attached at {roi:+.2f}% ROI"
     if action == ACTION_EXIT:
         return f"🚨 AI Exit | Bounce failed at {roi:+.2f}% ROI"
     if action == ACTION_HOLD:
@@ -468,7 +483,7 @@ def deterministic_ai_fallback(state: GuardianState) -> dict[str, Any]:
             "regime_flipped": False,
         }
 
-    if roi <= -(MAX_DYNAMIC_SL_ROI * 100.0):
+    if roi <= -(_policy_sl_cap_fraction() * 100.0):
         return {
             "action": ACTION_EXIT,
             "target_sl_roi": None,
@@ -766,7 +781,7 @@ def create_guardian_graph(
         flip_15m_reason = str(state.get("flip_15m_reason") or flip_reason)
 
         # 1. Hard risk cut: never let a LIVE position bleed past the 7.5% cap.
-        if roi <= -(MAX_DYNAMIC_SL_ROI * 100.0):
+        if roi <= -(_policy_sl_cap_fraction() * 100.0):
             action = ACTION_EXIT
             return {
                 "zone": "HARD_RISK_CUT",
@@ -781,6 +796,25 @@ def create_guardian_graph(
                 ),
                 "regime_flip_confirmed": flip,
                 "badge": f"🚨 Hard Risk Cut | {roi:+.2f}% ROI",
+            }
+
+        # 1b. Profitable position with no exchange-side TP at all: take profit
+        # now rather than letting a winner retrace all the way to breakeven.
+        if roi >= 3.5 and tp_count < 1:
+            action = ACTION_PROFIT_TAKE_NO_TP
+            return {
+                "zone": "PROFIT_TAKE_NO_TP",
+                "route": "execute",
+                "needs_ai": False,
+                "action": action,
+                "target_sl_roi": None,
+                "confidence": 1.0,
+                "reasoning": (
+                    f"ROI {roi:+.2f}% is profitable but no exchange-side TP1 "
+                    "is attached; taking profit via reduce-only market close"
+                ),
+                "regime_flip_confirmed": flip,
+                "badge": f"💰 Profit Take Fallback | No TP | {roi:+.2f}% ROI",
             }
 
         # 2. Confirmed 5m/15m structural reversal against a losing position.
@@ -863,26 +897,27 @@ def create_guardian_graph(
                 "confidence": 1.0,
                 "reasoning": (
                     f"naked live position (SL={current_sl:.8g}, TPs={tp_count}); "
-                    "attaching native 6.5% ROI SL + TP1/TP2 immediately"
+                    "attaching native SL + single 100% TP1 immediately"
                 ),
                 "regime_flip_confirmed": flip,
                 "badge": _badge_for(action, {**state, "target_sl_roi": INITIAL_SL_ROI_FRACTION}),
             }
 
-        # 2. Profit lock zone: winner can never round-trip into a loss.
+        # 2. Breakeven lock: once ROI >= +6%, move SL to +0.5% ROI. No
+        # premature anti-hunt widening or chase-ratcheting.
         if roi >= PROFIT_LOCK_TRIGGER_ROI:
             action = ACTION_RATCHET_PROFIT
-            target = _default_target_fraction(action, state)
+            target = 0.005
             return {
-                "zone": "PROFIT_LOCK",
+                "zone": "BREAKEVEN_LOCK",
                 "route": "execute",
                 "needs_ai": False,
                 "action": action,
                 "target_sl_roi": target,
                 "confidence": 0.95,
                 "reasoning": (
-                    f"ROI {roi:+.2f}% >= +{PROFIT_LOCK_TRIGGER_ROI:.0f}%; "
-                    f"ratcheting SL into profit at +{abs(target or 0.03) * 100:.0f}% ROI"
+                    f"ROI {roi:+.2f}% >= +{PROFIT_LOCK_TRIGGER_ROI:.0f}%; moving "
+                    "SL to breakeven +0.5% ROI (ATR stop otherwise fixed)"
                 ),
                 "regime_flip_confirmed": flip,
                 "badge": _badge_for(action, {**state, "target_sl_roi": target}),
@@ -892,7 +927,7 @@ def create_guardian_graph(
         current_sl_roi = state.get("current_sl_roi")
         if (
             current_sl_roi is not None
-            and float(current_sl_roi) < -(MAX_DYNAMIC_SL_ROI * 100.0) - 0.01
+            and float(current_sl_roi) < -(_policy_sl_cap_fraction() * 100.0) - 0.01
         ):
             action = ACTION_RESTORE_SL
             target = INITIAL_SL_ROI_FRACTION if roi > -6.0 else MAX_DYNAMIC_SL_ROI
@@ -937,17 +972,22 @@ def create_guardian_graph(
                 "badge": _badge_for(action, {**state, "target_sl_roi": target}),
             }
 
-        # 4. Danger / stop-hunt / regime-flip -> LangGraph AI brain.
-        if roi <= DANGER_AI_ROI or flip:
-            reasons = [r for r in (hunt_reason, flip_reason) if r]
+        # 4. Danger without a confirmed flip: keep the fixed ATR stop. No
+        # anti-hunt widening / stop chasing.
+        if roi <= DANGER_AI_ROI:
             return {
-                "zone": "DANGER",
-                "route": "ai",
-                "needs_ai": True,
-                "reasoning": "; ".join(reasons)
-                or f"ROI {roi:+.2f}% inside danger zone",
-                "regime_flip_confirmed": flip,
-                "badge": "⚠️ Danger Zone | LangGraph AI evaluating",
+                "zone": "DANGER_HOLD",
+                "route": "end",
+                "needs_ai": False,
+                "action": ACTION_HOLD,
+                "target_sl_roi": None,
+                "confidence": 0.8,
+                "reasoning": (
+                    f"ROI {roi:+.2f}% in danger zone; ATR-calibrated stop held "
+                    "fixed until +6% breakeven or confirmed 15m flip"
+                ),
+                "regime_flip_confirmed": False,
+                "badge": "🛡️ Danger Hold | ATR SL fixed",
             }
 
         # 5. Healthy envelope.
@@ -1126,7 +1166,7 @@ Respond with EXACT JSON only:
 
         new_sl_price: float | None = None
         computed_sl_price: float | None = None
-        if action not in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT} and signed_pct is not None:
+        if action not in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP} and signed_pct is not None:
             computed_sl_price = safe_sl_price(
                 entry_price=pos.entry_price,
                 side=pos.side,
@@ -1207,7 +1247,7 @@ Respond with EXACT JSON only:
             # ROI.  If an adapter returns one anyway, report the capped plan
             # instead of advertising an out-of-envelope stop.
             if (
-                new_sl_roi < -(MAX_DYNAMIC_SL_ROI * 100.0) - 0.05
+                new_sl_roi < -(_policy_sl_cap_fraction() * 100.0) - 0.05
                 and computed_sl_price is not None
             ):
                 new_sl_price = computed_sl_price
@@ -1241,6 +1281,8 @@ Respond with EXACT JSON only:
             "skipped": skipped,
             "status": "PROFIT_LOCK"
             if action == ACTION_RATCHET_PROFIT
+            else "PROFIT_LOCK"
+            if action == ACTION_PROFIT_TAKE_NO_TP
             else "REGIME_FLIP"
             if action in {ACTION_TIGHTEN_BREAKEVEN, ACTION_EXIT, ACTION_REGIME_FLIP_EXIT}
             else "ANTI_HUNT"

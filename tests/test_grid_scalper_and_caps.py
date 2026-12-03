@@ -29,13 +29,13 @@ def test_notional_and_margin_uniform_band():
     # Live-calibrated envelope: $25 min notional / $5 min margin at 5x.
     assert MIN_NOTIONAL_USDT == 25.0
     assert MIN_MARGIN_USDT == 5.0
-    assert clamp_trade_notional(18_960.0) == 35.0
-    assert clamp_trade_notional(30.0) == 30.0
+    assert clamp_trade_notional(18_960.0) == 30.0
+    assert clamp_trade_notional(28.0) == 28.0
     assert clamp_trade_notional(10.0) == 25.0
-    assert clamp_trade_notional(30.0) == 30.0
+    assert clamp_trade_notional(28.0) == 28.0
     assert clamp_trade_margin(0.50) == 5.0
-    assert clamp_trade_margin(3_792.0) == 7.0
-    assert clamp_trade_margin(6.0) == 6.0
+    assert clamp_trade_margin(3_792.0) == 6.0
+    assert clamp_trade_margin(5.5) == 5.5
 
 
 def test_range_grid_uses_atr_step_no_notional_cap():
