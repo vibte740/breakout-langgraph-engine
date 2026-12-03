@@ -1,6 +1,6 @@
 # Breakout LangGraph Engine
 
-Production-ready, low-latency hybrid cryptocurrency breakout trading engine using LangGraph, CCXT (Async), Pydantic, and OpenRouter.
+Production-ready, low-latency hybrid cryptocurrency breakout trading engine using LangGraph, CCXT (Async), Pydantic, and the official DeepSeek API.
 
 ## Architecture
 
@@ -15,7 +15,7 @@ Production-ready, low-latency hybrid cryptocurrency breakout trading engine usin
 │                    CONTINUOUS MONITOR LOOP (30s)                 │
 │  ┌─────────────┐  ┌──────────────┐  ┌──────────────┐            │
 │  │ FETCH DATA  │─▶│ EVAL BREAKOUT│─▶│ AI GATEKEEPER│            │
-│  │ (CCXT Async)│  │ (Deterministic)│ │ (OpenRouter) │            │
+│  │ (CCXT Async)│  │ (Deterministic)│ │  (DeepSeek)  │            │
 │  └─────────────┘  └──────────────┘  └──────┬───────┘            │
 │                                             │                    │
 │                          ┌──────────────────┴──────────────────┐ │
@@ -39,7 +39,7 @@ Production-ready, low-latency hybrid cryptocurrency breakout trading engine usin
 |-------|------------|----------------|---------|
 | **Data** | CCXT Async | Market data, OHLCV, orderbook | ~50-100ms |
 | **Detection** | Pure Python/NumPy | Donchian breakout, ATR SL/TP, volume filter | ~1-5ms |
-| **Gatekeeper** | OpenRouter (Claude-3.5-Sonnet) | Fakeout filtering, context analysis | ~500-2000ms |
+| **Gatekeeper** | DeepSeek (`deepseek-chat`) | Fakeout filtering, context analysis | ~500-2000ms |
 | **Execution** | httpx Async | Webhook delivery with retry | ~100-300ms |
 
 **Key Principle**: Deterministic math runs on every candle (zero LLM cost). AI Gatekeeper only invoked on *confirmed* mathematical breakouts — acts as high-speed filter, not primary signal generator.
@@ -75,7 +75,7 @@ cp .env.example .env
 ```
 
 Required settings:
-- `OPENROUTER_API_KEY` - Get from https://openrouter.ai
+- `DEEPSEEK_API_KEY` - Get from https://platform.deepseek.com
 - `WEBHOOK_URL` - Your external trading bot webhook endpoint
 - `EXCHANGE_API_KEY` / `EXCHANGE_API_SECRET` - Bybit/Binance API credentials
 
@@ -108,7 +108,9 @@ All settings via `.env` (see `.env.example`):
 |----------|---------|-------------|
 | `EXCHANGE_ID` | `bybit` | CCXT exchange (bybit, binance, okx, etc.) |
 | `EXCHANGE_MARKET_TYPE` | `swap` | `spot` or `swap` (perpetual) |
-| `OPENROUTER_MODEL` | `anthropic/claude-3.5-sonnet` | LLM for gatekeeper |
+| `DEEPSEEK_API_BASE` | `https://api.deepseek.com` | DeepSeek OpenAI-compatible API base |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | LLM for gatekeeper (or `deepseek-reasoner`) |
+| `DEEPSEEK_TIMEOUT` | `15.0` | LLM request timeout (seconds) |
 | `RISK_PER_TRADE_PCT` | `1.0` | % of equity per trade |
 | `ATR_MULTIPLIER_SL` | `1.5` | Stop loss = entry - ATR × mult |
 | `ATR_MULTIPLIER_TP` | `3.0` | Take profit = entry + ATR × mult |

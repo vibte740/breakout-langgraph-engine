@@ -275,7 +275,7 @@ async def run_scan(send_startup_msg: bool = False):
             f"• Exchanges (Demo): `{ex_summary}`\n"
             f"• Trade DB (`trade.db`): `connected ({len(symbols)} whitelist symbols)`\n"
             f"• Scanner DB (`momentum.db`): `{scanner_db_status}`\n"
-            f"• 9Router Model: `{settings.openrouter_model}`"
+            f"• AI Gatekeeper Model: `{settings.deepseek_model}`"
         )
         sent = await send_telegram(startup_text)
         log.info(f"Startup Telegram confirmation sent={sent}")

@@ -78,7 +78,7 @@ class EngineRunner:
         logging.info("Starting Breakout LangGraph Engine")
         logging.info(f"Settings: exchange={get_settings().exchange_id}, "
                      f"market={get_settings().exchange_market_type}, "
-                     f"model={get_settings().openrouter_model}, "
+                     f"model={get_settings().deepseek_model}, "
                      f"tick_interval={get_settings().tick_trigger_interval_seconds}s")
 
         # Liveness heartbeat & recovery notification on restart
@@ -238,8 +238,8 @@ async def main() -> int:
     # Validate required settings
     settings = get_settings()
     missing = []
-    if not settings.openrouter_api_key:
-        missing.append("OPENROUTER_API_KEY")
+    if not settings.deepseek_api_key:
+        missing.append("DEEPSEEK_API_KEY")
     if not settings.webhook_url:
         missing.append("WEBHOOK_URL")
     if not settings.has_any_exchange_credentials():

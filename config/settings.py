@@ -50,18 +50,21 @@ class Settings(BaseSettings):
         default="swap", description="Market type: spot or swap (perpetual)"
     )
 
-    # OpenRouter Configuration
-    openrouter_api_key: str = Field(
-        default="",
-        description="OpenRouter API key (falls back to HERMES_CUSTOM_*_API_KEY)"
+    # DeepSeek AI Gatekeeper (official OpenAI-compatible API)
+    deepseek_api_key: str = Field(
+        default="", description="Official DeepSeek API key (DEEPSEEK_API_KEY)"
     )
-    openrouter_base_url: str = Field(
-        default="https://openrouter.ai/api/v1", description="OpenRouter base URL"
+    deepseek_api_base: str = Field(
+        default="https://api.deepseek.com",
+        description="DeepSeek OpenAI-compatible API base (OPENAI_API_BASE also supported)",
     )
-    openrouter_model: str = Field(
-        default="anthropic/claude-3.5-sonnet", description="Model for AI gatekeeper"
+    deepseek_model: str = Field(
+        default="deepseek-chat",
+        description="DeepSeek model: deepseek-chat or optional deepseek-reasoner",
     )
-    openrouter_timeout: float = Field(default=5.0, description="LLM request timeout (seconds)")
+    deepseek_timeout: float = Field(
+        default=15.0, description="DeepSeek request timeout (seconds)"
+    )
 
     # Webhook Configuration
     webhook_url: str = Field(default="", description="External trading bot webhook URL")
@@ -261,19 +264,26 @@ class Settings(BaseSettings):
     scanner_db_path: str = Field(default="/scanner_data/momentum.db")
 
     @model_validator(mode="after")
-    def resolve_openrouter_key(self) -> "Settings":
-        """Fall back to Hermes 9router API keys if OpenRouter key not set."""
-        if not self.openrouter_api_key:
-            # Try Hermes 9router environment variables in priority order
-            for env_var in [
-                "HERMES_CUSTOM_185_176_254_221_20128_API_KEY",
-                "HERMES_CUSTOM_127_0_0_1_20129_API_KEY",
-                "HERMES_CUSTOM_127_0_0_1_20128_API_KEY",
-            ]:
-                value = os.getenv(env_var)
-                if value and value != "***":
-                    self.openrouter_api_key = value
-                    break
+    def resolve_deepseek_config(self) -> "Settings":
+        """Resolve the official DeepSeek endpoint/key and standard aliases.
+
+        Accepts either DEEPSEEK_API_KEY or OPENAI_API_KEY, and either
+        DEEPSEEK_API_BASE or OPENAI_API_BASE. DEEPSEEK_* wins when both are set.
+        """
+        if not self.deepseek_api_key:
+            self.deepseek_api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+
+        if "deepseek_api_base" not in self.model_fields_set:
+            openai_base = (os.getenv("OPENAI_API_BASE") or "").strip()
+            if openai_base:
+                self.deepseek_api_base = openai_base
+
+        self.deepseek_api_base = (
+            self.deepseek_api_base or "https://api.deepseek.com"
+        ).strip().rstrip("/")
+        self.deepseek_model = (self.deepseek_model or "deepseek-chat").strip()
+        if self.deepseek_timeout <= 0:
+            self.deepseek_timeout = 15.0
         return self
 
     @model_validator(mode="after")

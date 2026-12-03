@@ -1,6 +1,5 @@
 """LangGraph nodes for the breakout trading workflow."""
 import asyncio
-import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -10,6 +9,7 @@ import pandas as pd
 from langchain_openai import ChatOpenAI
 from langgraph.types import Command
 from loguru import logger as gate_logger
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from config.settings import get_settings
 from models.state import (
@@ -22,6 +22,12 @@ from models.state import (
     create_initial_state,
     update_symbol_state,
     update_bulk_state,
+)
+from services.llm_service import (
+    clamp_confidence,
+    extract_json_object,
+    format_llm_error,
+    normalize_action,
 )
 from services.market_service import MarketService, get_market_service
 from services.roi_levels import compute_roi_levels, validate_roi_levels
@@ -375,7 +381,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
 
 # --- Node: AI Gatekeeper ---
 async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
-    """AI Gatekeeper: filter fakeouts using LLM via OpenRouter."""
+    """AI Gatekeeper: filter fakeouts via the official DeepSeek API."""
     settings = get_settings()
     symbols = state["symbols"]
     market_data_dict = state["market_data"]
@@ -393,14 +399,16 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
     
     logger.info(f"AI Gatekeeper evaluating {len(candidates)} confirmed breakouts")
     
-    # Initialize LLM
+    # Official DeepSeek API (OpenAI-compatible). No 9Router hop: the node
+    # talks directly to DEEPSEEK_API_BASE with DEEPSEEK_API_KEY/MODEL.
     llm = ChatOpenAI(
-        api_key=settings.openrouter_api_key,
-        base_url=settings.openrouter_base_url,
-        model=settings.openrouter_model,
+        api_key=settings.deepseek_api_key,
+        base_url=settings.deepseek_api_base,
+        model=settings.deepseek_model,
         temperature=0.0,
         max_tokens=500,
-        timeout=settings.openrouter_timeout,
+        timeout=settings.deepseek_timeout,
+        max_retries=0,
     )
     
     ai_decisions = {}
@@ -444,45 +452,64 @@ TASK: Decide if this is a tradeable 5m momentum impulse RIGHT NOW. Approve when:
 Reject only for a clear fakeout/liquidity trap or severe RSI exhaustion (>80 long / <20 short).
 Default to approve on aligned high-momentum 5m breakouts; do not demand a longer-timeframe trend.
 
-RESPOND WITH EXACT JSON:
-{{"action": "approve|reject|defer", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
+RESPOND WITH EXACT JSON (no markdown, no prose):
+{{"action": "APPROVE" | "REJECT", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
+
+        def _fallback(reason: str, risk_factor: str, confidence: float = 0.50) -> AIGatekeeperDecision:
+            return AIGatekeeperDecision(
+                symbol=symbol,
+                action="approve",
+                confidence=confidence,
+                reasoning=reason,
+                risk_factors=[risk_factor],
+                market_context=(
+                    f"trend={structure['trend']}, momentum={structure['momentum']}, "
+                    f"ADX={market_data.adx:.1f}"
+                ),
+            )
 
         try:
             response = await llm.ainvoke(prompt)
-            content = (response.content or "").strip()
+            raw_content = response.content
+            if isinstance(raw_content, list):
+                content = "".join(
+                    part.get("text", "") if isinstance(part, dict) else str(part)
+                    for part in raw_content
+                )
+            else:
+                content = str(raw_content or "")
+            content = content.strip()
 
-            # Tolerate markdown fences / preamble around the JSON object so a
-            # chatty model does not block an otherwise valid 5m scalp.
-            if content.startswith("```"):
-                content = content.strip("`")
-                if content.lower().startswith("json"):
-                    content = content[4:].strip()
-            start = content.find("{")
-            end = content.rfind("}")
-            if start >= 0 and end > start:
-                content = content[start:end + 1]
-
-            try:
-                decision_data = json.loads(content)
-            except json.JSONDecodeError:
+            # DeepSeek may echo markdown fences or a short preamble; extract the
+            # JSON object so a chatty response does not block a valid 5m scalp.
+            decision_data = extract_json_object(content)
+            if decision_data is None:
                 # Deterministic breakout + volume + RR gates already passed.
                 # Fall back to approval rather than silently rejecting.
                 logger.warning(
                     f"AI Gatekeeper non-JSON response for {symbol}: {content[:200]!r}"
                 )
                 decision_data = {
-                    "action": "approve",
+                    "action": "APPROVE",
                     "confidence": 0.55,
                     "reasoning": "deterministic gates passed; LLM response unparseable fallback",
                     "risk_factors": ["llm_parse_fallback"],
                 }
-            
+
+            raw_risk = decision_data.get("risk_factors") or []
+            if isinstance(raw_risk, str):
+                risk_factors = [raw_risk]
+            elif isinstance(raw_risk, list):
+                risk_factors = [str(item) for item in raw_risk]
+            else:
+                risk_factors = [str(raw_risk)]
+
             decision = AIGatekeeperDecision(
                 symbol=symbol,
-                action=decision_data.get("action", "reject"),
-                confidence=float(decision_data.get("confidence", 0.0)),
-                reasoning=decision_data.get("reasoning", ""),
-                risk_factors=decision_data.get("risk_factors", []),
+                action=normalize_action(decision_data.get("action")),
+                confidence=clamp_confidence(decision_data.get("confidence", 0.0)),
+                reasoning=str(decision_data.get("reasoning", "") or ""),
+                risk_factors=risk_factors,
                 market_context=f"trend={structure['trend']}, momentum={structure['momentum']}, ADX={market_data.adx:.1f}",
             )
 
@@ -498,18 +525,52 @@ RESPOND WITH EXACT JSON:
                 f"(confidence={decision.confidence:.2f}) - {decision.reasoning}"
             )
             return symbol, decision
-            
-        except Exception as e:
-            # Do not let an LLM/network outage block a valid deterministic scalp.
-            logger.warning(
-                f"AI Gatekeeper error for {symbol}: {e}; falling back to deterministic approval"
+
+        except APITimeoutError as exc:
+            detail = format_llm_error(exc)
+            logger.error(
+                f"AI Gatekeeper DeepSeek timeout for {symbol} "
+                f"after {settings.deepseek_timeout:.0f}s: {detail}"
             )
-            return symbol, AIGatekeeperDecision(
-                symbol=symbol,
-                action="approve",
-                confidence=0.50,
-                reasoning=f"AI unavailable fallback (deterministic gates passed): {str(e)}",
-                risk_factors=["ai_fallback_approve"],
+            return symbol, _fallback(
+                f"AI unavailable fallback (DeepSeek timeout after {settings.deepseek_timeout:.0f}s); "
+                "deterministic gates passed",
+                "deepseek_timeout_fallback",
+            )
+
+        except APIStatusError as exc:
+            # Transient 5xx / 429 / auth errors: log the exact status and body
+            # instead of letting an unhandled LLM call freeze the tick loop.
+            status = getattr(exc, "status_code", "unknown")
+            detail = format_llm_error(exc)
+            logger.error(
+                f"AI Gatekeeper DeepSeek HTTP {status} for {symbol}: {detail}"
+            )
+            return symbol, _fallback(
+                f"AI unavailable fallback (DeepSeek HTTP {status}); deterministic gates passed",
+                "deepseek_http_fallback",
+            )
+
+        except APIConnectionError as exc:
+            detail = format_llm_error(exc)
+            logger.error(
+                f"AI Gatekeeper DeepSeek connection error for {symbol}: {detail}"
+            )
+            return symbol, _fallback(
+                "AI unavailable fallback (DeepSeek connection error); deterministic gates passed",
+                "deepseek_connection_fallback",
+            )
+
+        except Exception as exc:
+            # Do not let an LLM/network outage block a valid deterministic scalp.
+            detail = format_llm_error(exc)
+            logger.warning(
+                f"AI Gatekeeper DeepSeek error for {symbol}: {detail}; "
+                "falling back to deterministic approval"
+            )
+            return symbol, _fallback(
+                f"AI unavailable fallback (deterministic gates passed): {exc}",
+                "ai_fallback_approve",
             )
 
     async def _bounded(symbol: str, signal: Any) -> tuple[str, AIGatekeeperDecision | None]:

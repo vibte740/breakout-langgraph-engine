@@ -8,7 +8,7 @@
 **Product Name:** Breakout LangGraph Engine  
 **Version:** 1.0.0  
 **Type:** Low-latency, event-driven cryptocurrency breakout trading orchestration engine  
-**Architecture:** Hybrid Deterministic (Python) + AI Gatekeeper (LLM via OpenRouter/9router)  
+**Architecture:** Hybrid Deterministic (Python) + AI Gatekeeper (official DeepSeek API)
 **Target Users:** Quantitative traders, algorithmic trading teams, hedge funds  
 **Deployment:** Docker container (production), local venv (development)
 
@@ -74,16 +74,16 @@ For each symbol in universe:
 - TP = Entry ± (ATR × 3.0)
 - Position Size = (Equity × Risk%) / |Entry - SL|
 
-### 4.4 AI Gatekeeper (OpenRouter / 9router)
+### 4.4 AI Gatekeeper (Official DeepSeek API)
 **Trigger:** ONLY on mathematically confirmed breakouts  
-**Model:** Configurable (default: `anthropic/claude-3.5-sonnet`)  
-**Timeout:** 5s (configurable)  
+**Model:** Configurable (default: `deepseek-chat`; optional `deepseek-reasoner`)
+**Timeout:** 15s (configurable)
 **Prompt Context:** Symbol, direction, entry, breakout strength (ATR multiples), volume ratio, ATR%, SL/TP, R:R, trend, momentum, RSI, ADX, EMA alignment
 
 **Decision Schema:**
 ```json
 {
-  "action": "approve|reject|defer",
+  "action": "APPROVE|REJECT",
   "confidence": 0.0-1.0,
   "reasoning": "brief",
   "risk_factors": ["rsi_overbought", "near_resistance", "counter_trend"]
@@ -137,9 +137,9 @@ For each symbol in universe:
 |----------|---------|-------------|
 | `EXCHANGE_ID` | `bybit` | CCXT exchange |
 | `EXCHANGE_MARKET_TYPE` | `swap` | `spot` or `swap` |
-| `OPENROUTER_API_KEY` | *from Hermes 9router* | LLM API key |
-| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | LLM endpoint |
-| `OPENROUTER_MODEL` | `anthropic/claude-3.5-sonnet` | Model for gatekeeper |
+| `DEEPSEEK_API_KEY` | *required* | Official DeepSeek API key |
+| `DEEPSEEK_API_BASE` | `https://api.deepseek.com` | DeepSeek OpenAI-compatible endpoint |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | Model for gatekeeper (`deepseek-reasoner` optional) |
 | `WEBHOOK_URL` | *required* | Trading bot webhook |
 | `WEBHOOK_SECRET` | *required* | HMAC secret |
 | `RISK_PER_TRADE_PCT` | `1.0` | % equity per trade |
@@ -152,7 +152,7 @@ For each symbol in universe:
 | `MONITOR_INTERVAL_SECONDS` | `30` | Monitor loop interval |
 | `CHECKPOINT_DB` | `breakout_checkpoints.sqlite` | Persistence file |
 
-**Hermes 9router Fallback:** Auto-resolves `OPENROUTER_API_KEY` from `HERMES_CUSTOM_*_API_KEY` env vars.
+**DeepSeek aliases:** `OPENAI_API_KEY` / `OPENAI_API_BASE` are also accepted; `DEEPSEEK_*` wins when both are set.
 
 ---
 
@@ -215,7 +215,7 @@ services:
 │                  CONTINUOUS MONITOR LOOP (30s)                       │
 │  ┌─────────────┐  ┌──────────────┐  ┌──────────────┐                │
 │  │ FETCH DATA  │─▶│ EVAL BREAKOUT│─▶│ AI GATEKEEPER│                │
-│  │ (CCXT Async)│  │ (Determinist)│  │ (OpenRouter) │                │
+│  │ (CCXT Async)│  │ (Determinist)│  │ (DeepSeek)  │                │
 │  └─────────────┘  └──────────────┘  └──────┬───────┘                │
 │                                            │                          │
 │                          ┌─────────────────┴─────────────────┐      │
@@ -241,7 +241,7 @@ services:
 ```
 breakout_langgraph_engine/
 ├── main.py                      # Entry point: scan / monitor / test
-├── config/settings.py           # Pydantic BaseSettings + Hermes 9router fallback
+├── config/settings.py           # Pydantic BaseSettings + DeepSeek endpoint/key aliases
 ├── models/state.py              # TypedDict + Pydantic (CoinMonitorState, TradeDecision, etc.)
 ├── services/
 │   ├── market_service.py        # CCXT async wrapper (singleton)
@@ -300,7 +300,7 @@ breakout_langgraph_engine/
 | Webhook delivery failure | Medium | High | Exponential backoff retry (3x), dead-letter logging |
 | State corruption | Low | Critical | SQLite WAL mode, atomic checkpoint writes |
 | Market data gaps | Medium | Medium | Skip symbol on empty OHLCV, log warning |
-| 9router key rotation | Low | Medium | Multi-key fallback chain in settings validator |
+| DeepSeek API outage | Low | Medium | 15s timeout, exact status/body logging, deterministic fallback approval |
 
 ---
 
@@ -329,18 +329,20 @@ breakout_langgraph_engine/
 
 ---
 
-## 15. Appendix: Hermes 9router Integration
+## 15. Appendix: Official DeepSeek API Integration
 
-The engine automatically resolves OpenRouter API key from Hermes 9router environment variables:
+The AI Gatekeeper calls the official DeepSeek API directly through the OpenAI-compatible `ChatOpenAI` client:
 
 ```python
-# Priority order in settings validator:
-1. HERMES_CUSTOM_185_176_254_221_20128_API_KEY
-2. HERMES_CUSTOM_127_0_0_1_20129_API_KEY
-3. HERMES_CUSTOM_127_0_0_1_20128_API_KEY
+ChatOpenAI(
+    api_key=settings.deepseek_api_key,
+    base_url="https://api.deepseek.com",
+    model="deepseek-chat",  # or deepseek-reasoner
+    timeout=15.0,
+)
 ```
 
-No manual API key entry needed when running inside Hermes ecosystem.
+`DEEPSEEK_API_KEY` is required. `DEEPSEEK_API_BASE` and `DEEPSEEK_MODEL` are optional overrides, and the standard `OPENAI_API_KEY` / `OPENAI_API_BASE` aliases are also accepted. Keys are stored only in `.env` (gitignored).
 
 ---
 

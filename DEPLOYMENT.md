@@ -1,7 +1,7 @@
 # Breakout LangGraph Engine — Deployment, Fixes & Architecture
 
 ## Overview
-This document summarizes the root-cause fixes, multi-exchange demo integration, 9Router LLM configuration, database connectivity, and verification results for `breakout-engine` and `supertrend-scanner`.
+This document summarizes the root-cause fixes, multi-exchange demo integration, DeepSeek LLM configuration, database connectivity, and verification results for `breakout-engine` and `supertrend-scanner`.
 
 ---
 
@@ -28,9 +28,9 @@ Both `breakout-engine` (`services/market_service.py`) and `supertrend-scanner` (
 
 ---
 
-## 3. 9Router LLM & Webhook Configuration
+## 3. DeepSeek LLM & Webhook Configuration
 
-- **AI Gatekeeper LLM**: Configured via `OPENROUTER_BASE_URL=http://185.176.254.221:20128/v1` and `OPENROUTER_MODEL=coding` (API key stored in `.env`, excluded from git).
+- **AI Gatekeeper LLM**: Configured via `DEEPSEEK_API_BASE=https://api.deepseek.com`, `DEEPSEEK_MODEL=deepseek-chat`, and `DEEPSEEK_API_KEY` (stored in `.env`, excluded from git). Requests use a 15s timeout with exact HTTP status/body error logging and deterministic fallback approval.
 - **Webhook Target**: Configured via `WEBHOOK_URL=https://185-176-254-221.sslip.io/webhook/all`.
 
 ---
