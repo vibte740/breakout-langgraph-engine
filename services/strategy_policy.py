@@ -125,10 +125,54 @@ def save_policy(policy: dict[str, Any]) -> Path:
     return path
 
 
+def effective_allowed_sides(
+    policy: dict[str, Any] | None = None,
+    *,
+    open_positions: int | None = None,
+) -> list[str]:
+    """Resolve entry sides, escaping a flat-state single-side deadlock.
+
+    ``CAPITAL_PROTECTION_STANDBY`` may legitimately restrict LIVE to one side,
+    but when the portfolio is flat and that sole side is circuit-breaker
+    blocked, a single-sided lock means the engine can never evaluate any setup.
+    If ``flat_state_bidirectional`` is explicitly enabled in the policy (and
+    the mandatory 15m/1h EMA+VWAP alignment remains on), expose the opposite
+    side for evaluation too.  The circuit breaker, anti-pump structure gate and
+    RAG veto still decide whether either side actually executes.
+    """
+    p = policy if policy is not None else load_policy()
+    sides = [str(x).strip().upper() for x in (p.get("allowed_sides") or ["LONG", "SHORT"])]
+    sides = [s for s in sides if s in {"LONG", "SHORT"}] or ["LONG", "SHORT"]
+    if (
+        open_positions == 0
+        and bool(p.get("flat_state_bidirectional", False))
+        and len(set(sides)) == 1
+        and bool(p.get("require_htf_ema_vwap_alignment", True))
+    ):
+        other = "SHORT" if sides[0] == "LONG" else "LONG"
+        if other not in sides:
+            sides.append(other)
+    return sides
+
+
+def side_allowed(
+    side: str,
+    policy: dict[str, Any] | None = None,
+    *,
+    open_positions: int | None = None,
+) -> bool:
+    """True when ``side`` may be evaluated under the effective policy."""
+    return str(side or "").strip().upper() in set(
+        effective_allowed_sides(policy, open_positions=open_positions)
+    )
+
+
 __all__ = [
     "DEFAULT_POLICY",
+    "effective_allowed_sides",
     "load_policy",
     "policy_get",
     "resolve_policy_path",
     "save_policy",
+    "side_allowed",
 ]

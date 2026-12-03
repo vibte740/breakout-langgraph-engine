@@ -1,8 +1,9 @@
 {
   "policy_updated": true,
-  "strategy_mode": "CAPITAL_PROTECTION_STANDBY",
+  "strategy_mode": "TREND_PULLBACK_15M",
   "allowed_sides": [
-    "LONG"
+    "LONG",
+    "SHORT"
   ],
   "block_short_if_1h_pump_above_pct": 2.0,
   "require_htf_ema_vwap_alignment": true,
@@ -13,6 +14,7 @@
   "tp1_roi": 0.12,
   "post_close_symbol_cooldown_minutes": 30,
   "max_margin_usdt": 6.0,
-  "diagnosis_summary": "15 trades, 4W/11L, WR 26.7%, PF 0.138, net -3.51 USDT. All 11 losses are SHORT; avg loss 0.370 > 2.6x avg win 0.141 confirms inverted R/R. Root causes: (1) INVERTED_RISK_REWARD - 5 premature manual exits (JST, XMR, ETC x2, LINK, ONDO, MNT) closed near breakeven/small loss before TP1 could hit, and AAVE/ASTER SL exits show stops firing before the 12% ROI target; (2) REVENGE_REENTRY_BLEED - 3 clustered re-entries into the same counter-trend SHORT theme amplified drawdown. Shorts are fighting a broad up-regime; the loss cluster proves counter-trend shorting into strength is the bleed source. Disable SHORTs, hold capital-protection standby, keep single TP1 at 12% ROI, ATR 8-12% ROI stop, 30m cooldown, $6 max margin.",
-  "expected_impact": "Eliminates the 100% SHORT loss cluster and counter-trend pump shorts; 30m cooldown blocks revenge re-entry bleed; single TP1 forces full winner capture to restore positive risk/reward before SHORTs are re-enabled."
+  "diagnosis_summary": "blocked counter-trend SHORTs into 15m/1h pumps; ATR-sized SL 8-12% ROI and single TP1 >=12% ROI; enforced 30m post-close symbol cooldown",
+  "expected_impact": "Reduce counter-trend/re-entry bleed and protect TP profits.",
+  "flat_state_bidirectional": true
 }

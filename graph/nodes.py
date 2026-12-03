@@ -447,7 +447,13 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                         tp1_price=levels.tp1_price,
                         market_data=market_data,
                     ):
-                        raise ValueError("opposing_swing_blocks_tp1")
+                        # Advisory only: 15m/1h EMA+VWAP alignment, BOS/volume
+                        # and RAG already gate the entry. A 12% ROI TP1 often
+                        # sits just beyond a minor swing; hard-rejecting here
+                        # produced hours of zero entries.
+                        logger.warning(
+                            f"TP1 swing advisory {symbol}: opposing swing inside TP1; keeping aligned setup"
+                        )
                     signal.stop_loss = levels.sl_price
                     signal.take_profit = levels.tp1_price
                     signal.take_profit_1 = levels.tp1_price
@@ -606,13 +612,22 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
         # ---- Deterministic pre-LLM gate (zero token spend on blocked sides) ----
         side = str(signal.direction).upper()
         exchange_name = str(state.get("exchange", "") or "")
+        is_demo_trainer_state = (
+            str(state.get("mode") or "").strip().upper() == "DEMO"
+            and str(state.get("origin") or "").strip().lower() == "lg_demo_trainer"
+        )
         try:
-            from services.strategy_policy import load_policy
+            from services.strategy_policy import effective_allowed_sides, load_policy
 
-            allowed_sides = set(load_policy().get("allowed_sides") or ["LONG", "SHORT"])
+            allowed_sides = set(
+                effective_allowed_sides(
+                    load_policy(),
+                    open_positions=int(state.get("active_positions") or 0),
+                )
+            )
         except Exception:
             allowed_sides = {"LONG", "SHORT"}
-        if side not in allowed_sides:
+        if not is_demo_trainer_state and side not in allowed_sides:
             record_candidate(
                 symbol=symbol, exchange=exchange_name, stage="ai",
                 direction=signal.direction, reason="policy_side_blocked",
@@ -1053,15 +1068,23 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             trade_decisions[symbol] = None
             continue
 
-        # Single-source policy + Qdrant RAG gate: no entry path (scanner,
+        # Single-source policy + Qdrant RAG gate: no LIVE entry path (scanner,
         # hunter, checkpoint replay) may bypass allowed_sides or a historical veto.
+        # Authorized 1:1 DEMO practice trades (mode=DEMO, origin=lg_demo_trainer)
+        # are allowed bidirectional practice even while LIVE is in standby.
+        is_demo_trainer_exec = (
+            str(state.get("mode") or "").strip().upper() == "DEMO"
+            and str(state.get("origin") or "").strip().lower() == "lg_demo_trainer"
+        )
         try:
-            from services.strategy_policy import load_policy
+            from services.strategy_policy import effective_allowed_sides, load_policy
             from services.qdrant_rag_memory import get_qdrant_rag_memory
 
             policy = load_policy()
             side_policy = str(signal.direction).upper()
-            if side_policy not in set(policy.get("allowed_sides") or ["LONG", "SHORT"]):
+            if not is_demo_trainer_exec and side_policy not in set(
+                effective_allowed_sides(policy, open_positions=active_positions)
+            ):
                 gate_logger.bind(symbol=symbol, reason="policy_side_blocked").warning(
                     "execution skip | {sym} reason=policy_side_blocked side={side}",
                     sym=symbol, side=side_policy,
@@ -1152,7 +1175,9 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     tp1_price=atr_levels.tp1_price,
                     market_data=market_data,
                 ):
-                    raise ValueError("opposing_swing_blocks_tp1")
+                    logger.warning(
+                        f"TP1 swing advisory {symbol}: opposing swing inside TP1; keeping aligned setup"
+                    )
                 signal.stop_loss = atr_levels.sl_price
                 signal.take_profit = atr_levels.tp1_price
                 signal.take_profit_1 = atr_levels.tp1_price

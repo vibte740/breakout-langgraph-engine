@@ -38,24 +38,37 @@ class MarketService:
             "enableRateLimit": True,
             "options": {"defaultType": self.settings.exchange_market_type},
         }
-        if exchange_id == "binance":
-            if self.settings.binance_demo_api_key:
-                creds["apiKey"] = self.settings.binance_demo_api_key
-                creds["secret"] = self.settings.binance_demo_api_secret
-        elif exchange_id == "bybit":
-            if self.settings.bybit_demo_api_key:
-                creds["apiKey"] = self.settings.bybit_demo_api_key
-                creds["secret"] = self.settings.bybit_demo_api_secret
-        elif exchange_id == "okx":
-            if self.settings.okx_demo_api_key:
-                creds["apiKey"] = self.settings.okx_demo_api_key
-                creds["secret"] = self.settings.okx_demo_api_secret
-                creds["password"] = self.settings.okx_demo_passphrase
+        # Demo credentials are only valid against sandbox endpoints.  When the
+        # engine runs in LIVE market-data mode, sending DEMO keys to the live
+        # host fails init (-2008/-50101) and collapses the whole universe to 0.
+        # Public OHLCV/ticker data needs no keys, so omit them unless a generic
+        # production key is explicitly configured.
+        if use_sandbox:
+            if exchange_id == "binance":
+                if self.settings.binance_demo_api_key:
+                    creds["apiKey"] = self.settings.binance_demo_api_key
+                    creds["secret"] = self.settings.binance_demo_api_secret
+            elif exchange_id == "bybit":
+                if self.settings.bybit_demo_api_key:
+                    creds["apiKey"] = self.settings.bybit_demo_api_key
+                    creds["secret"] = self.settings.bybit_demo_api_secret
+            elif exchange_id == "okx":
+                if self.settings.okx_demo_api_key:
+                    creds["apiKey"] = self.settings.okx_demo_api_key
+                    creds["secret"] = self.settings.okx_demo_api_secret
+                    creds["password"] = self.settings.okx_demo_passphrase
         else:
-            creds["apiKey"] = self.settings.exchange_api_key
-            creds["secret"] = self.settings.exchange_api_secret
-            if self.settings.exchange_password:
-                creds["password"] = self.settings.exchange_password
+            _key = str(self.settings.exchange_api_key or "").strip()
+            _secret = str(self.settings.exchange_api_secret or "").strip()
+            if (
+                _key
+                and _secret
+                and _key.upper() not in {"EXCHANGE_API_KEY", "YOUR_API_KEY"}
+            ):
+                creds["apiKey"] = _key
+                creds["secret"] = _secret
+                if self.settings.exchange_password:
+                    creds["password"] = self.settings.exchange_password
 
         client = exchange_class(creds)
         if use_sandbox:

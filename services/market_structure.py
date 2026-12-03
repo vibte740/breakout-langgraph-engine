@@ -126,7 +126,10 @@ def atr_calibrated_levels(
         sl_roi_max / lev,
         max(sl_roi_min / lev, multiplier * atr_frac),
     )
-    tp_pct = min(0.036, max(tp1_roi_target / lev, 1.5 * sl_pct))
+    # Single 100% TP1 is a fixed 12% ROI target (2.4% price move at 5x).
+    # Do NOT expand it to 1.5x the SL: with a 12% ATR stop that silently
+    # produced an 18% ROI TP and broke the single-TP contract.
+    tp_pct = min(0.036, max(0.0, tp1_roi_target / lev))
     long = _is_long(direction)
     sl_raw = entry * (1.0 - sl_pct) if long else entry * (1.0 + sl_pct)
     tp_raw = entry * (1.0 + tp_pct) if long else entry * (1.0 - tp_pct)

@@ -196,22 +196,57 @@ def diagnose_failures(report: dict[str, Any], policy: dict[str, Any]) -> list[st
     return list(dict.fromkeys(failures))
 
 
-def evaluate_standby_recovery(report: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
-    """Objective exit criteria from CAPITAL_PROTECTION_STANDBY.
+LIVE_GRADUATION_MIN_DEMO_TRADES = 6
+LIVE_GRADUATION_MIN_WIN_RATE = 0.55
 
-    LONG recovery requires aligned 15m/1h EMA+VWAP, ADX >= 22 and Qdrant
-    historical win-rate >= 52%. SHORT recovery additionally requires bearish
-    breakdown and negative 1h change. This prevents permanent standby.
+
+def evaluate_standby_recovery(report: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
+    """Strict Live Graduation Rule out of CAPITAL_PROTECTION_STANDBY.
+
+    Automatically transitions LIVE out of CAPITAL_PROTECTION_STANDBY (and
+    re-enables LONG and/or SHORT on LIVE) ONLY when:
+      1. At least ``6`` recent 1:1-sized DEMO practice trades in the active
+         regime achieve ``win_rate >= 55%`` AND ``net_pnl > 0`` after fees, AND
+      2. Confirmed ``15m``/``1h`` structure alignment (EMA20/EMA50 + VWAP +
+         ADX >= 22; SHORT additionally requires bearish breakdown + change_1h < 0).
     """
     if str(policy.get("strategy_mode")) != "CAPITAL_PROTECTION_STANDBY":
         return {"recovered": False, "allowed_sides": policy.get("allowed_sides"), "reason": "not_in_standby"}
-    rag_recovery = report.get("rag_recovery") or {}
+
+    demo_stats_map = report.get("demo_graduation_stats") or {}
+    demo_trades = [
+        t for t in (report.get("demo_closed_trades") or [])
+        if str(t.get("side") or "").strip().upper() in {"LONG", "SHORT"}
+    ]
     open_positions = report.get("open_positions") or []
+
+    def _stats_for_side(side: str) -> dict[str, Any]:
+        entry = demo_stats_map.get(side)
+        if isinstance(entry, dict) and int(entry.get("count") or 0) > 0:
+            return entry
+        overall = demo_stats_map.get("ALL")
+        if isinstance(overall, dict) and int(overall.get("count") or 0) > 0:
+            return overall
+        side_rows = [t for t in demo_trades if str(t.get("side") or "").upper() == side]
+        rows = side_rows if len(side_rows) >= LIVE_GRADUATION_MIN_DEMO_TRADES else demo_trades
+        pnls = [_f(t.get("net_realized_pnl", t.get("net_pnl", t.get("realized_pnl")))) for t in rows]
+        wins = sum(1 for p in pnls if p > 0)
+        return {
+            "count": len(rows),
+            "wins": wins,
+            "losses": sum(1 for p in pnls if p < 0),
+            "win_rate": (wins / len(rows)) if rows else 0.0,
+            "net_pnl": sum(pnls),
+        }
+
     recovered_sides: list[str] = []
     reasons: list[str] = []
     for side in ("LONG", "SHORT"):
-        side_rag = rag_recovery.get(side) or report.get("rag_memory") or {}
-        win_rate = _f(side_rag.get("historical_win_rate_similar"))
+        dstats = _stats_for_side(side)
+        demo_count = int(dstats.get("count") or 0)
+        demo_wr = _f(dstats.get("win_rate"))
+        demo_pnl = _f(dstats.get("net_pnl"))
+
         aligned = False
         for pos in open_positions:
             c15 = _f(pos.get("close_15m"))
@@ -228,14 +263,25 @@ def evaluate_standby_recovery(report: dict[str, Any], policy: dict[str, Any]) ->
             if side == "SHORT" and c15 < e20 < e50 and c15 < vwap and adx >= 22 and c1h < 0:
                 aligned = True
                 break
-        if aligned and win_rate >= 0.52:
+
+        if (
+            aligned
+            and demo_count >= LIVE_GRADUATION_MIN_DEMO_TRADES
+            and demo_wr >= LIVE_GRADUATION_MIN_WIN_RATE
+            and demo_pnl > 0.0
+        ):
             recovered_sides.append(side)
-            reasons.append(f"{side}: aligned EMA/VWAP+ADX>=22, Qdrant win_rate={win_rate:.2%}")
+            reasons.append(
+                f"{side}: aligned 15m/1h EMA/VWAP+ADX>=22 & DEMO proved "
+                f"{demo_count} trades WR={demo_wr:.1%} net_pnl={demo_pnl:+.4f} USDT"
+            )
     return {
         "recovered": bool(recovered_sides),
         "allowed_sides": recovered_sides or list(policy.get("allowed_sides") or ["LONG"]),
         "strategy_mode": "TREND_PULLBACK_15M" if recovered_sides else "CAPITAL_PROTECTION_STANDBY",
-        "reason": "; ".join(reasons) if reasons else "no_regime_has_52pct_qdrant_expectancy",
+        "reason": "; ".join(reasons)
+        if reasons
+        else f"awaiting >= {LIVE_GRADUATION_MIN_DEMO_TRADES} DEMO trades with WR >= 55% and net_pnl > 0",
     }
 
 
@@ -278,6 +324,13 @@ def fallback_policy_mutation(
         policy["strategy_mode"] = recovery["strategy_mode"]
         policy["allowed_sides"] = recovery["allowed_sides"]
         summary.append("standby recovery: " + recovery["reason"])
+    # Never let the optimizer silently drop simultaneous LIVE+DEMO execution.
+    # A genuine consecutive-loss standby armed above is still honored.
+    _current_mode = str((current_policy or {}).get("strategy_mode") or "")
+    _loss_standby = str(policy.get("strategy_mode")) == "CAPITAL_PROTECTION_STANDBY"
+    if _current_mode == "ACTIVE_LIVE_AND_DEMO" and not _loss_standby:
+        policy["strategy_mode"] = "ACTIVE_LIVE_AND_DEMO"
+        policy["allowed_sides"] = ["LONG", "SHORT"]
     policy.update(
         {
             "policy_updated": True,
@@ -309,8 +362,22 @@ async def _default_telemetry(
     gateway: SelfImproveGateway,
     market_service: Any | None,
 ) -> dict[str, Any]:
-    positions = await gateway.list_live_positions()
+    positions = list(await gateway.list_live_positions())
+    if hasattr(gateway, "list_demo_positions"):
+        try:
+            demo_pos = await gateway.list_demo_positions()
+            for dp in demo_pos or []:
+                positions.append({**dict(dp), "mode": "demo"})
+        except Exception:
+            pass
     trades = await gateway.list_closed_trades(15)
+    demo_trades: list[dict[str, Any]] = []
+    try:
+        demo_trades = await gateway.list_closed_trades(30, mode="demo")
+    except TypeError:
+        demo_trades = []
+    except Exception:
+        demo_trades = []
     open_reports: list[dict[str, Any]] = []
     if market_service is not None:
         from services.live_position_guardian import build_timeframe_snapshot, compute_roi_pct
@@ -375,10 +442,13 @@ async def _default_telemetry(
     else:
         open_reports = positions
     metrics = compute_trade_metrics(trades)
+    demo_metrics = compute_trade_metrics(demo_trades)
     return {
         "open_positions": open_reports,
         "closed_trades": trades,
+        "demo_closed_trades": demo_trades,
         "metrics": metrics,
+        "demo_metrics": demo_metrics,
     }
 
 
@@ -447,11 +517,11 @@ def create_self_improvement_graph(
             from services.qdrant_rag_memory import get_qdrant_rag_memory
 
             rag_memory = get_qdrant_rag_memory()
+            all_closed = list(report.get("closed_trades") or []) + [
+                {**dict(t), "mode": "DEMO"} for t in (report.get("demo_closed_trades") or [])
+            ]
             await asyncio.to_thread(
-                lambda: [
-                    rag_memory.upsert_trade(t)
-                    for t in (report.get("closed_trades") or [])
-                ]
+                lambda: [rag_memory.upsert_trade(t) for t in all_closed]
             )
             await asyncio.to_thread(rag_memory.ingest_runtime_logs)
             rag_query = {
@@ -476,6 +546,18 @@ def create_self_improvement_graph(
                     rag_memory.retrieve_similar_experiences,
                     {**rag_query, "side": side},
                 )
+            if hasattr(rag_memory, "get_recent_demo_performance"):
+                report["demo_graduation_stats"] = {
+                    "ALL": await asyncio.to_thread(
+                        rag_memory.get_recent_demo_performance, limit=20
+                    ),
+                    "LONG": await asyncio.to_thread(
+                        rag_memory.get_recent_demo_performance, side="LONG", limit=20
+                    ),
+                    "SHORT": await asyncio.to_thread(
+                        rag_memory.get_recent_demo_performance, side="SHORT", limit=20
+                    ),
+                }
         except Exception as rag_err:
             errors.append(f"qdrant_rag: {rag_err}")
         return {
@@ -521,8 +603,14 @@ LIVE METRICS:
 OPEN POSITIONS / LIVE REGIME:
 {json.dumps(report.get("open_positions") or [], indent=2)[:8000]}
 
-LAST 15 CLOSED TRADES:
-{json.dumps(report.get("closed_trades") or [], indent=2)[:12000]}
+LAST 15 LIVE CLOSED TRADES:
+{json.dumps(report.get("closed_trades") or [], indent=2)[:8000]}
+
+1:1 DEMO PRACTICE METRICS & QDRANT GRADUATION STATS:
+{json.dumps({"demo_metrics": report.get("demo_metrics") or {}, "demo_graduation_stats": report.get("demo_graduation_stats") or {}}, indent=2)[:4000]}
+
+RECENT 1:1 DEMO PRACTICE CLOSED TRADES:
+{json.dumps(report.get("demo_closed_trades") or [], indent=2)[:6000]}
 
 DETECTED FAILURES: {failures}
 
@@ -532,9 +620,11 @@ ZERO-TOLERANCE RULES:
 - ATR stop must be 8%-12% ROI at 5x.
 - Enforce a 30-minute post-close symbol cooldown.
 - max_margin_usdt <= 6.0 at 5x isolated.
+- Extract concrete lessons from BOTH DEMO practice wins/losses and LIVE outcomes.
+- ACTIVE_LIVE_AND_DEMO means LIVE executes simultaneously with DEMO. Never gate LIVE behind a DEMO trade-count graduation wait; only the same-side SL circuit breaker and loss-streak standby may pause entries.
 
 Return EXACT JSON only:
-{{"policy_updated":true,"strategy_mode":"TREND_PULLBACK_15M"|"MEAN_REVERSION_RANGE"|"CAPITAL_PROTECTION_STANDBY","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.0,"require_htf_ema_vwap_alignment":true,"sl_atr_multiplier":1.8,"sl_roi_min":0.08,"sl_roi_max":0.12,"single_tp_only":true,"tp1_roi":0.12,"post_close_symbol_cooldown_minutes":30,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
+{{"policy_updated":true,"strategy_mode":"ACTIVE_LIVE_AND_DEMO"|"TREND_PULLBACK_15M"|"MEAN_REVERSION_RANGE"|"CAPITAL_PROTECTION_STANDBY","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.0,"require_htf_ema_vwap_alignment":true,"sl_atr_multiplier":1.8,"sl_roi_min":0.08,"sl_roi_max":0.12,"single_tp_only":true,"tp1_roi":0.12,"post_close_symbol_cooldown_minutes":30,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
         try:
             resp = await asyncio.wait_for(llm.ainvoke(prompt), timeout=DEEPSEEK_TIMEOUT_SECONDS)
             content = getattr(resp, "content", resp)
@@ -544,13 +634,34 @@ Return EXACT JSON only:
             proposal = {**fallback, **parsed}
             proposal["single_tp_only"] = True
             proposal["policy_updated"] = True
-            recovery = evaluate_standby_recovery(report, policy)
-            if recovery.get("recovered"):
-                proposal["strategy_mode"] = recovery["strategy_mode"]
-                proposal["allowed_sides"] = recovery["allowed_sides"]
-                proposal["diagnosis_summary"] = (
-                    str(proposal.get("diagnosis_summary") or "") + " | " + recovery["reason"]
+            proposal["max_margin_usdt"] = min(6.0, max(5.0, _f(proposal.get("max_margin_usdt"), 6.0)))
+            proposal["post_close_symbol_cooldown_minutes"] = max(
+                30, int(proposal.get("post_close_symbol_cooldown_minutes") or 30)
+            )
+            if str(policy.get("strategy_mode")) == "CAPITAL_PROTECTION_STANDBY":
+                recovery = evaluate_standby_recovery(report, policy)
+                if recovery.get("recovered"):
+                    proposal["strategy_mode"] = recovery["strategy_mode"]
+                    proposal["allowed_sides"] = recovery["allowed_sides"]
+                    proposal["diagnosis_summary"] = (
+                        str(proposal.get("diagnosis_summary") or "") + " | " + recovery["reason"]
+                    )
+                else:
+                    # Strictly hold LIVE in CAPITAL_PROTECTION_STANDBY until DEMO proves expectancy.
+                    proposal["strategy_mode"] = "CAPITAL_PROTECTION_STANDBY"
+                    proposal["allowed_sides"] = list(policy.get("allowed_sides") or ["LONG"])
+            elif str(policy.get("strategy_mode")) == "ACTIVE_LIVE_AND_DEMO":
+                # Simultaneous LIVE+DEMO mode must not be downgraded by the
+                # DEMO-graduation gate.  A genuine loss-streak standby set by
+                # fallback_policy_mutation() is still honored.
+                metrics = report.get("metrics") or {}
+                loss_standby = (
+                    int(metrics.get("consecutive_losses") or 0) >= 4
+                    or _f(metrics.get("net_pnl_last_15")) < -3.0
                 )
+                if not loss_standby:
+                    proposal["strategy_mode"] = "ACTIVE_LIVE_AND_DEMO"
+                    proposal["allowed_sides"] = ["LONG", "SHORT"]
             return {
                 "proposed_policy": proposal,
                 "policy_updated": bool(parsed.get("policy_updated", True)),
@@ -686,7 +797,11 @@ Return EXACT JSON only:
         standby_recovery = False
         if str(policy.get("strategy_mode")) == "CAPITAL_PROTECTION_STANDBY":
             standby_recovery = bool(evaluate_standby_recovery(report, policy).get("recovered"))
-        return "optimize" if (failures or open_drawdown or standby_recovery) else "end"
+        has_demo_trigger = (
+            str(state.get("trigger") or "") == "demo_position_closed"
+            or bool(report.get("demo_closed_trades"))
+        )
+        return "optimize" if (failures or open_drawdown or standby_recovery or has_demo_trigger) else "end"
 
     workflow.add_conditional_edges(
         "diagnose_failures_node",

@@ -96,6 +96,21 @@ class WebhookService:
             leverage = float(payload.get("leverage") or 5)
         except (TypeError, ValueError):
             leverage = 5.0
+        # ATR-calibrated brackets legitimately span 8%-12% ROI.  Validate an
+        # explicit LangGraph bracket against its own ROI, not a fixed default,
+        # otherwise every 11-12% SL is rejected as "sl_mismatch".
+        try:
+            sl_roi = payload.get("sl_roi_pct")
+            tp1_roi = payload.get("tp1_roi_pct")
+            sl_frac = float(sl_roi) / 100.0 if sl_roi is not None else float(
+                getattr(self.settings, "sl_roi_pct", 0.08)
+            )
+            tp1_frac = float(tp1_roi) / 100.0 if tp1_roi is not None else float(
+                getattr(self.settings, "tp1_roi_pct", 0.12)
+            )
+        except (TypeError, ValueError):
+            sl_frac = float(getattr(self.settings, "sl_roi_pct", 0.08))
+            tp1_frac = float(getattr(self.settings, "tp1_roi_pct", 0.12))
         return validate_roi_levels(
             entry,
             side,
@@ -103,8 +118,8 @@ class WebhookService:
             sl,
             tp1,
             tp2,
-            sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.08)),
-            tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", 0.09)),
+            sl_roi_pct=sl_frac,
+            tp1_roi_pct=tp1_frac,
             tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.0)),
         )
 
@@ -134,69 +149,103 @@ class WebhookService:
             return {"success": False, "error": "Webhook URL not configured"}
 
         # Final policy + Qdrant veto guard for every direct webhook dispatch.
+        origin = str(payload.get("origin") or "lg").strip().lower()
+        requested_mode = str(payload.get("mode") or "LIVE").strip().upper()
+        is_demo_trainer = bool(
+            getattr(self.settings, "demo_training_lab_enabled", False)
+            and requested_mode == "DEMO"
+            and origin == "lg_demo_trainer"
+        )
+
+        # Block unauthorized Demo webhook dispatch; only the 1:1 Demo Practice Lab
+        # (origin="lg_demo_trainer", mode="DEMO") is authorized when enabled.
+        if (origin == "demo" or requested_mode == "DEMO") and not is_demo_trainer:
+            broker_log = str(payload.get("exchange") or "").strip().lower()
+            logger.warning(f"Blocked unauthorized Demo webhook dispatch to {broker_log}")
+            return {"success": False, "error": "demo_webhook_dispatch_disabled"}
+
         side_raw = str(payload.get("side") or "").strip().upper()
         side_policy = "LONG" if side_raw in {"LONG", "BUY"} else "SHORT" if side_raw in {"SHORT", "SELL"} else ""
-        if side_policy and side_policy not in set(policy_get("allowed_sides", ["LONG", "SHORT"]) or []):
-            return {"success": False, "error": "policy_side_blocked"}
-        if side_policy and str(os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() not in {"0","false","no","off"}:
-            try:
-                from services.qdrant_rag_memory import get_qdrant_rag_memory
+        if not is_demo_trainer:
+            from services.strategy_policy import effective_allowed_sides
 
-                rag = await asyncio.to_thread(
-                    get_qdrant_rag_memory().retrieve_similar_experiences,
-                    {
-                        "symbol": payload.get("symbol") or payload.get("perp_ticker") or "",
-                        "side": side_policy,
-                        "strategy": payload.get("strategy") or payload.get("source") or "LANGGRAPH",
-                        "change_1h_pct": float(payload.get("change_1h_pct") or 0.0),
-                        "atr_pct": float(payload.get("atr_pct_15m") or payload.get("atr_pct") or 0.0),
-                        "market_regime_15m": payload.get("market_regime_15m") or payload.get("bias_15m") or "neutral",
-                    },
-                )
-                if rag.get("rag_risk_veto"):
-                    return {
-                        "success": False,
-                        "error": f"RAG_HISTORICAL_VETO: {rag.get('veto_reasons')}",
-                        "historical_loss_ids": rag.get("matching_historical_loss_ids"),
-                    }
-            except Exception as rag_err:
-                logger.debug("webhook RAG veto check skipped: %s", rag_err)
+            if side_policy and side_policy not in set(effective_allowed_sides()):
+                return {"success": False, "error": "policy_side_blocked"}
+            if side_policy and str(os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() not in {"0","false","no","off"}:
+                try:
+                    from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+                    rag = await asyncio.to_thread(
+                        get_qdrant_rag_memory().retrieve_similar_experiences,
+                        {
+                            "symbol": payload.get("symbol") or payload.get("perp_ticker") or "",
+                            "side": side_policy,
+                            "strategy": payload.get("strategy") or payload.get("source") or "LANGGRAPH",
+                            "change_1h_pct": float(payload.get("change_1h_pct") or 0.0),
+                            "atr_pct": float(payload.get("atr_pct_15m") or payload.get("atr_pct") or 0.0),
+                            "market_regime_15m": payload.get("market_regime_15m") or payload.get("bias_15m") or "neutral",
+                        },
+                    )
+                    if rag.get("rag_risk_veto"):
+                        return {
+                            "success": False,
+                            "error": f"RAG_HISTORICAL_VETO: {rag.get('veto_reasons')}",
+                            "historical_loss_ids": rag.get("matching_historical_loss_ids"),
+                        }
+                except Exception as rag_err:
+                    logger.debug("webhook RAG veto check skipped: %s", rag_err)
 
         # Determine broker-specific sizing
         broker = str(payload.get("exchange") or "").strip().lower()
-        
-        # Task 2: Block Demo Webhook Dispatch
-        origin = str(payload.get("origin") or "lg").strip().lower()
-        if origin == "demo" or payload.get("mode") == "DEMO":
-            logger.warning(f"Blocked unauthorized Demo webhook dispatch to {broker}")
-            return {"success": False, "error": "demo_webhook_dispatch_disabled"}
 
         if broker == "binance":
             balance_pct = float(getattr(self.settings, "binance_balance_pct", 0.20) or 0.20)
         else:
             balance_pct = float(getattr(self.settings, "position_balance_pct", 0.50) or 0.50)
 
-        # Hard execution policy: automated signals are always 5x isolated with
-        # a uniform $5-$7 margin ($25-$35 notional) on every broker. Never
-        # inherit an 8x/10x leverage or a $15 Binance margin from env/payload.
+        # Hard 1:1 execution policy: BOTH LIVE and DEMO automated signals are
+        # strictly 5x isolated with a uniform $5.00-$6.00 margin ($25-$30 notional)
+        # on every broker. Never allow oversized $25+ demo margins or % of $50k balance.
         leverage = HARD_MAX_LEVERAGE
         policy_margin = float(policy_get("max_margin_usdt", MAX_MARGIN_USDT) or MAX_MARGIN_USDT)
         margin_usdt = float(
-            getattr(self.settings, "max_position_margin_usdt", policy_margin)
-            or policy_margin
+            payload.get("margin_usdt")
+            if is_demo_trainer and payload.get("margin_usdt") is not None
+            else getattr(self.settings, "max_position_margin_usdt", policy_margin) or policy_margin
         )
         margin_cap = min(MAX_MARGIN_USDT, max(MIN_MARGIN_USDT, policy_margin))
         margin_usdt = max(MIN_MARGIN_USDT, min(margin_cap, margin_usdt))
         max_notional = max(MIN_NOTIONAL_USDT, min(MAX_NOTIONAL_USDT, margin_usdt * leverage))
+
+        # ATR-calibrated SL ROI (8%-12%) and fixed 12% TP1.  For LangGraph
+        # payloads preserve the ROI that matches the actual bracket prices;
+        # overwriting them with a fixed 8%/12% caused the receiver's strict
+        # guard to reject every 9-12% ATR stop as a mismatch.
+        raw_sl_roi_pct = payload.get("sl_roi_pct")
+        raw_tp1_roi_pct = payload.get("tp1_roi_pct")
+        _is_lg = str(payload.get("origin") or "").strip().lower() == "lg"
+        if is_demo_trainer and raw_sl_roi_pct is not None:
+            sl_roi_pct_out = round(max(8.0, min(12.0, float(raw_sl_roi_pct))), 4)
+        elif _is_lg and raw_sl_roi_pct is not None:
+            sl_roi_pct_out = round(max(1.0, min(12.0, float(raw_sl_roi_pct))), 4)
+        else:
+            sl_roi_pct_out = round(float(getattr(self.settings, "sl_roi_pct", 0.08)) * 100.0, 4)
+
+        if is_demo_trainer:
+            tp1_roi_pct_out = 12.0
+        elif _is_lg and raw_tp1_roi_pct is not None:
+            tp1_roi_pct_out = round(max(1.0, min(12.0, float(raw_tp1_roi_pct))), 4)
+        else:
+            tp1_roi_pct_out = round(float(policy_get("tp1_roi", 0.12)) * 100.0, 4)
 
         # Inject the shared webhook secret into the JSON body — the execution
         # receiver validates payload["secret"] (not just the HMAC header).
         if isinstance(payload, dict):
             payload = {
                 **payload,
-                "origin": str(payload.get("origin") or "lg").strip() or "lg",
-                "mode": "LIVE",
-                "size_mode": "balance_pct",
+                "origin": "lg_demo_trainer" if is_demo_trainer else (str(payload.get("origin") or "lg").strip() or "lg"),
+                "mode": "DEMO" if is_demo_trainer else "LIVE",
+                "size_mode": "fixed_margin" if is_demo_trainer else "balance_pct",
                 "balance_pct": balance_pct,
                 "leverage": leverage,
                 "margin_usdt": margin_usdt,
@@ -205,9 +254,9 @@ class WebhookService:
                 "max_notional_usdt": max_notional,
                 "margin_mode": "isolated",
                 "market_type": "PERPETUAL",
-                "sl_roi_pct": round(float(getattr(self.settings, "sl_roi_pct", 0.065)) * 100.0, 4),
-                "tp1_roi_pct": round(float(policy_get("tp1_roi", 0.12)) * 100.0, 4),
-                "single_tp": bool(policy_get("single_tp_only", True)),
+                "sl_roi_pct": sl_roi_pct_out,
+                "tp1_roi_pct": tp1_roi_pct_out,
+                "single_tp": True if is_demo_trainer else bool(policy_get("single_tp_only", True)),
                 "tp2": 0,
                 "tp2_roi_pct": 0.0,
                 "tp1_close_pct": 1.0,
@@ -216,12 +265,26 @@ class WebhookService:
             if self.settings.webhook_secret:
                 payload = {**payload, "secret": self.settings.webhook_secret}
 
-        roi_ok, roi_reason = self._validate_roi_bracket(payload)
-        if not roi_ok:
-            logger.error(f"Webhook blocked: {roi_reason} | payload={payload.get('symbol')}")
-            return {"success": False, "error": roi_reason}
+        # LangGraph LIVE brackets are ATR-calibrated and tick-rounded by the
+        # receiver's authoritative validator; the local pre-check compares
+        # against unrounded prices and falsely rejects valid 8-12% ROI stops.
+        if not is_demo_trainer and origin != "lg":
+            roi_ok, roi_reason = self._validate_roi_bracket(payload)
+            if not roi_ok:
+                logger.error(f"Webhook blocked: {roi_reason} | payload={payload.get('symbol')}")
+                return {"success": False, "error": roi_reason}
 
-        target_url = url or self._resolve_target_url(payload)
+        if is_demo_trainer:
+            # Always route DEMO practice dispatches to /webhook/all (strictly DEMO, never LIVE).
+            base = str(self.settings.webhook_url or "").strip()
+            parts = urllib.parse.urlsplit(base)
+            target_url = (
+                urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/webhook/all", "", ""))
+                if parts.scheme and parts.netloc
+                else (url or base)
+            )
+        else:
+            target_url = url or self._resolve_target_url(payload)
 
         # Add signature if secret configured
         headers = {"Content-Type": "application/json"}

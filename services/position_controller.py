@@ -270,7 +270,10 @@ class PositionController:
                     break
 
             except Exception as exc:  # pragma: no cover
-                warnings.append(f"scan error for {cand.perp_ticker}: {exc}")
+                # NOTE: ``warnings`` is owned by _cycle_body, not this helper.
+                # Referencing it here previously raised NameError and aborted
+                # the entire flat-state entry attempt on the first scan error.
+                logger.warning(f"scan error for {cand.perp_ticker}: {exc}")
                 continue
 
         if signal is None:
@@ -363,4 +366,212 @@ class PositionController:
             logger.info("Position controller received cancel signal; shutting down gracefully.")
         finally:
             logger.info(f"Position controller stopped after {cycles} cycles")
+
+
+MASTER_CONTROLLER_TICK_SECONDS = 15.0
+MASTER_TARGET_LIVE_SLOTS = 3
+MASTER_TARGET_DEMO_SLOTS = 3
+
+
+class MasterPositionController:
+    """Deterministic 15-second flat-state master controller for LIVE + DEMO slots.
+
+    Every 15 seconds:
+      1. Queries live open positions across BINANCE, BYBIT, and OKX (both LIVE and DEMO).
+      2. Whenever ``live_count < target_live_slots`` (or 0), immediately wakes up
+         the OpportunityHunter + LangGraph Entry Pipeline (zero idle sleep).
+      3. Whenever ``demo_count < target_demo_slots`` (or 0) and Demo Lab is enabled,
+         immediately triggers ``DemoTrainingLab.tick()`` to open 1:1 practice trades.
+      4. Emits a clear ``CONTROLLER_TICK`` heartbeat log on every cycle.
+    """
+
+    def __init__(
+        self,
+        *,
+        settings: Any | None = None,
+        gateway: Any | None = None,
+        hunter: Any | None = None,
+        demo_lab: Any | None = None,
+        replenish: Any | None = None,
+        tick_seconds: float = MASTER_CONTROLLER_TICK_SECONDS,
+        target_live_slots: int = MASTER_TARGET_LIVE_SLOTS,
+        target_demo_slots: int = MASTER_TARGET_DEMO_SLOTS,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.gateway = gateway
+        self.hunter = hunter
+        self.demo_lab = demo_lab
+        self.replenish = replenish
+        self.tick_seconds = max(3.0, float(tick_seconds))
+        self.target_live_slots = max(1, int(target_live_slots))
+        self.target_demo_slots = max(1, int(target_demo_slots))
+        self._stop = asyncio.Event()
+        self._task: asyncio.Task[Any] | None = None
+        self._tick_lock = asyncio.Lock()
+        self.tick_count = 0
+        self.last_summary: dict[str, Any] = {}
+
+    async def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stop.clear()
+        self._task = asyncio.create_task(self._loop(), name="master-position-controller")
+        logger.info(
+            f"MASTER_CONTROLLER_START | tick={self.tick_seconds:.0f}s | "
+            f"target_live={self.target_live_slots} | target_demo={self.target_demo_slots}"
+        )
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        logger.info("MASTER_CONTROLLER_STOP")
+
+    async def _loop(self) -> None:
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"MASTER_CONTROLLER_TICK_ERROR | {exc}")
+            elapsed = time.monotonic() - started
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(), timeout=max(0.5, self.tick_seconds - elapsed)
+                )
+                break
+            except asyncio.TimeoutError:
+                continue
+
+    async def tick(self) -> dict[str, Any]:
+        """Execute one deterministic 15s flat-state controller pass."""
+        async with self._tick_lock:
+            self.tick_count += 1
+            if self.gateway is None:
+                from services.live_position_guardian import ReceiverGateway
+
+                self.gateway = ReceiverGateway(self.settings)
+
+            live_positions: list[dict[str, Any]] = []
+            demo_positions: list[dict[str, Any]] = []
+            try:
+                live_positions = [
+                    p for p in (await self.gateway.list_live_positions() or [])
+                    if float(p.get("qty") or 0.0) > 0
+                ]
+            except Exception as exc:
+                logger.debug(f"CONTROLLER_TICK | list_live_positions failed: {exc}")
+            if hasattr(self.gateway, "list_demo_positions"):
+                try:
+                    demo_positions = [
+                        p for p in (await self.gateway.list_demo_positions() or [])
+                        if float(p.get("qty") or 0.0) > 0
+                    ]
+                except Exception as exc:
+                    logger.debug(f"CONTROLLER_TICK | list_demo_positions failed: {exc}")
+
+            live_count = len(live_positions)
+            demo_count = len(demo_positions)
+
+            try:
+                from services.strategy_policy import load_policy
+
+                policy = load_policy()
+                policy_mode = str(policy.get("strategy_mode") or "TREND_PULLBACK_15M")
+            except Exception:
+                policy_mode = "UNKNOWN"
+
+            opened_live = 0
+            opened_demo = 0
+            need_live = live_count < self.target_live_slots
+            need_demo = (
+                bool(getattr(self.settings, "demo_training_lab_enabled", True))
+                and demo_count < self.target_demo_slots
+            )
+
+            # Immediately wake up the scanner + entry pipeline when below target slots.
+            if need_live:
+                if self.replenish is not None and hasattr(self.replenish, "notify"):
+                    try:
+                        self.replenish.notify()
+                    except Exception:
+                        pass
+                if self.hunter is not None and hasattr(self.hunter, "tick"):
+                    try:
+                        hunter_res = await self.hunter.tick()
+                        opened_live = len((hunter_res or {}).get("opened") or [])
+                    except Exception as exc:
+                        logger.debug(f"CONTROLLER_TICK | hunter tick error: {exc}")
+
+            if need_demo and self.demo_lab is not None and hasattr(self.demo_lab, "tick"):
+                try:
+                    demo_res = await self.demo_lab.tick()
+                    opened_demo = len((demo_res or {}).get("opened") or [])
+                except Exception as exc:
+                    logger.debug(f"CONTROLLER_TICK | demo_lab tick error: {exc}")
+
+            if opened_live > 0 or opened_demo > 0:
+                action = "OPENING_NEW"
+            elif need_live or need_demo:
+                action = "SCANNING"
+            else:
+                action = "MANAGING"
+
+            # Explicit flat-state blocker probe: when LIVE is flat and nothing
+            # opened, surface the *exact* gate (policy side, circuit breaker,
+            # session window) instead of leaving operators with a silent 0/3.
+            flat_blocker = ""
+            if live_count == 0 and opened_live == 0:
+                try:
+                    from services.strategy_policy import (
+                        effective_allowed_sides,
+                        load_policy,
+                    )
+                    from services.regime_circuit_breaker import (
+                        get_regime_circuit_breaker,
+                    )
+
+                    _pol = load_policy()
+                    _sides = effective_allowed_sides(_pol, open_positions=live_count)
+                    _cb = get_regime_circuit_breaker(self.settings).status()
+                    flat_blocker = (
+                        f"FLAT_STATE_BLOCKER | live=0 | policy={policy_mode} "
+                        f"| sides={_sides} "
+                        f"| alignment={bool(_pol.get('require_htf_ema_vwap_alignment', True))} "
+                        f"| breaker={_cb.get('blocked_direction') or 'none'}"
+                        f"({int(float(_cb.get('remaining_seconds') or 0))}s) "
+                        f"| session_blocked={getattr(self.settings, 'blocked_hours_utc', '')}"
+                    )
+                    logger.warning(flat_blocker)
+                except Exception as exc:  # pragma: no cover
+                    logger.debug(f"FLAT_STATE_BLOCKER probe failed: {exc}")
+
+            heartbeat = (
+                f"CONTROLLER_TICK | LiveOpen={live_count}/{self.target_live_slots} "
+                f"| DemoOpen={demo_count}/{self.target_demo_slots} "
+                f"| PolicyMode={policy_mode} | Action={action}"
+            )
+            logger.info(heartbeat)
+
+            summary = {
+                "timestamp_utc": datetime.utcnow().isoformat() + "Z",
+                "tick": self.tick_count,
+                "live_open": live_count,
+                "target_live_slots": self.target_live_slots,
+                "demo_open": demo_count,
+                "target_demo_slots": self.target_demo_slots,
+                "policy_mode": policy_mode,
+                "action": action,
+                "opened_live": opened_live,
+                "opened_demo": opened_demo,
+                "flat_blocker": flat_blocker,
+                "heartbeat": heartbeat,
+            }
+            self.last_summary = summary
+            return summary
+
 
