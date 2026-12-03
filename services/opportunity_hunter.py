@@ -454,6 +454,22 @@ class OpportunityHunter:
                         continue
                 except Exception as gate_err:
                     logger.debug("hunter policy/RAG gate: %s", gate_err)
+                try:
+                    from services.post_sl_agent import get_post_sl_agent
+
+                    blocked, psl_reason = get_post_sl_agent().should_block(
+                        str(signal.direction).upper(),
+                        getattr(cand, "perp_ticker", ""),
+                        market_data,
+                    )
+                    if blocked:
+                        logger.info(
+                            "HUNTER_SKIP | %s | %s | BLOCKED_BY_POST_SL_LESSON | %s",
+                            broker.upper(), getattr(cand, "perp_ticker", ""), psl_reason,
+                        )
+                        continue
+                except Exception as psl_exc:
+                    logger.debug("hunter post_sl gate skipped: %s", psl_exc)
                 result = await self._execute_with_retry(
                     cand, signal, market_data, is_flat=is_flat
                 )

@@ -216,6 +216,20 @@ class SelfImprovementLoop:
                         )
                     except Exception as sync_err:
                         logger.debug("close-trigger Qdrant sync skipped: %s", sync_err)
+                    # Immediate Post-SL forensic learning: extract a rule, store
+                    # it in Qdrant + policy, and lock the losing (symbol, side).
+                    try:
+                        from services.post_sl_agent import get_post_sl_agent
+
+                        learned = await get_post_sl_agent(self.settings).learn_from_closed(
+                            recent_closed
+                        )
+                        if learned:
+                            logger.info(
+                                "POST_SL_AGENT_LEARNED | rules=%d", learned
+                            )
+                    except Exception as psl_err:
+                        logger.debug("post_sl learn skipped: %s", psl_err)
                     if closed_live:
                         await self.run_once("live_position_closed")
             except asyncio.CancelledError:

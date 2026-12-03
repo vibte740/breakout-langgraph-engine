@@ -1204,6 +1204,32 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         except Exception as policy_err:
             logger.debug(f"Policy/RAG gate warning for {symbol}: {policy_err}")
 
+        # Post-SL lesson gate: hard-reject a side that recently stopped out in
+        # the same structure (or is under a 60m symbol/side / direction lock).
+        try:
+            from services.post_sl_agent import get_post_sl_agent
+
+            blocked, psl_reason = get_post_sl_agent().should_block(
+                str(signal.direction).upper(), symbol, market_data
+            )
+            if blocked:
+                gate_logger.bind(symbol=symbol, reason="BLOCKED_BY_POST_SL_LESSON").warning(
+                    "execution skip | {sym} reason=BLOCKED_BY_POST_SL_LESSON details={d}",
+                    sym=symbol, d=psl_reason,
+                )
+                trade_decisions[symbol] = TradeDecision(
+                    symbol=symbol, direction=signal.direction,
+                    entry_price=signal.entry_price, stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit, risk_reward=signal.risk_reward,
+                    position_size_pct=0.0, quantity=0.0, signal=signal,
+                    ai_decision=ai_decision, status="rejected",
+                    error=f"BLOCKED_BY_POST_SL_LESSON: {psl_reason}",
+                    exchange=exchange_name, perp_ticker=symbol.replace("/USDT:USDT", "USDT").replace("/", ""),
+                )
+                continue
+        except Exception as psl_err:
+            logger.debug(f"post_sl gate skipped for {symbol}: {psl_err}")
+
         if not session_ok:
             gate_logger.bind(symbol=symbol, reason=session_reason).info(
                 "execution skip | {sym} reason={reason} session_guard",

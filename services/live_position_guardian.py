@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 # Tunables (also exported for tests)
 # ---------------------------------------------------------------------------
 
-GUARDIAN_TICK_SECONDS = 3.0
+GUARDIAN_TICK_SECONDS = 5.0
 INITIAL_SL_ROI = 0.08          # 8.0% ROI = 1.60% price at 5x
 TP1_ROI = 0.12                 # single 100% TP1 = 12.0% ROI
 TP2_ROI = 0.0                  # zero TP2
@@ -1119,10 +1119,12 @@ class LivePositionGuardian:
         self._states: dict[str, PositionGuardianState] = {}
         self._recent_actions: list[dict[str, Any]] = []
         self._task: asyncio.Task[Any] | None = None
+        self._watchdog_task: asyncio.Task[Any] | None = None
         self._stop = asyncio.Event()
         self.last_tick_ts: float = 0.0
         self.last_tick_summary: dict[str, Any] = {}
         self._tick_lock = asyncio.Lock()
+        self._entry_recorded: set[str] = set()
 
         if graph_runner is not None:
             self.graph = graph_runner
@@ -1159,6 +1161,9 @@ class LivePositionGuardian:
         await self.graph.start()
         self._stop.clear()
         self._task = asyncio.create_task(self._loop(), name="live-position-guardian")
+        self._watchdog_task = asyncio.create_task(
+            self._watchdog_loop(), name="live-position-guardian-watchdog"
+        )
         logger.info(
             "LIVE_GUARDIAN_START | langgraph=guardian_state_graph | tick=%.1fs | state=%s",
             self.tick_seconds,
@@ -1167,10 +1172,15 @@ class LivePositionGuardian:
 
     async def stop(self) -> None:
         self._stop.set()
+        for task in (self._watchdog_task, self._task):
+            if task is not None:
+                task.cancel()
         if self._task is not None:
-            self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+        if self._watchdog_task is not None:
+            await asyncio.gather(self._watchdog_task, return_exceptions=True)
+            self._watchdog_task = None
         close = getattr(self.graph, "close", None)
         if callable(close):
             try:
@@ -1188,6 +1198,26 @@ class LivePositionGuardian:
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    async def _watchdog_loop(self) -> None:
+        """Self-heal: restart the tick loop if a tick stalls."""
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=20.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if self._task is None or self._task.done():
+                continue
+            if self.last_tick_ts > 0 and (self.clock() - self.last_tick_ts) > 60.0:
+                logger.error(
+                    "LIVE_GUARDIAN_WATCHDOG_RESTART | stale=%.1fs",
+                    self.clock() - self.last_tick_ts,
+                )
+                self._task.cancel()
+                self._task = asyncio.create_task(
+                    self._loop(), name="live-position-guardian"
+                )
 
     async def _loop(self) -> None:
         while not self._stop.is_set():
@@ -1283,6 +1313,19 @@ class LivePositionGuardian:
                         thread_key=thread_key,
                     )
 
+                    # Post-SL learning: capture the entry regime once per LIVE
+                    # position so a later SL close can be forensically matched.
+                    if pos.mode != "demo" and key not in self._entry_recorded:
+                        self._entry_recorded.add(key)
+                        try:
+                            from services.post_sl_agent import get_post_sl_agent
+
+                            get_post_sl_agent(self.settings).record_entry(
+                                dict(raw), self._entry_regime(result)
+                            )
+                        except Exception as exc:
+                            logger.debug("post_sl entry snapshot skipped: %s", exc)
+
                     for err in result.get("errors") or []:
                         errors.append(f"{pos.broker}:{pos.symbol}: {err}")
 
@@ -1333,6 +1376,35 @@ class LivePositionGuardian:
             }
             self.last_tick_summary = summary
             return summary
+
+    @staticmethod
+    def _entry_regime(result: dict[str, Any]) -> dict[str, Any]:
+        def _num(value: Any) -> float:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return 0.0
+
+        tf = result.get("timeframes") or {}
+        s15 = tf.get("15m") or {}
+        s1h = tf.get("1h") or {}
+        structure = (result.get("structure") or {}).get("15m") or {}
+        c15 = _num(s15.get("close"))
+        e15 = _num(s15.get("ema20"))
+        e50 = _num(s15.get("ema50"))
+        c1h = _num(s1h.get("close"))
+        e1h = _num(s1h.get("ema20"))
+        return {
+            "15m_close_vs_ema20": (1 if c15 > e15 > 0 else -1 if 0 < c15 < e15 else 0),
+            "15m_close_above_ema20": 1 if c15 > e15 > 0 else 0,
+            "15m_close_below_ema20": 1 if 0 < c15 < e15 else 0,
+            "15m_ema20_vs_ema50": (1 if e15 > e50 > 0 else -1 if 0 < e15 < e50 else 0),
+            "1h_close_vs_ema20": (1 if c1h > e1h > 0 else -1 if 0 < c1h < e1h else 0),
+            "15m_rsi": _num(structure.get("rsi")),
+            "15m_atr_pct": _num(structure.get("atr_pct")),
+            "1h_change_pct": 0.0,
+            "vwap_position": 0.0,
+        }
 
     def _on_graph_action(self, row: dict[str, Any]) -> None:
         """Persist one executed action immediately (before the next tick)."""

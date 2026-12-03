@@ -12,12 +12,122 @@
   "sl_roi_max": 0.088,
   "single_tp_only": false,
   "tp1_roi": 0.08,
-  "post_close_symbol_cooldown_minutes": 30,
-  "max_margin_usdt": 6.0,
-  "diagnosis_summary": "~1:1 profile: SL 8.8% ROI, TP1 8.0% (60%), TP2 12.0% runner (40%), $5-$6 Binance/Bybit, $3.80-$4.60 OKX, 30m cooldown",
-  "expected_impact": "Reduce counter-trend/re-entry bleed and protect TP profits.",
-  "flat_state_bidirectional": true,
   "tp2_roi": 0.12,
   "tp1_close_pct": 0.6,
-  "tp2_close_pct": 0.4
+  "tp2_close_pct": 0.4,
+  "post_close_symbol_cooldown_minutes": 30,
+  "max_margin_usdt": 6.0,
+  "diagnosis_summary": "blocked counter-trend SHORTs into 15m/1h pumps; ATR-sized SL 8-12% ROI and single TP1 >=12% ROI; enforced 30m post-close symbol cooldown",
+  "expected_impact": "Reduce counter-trend/re-entry bleed and protect TP profits.",
+  "flat_state_bidirectional": true,
+  "post_sl_rules": [
+    {
+      "side": "LONG",
+      "symbol": "QNTUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.526659,
+      "block_if": [
+        "15m_close_below_ema20"
+      ],
+      "reason": "LIVE LONG QNTUSDT stopped out (-0.53 USDT). Block the same mistake: 15m_close_below_ema20.",
+      "narrative": "LIVE LONG QNTUSDT stopped out (-0.53 USDT). Block the same mistake: 15m_close_below_ema20.",
+      "ts": 1796341134.491438
+    },
+    {
+      "side": "LONG",
+      "symbol": "OP-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": 0.186223,
+      "block_if": [
+        "15m_close_below_ema20"
+      ],
+      "reason": "LIVE LONG OP-USDT-SWAP stopped out (+0.19 USDT). Block the same mistake: 15m_close_below_ema20.",
+      "narrative": "LIVE LONG OP-USDT-SWAP stopped out (+0.19 USDT). Block the same mistake: 15m_close_below_ema20.",
+      "ts": 1796341137.3731787
+    },
+    {
+      "side": "SHORT",
+      "symbol": "JUPUSDT",
+      "exit_reason": "Manual",
+      "net_pnl": -0.327931,
+      "block_if": [
+        "15m_close_above_ema20"
+      ],
+      "reason": "LIVE SHORT JUPUSDT stopped out (-0.33 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "narrative": "LIVE SHORT JUPUSDT stopped out (-0.33 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "ts": 1796341137.8323512
+    },
+    {
+      "side": "LONG",
+      "symbol": "MORPHOUSDT",
+      "exit_reason": "Breakeven",
+      "net_pnl": -0.037887,
+      "block_if": [
+        "15m_close_below_ema20"
+      ],
+      "reason": "LIVE LONG MORPHOUSDT stopped out (-0.04 USDT). Block the same mistake: 15m_close_below_ema20.",
+      "narrative": "LIVE LONG MORPHOUSDT stopped out (-0.04 USDT). Block the same mistake: 15m_close_below_ema20.",
+      "ts": 1796341138.3188753
+    },
+    {
+      "side": "SHORT",
+      "symbol": "AVAXUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.591392,
+      "block_if": [
+        "15m_close_above_ema20"
+      ],
+      "reason": "LIVE SHORT AVAXUSDT stopped out (-0.59 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "narrative": "LIVE SHORT AVAXUSDT stopped out (-0.59 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "ts": 1796341138.7967987
+    },
+    {
+      "side": "SHORT",
+      "symbol": "1000PEPEUSDT",
+      "exit_reason": "Manual",
+      "net_pnl": -0.394905,
+      "block_if": [
+        "15m_close_above_ema20"
+      ],
+      "reason": "LIVE SHORT 1000PEPEUSDT stopped out (-0.39 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "narrative": "LIVE SHORT 1000PEPEUSDT stopped out (-0.39 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "ts": 1796341139.2498841
+    },
+    {
+      "side": "SHORT",
+      "symbol": "VVVUSDT",
+      "exit_reason": "Breakeven",
+      "net_pnl": -0.014905,
+      "block_if": [
+        "15m_close_above_ema20"
+      ],
+      "reason": "LIVE SHORT VVVUSDT stopped out (-0.01 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "narrative": "LIVE SHORT VVVUSDT stopped out (-0.01 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "ts": 1796341139.7457209
+    },
+    {
+      "side": "SHORT",
+      "symbol": "TAOUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.390076,
+      "block_if": [
+        "15m_close_above_ema20"
+      ],
+      "reason": "LIVE SHORT TAOUSDT stopped out (-0.39 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "narrative": "LIVE SHORT TAOUSDT stopped out (-0.39 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "ts": 1796341140.3751354
+    },
+    {
+      "side": "SHORT",
+      "symbol": "AAVEUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.469434,
+      "block_if": [
+        "15m_close_above_ema20"
+      ],
+      "reason": "LIVE SHORT AAVEUSDT stopped out (-0.47 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "narrative": "LIVE SHORT AAVEUSDT stopped out (-0.47 USDT). Block the same mistake: 15m_close_above_ema20.",
+      "ts": 1796341141.6537313
+    }
+  ]
 }
