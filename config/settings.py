@@ -88,12 +88,12 @@ class Settings(BaseSettings):
     atr_period: int = Field(default=14, description="ATR calculation period")
     atr_multiplier_sl: float = Field(default=1.35, description="ATR(1m) multiplier for Stop Loss")
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
-    min_risk_reward: float = Field(default=1.5, description="Minimum blended risk:reward ratio for mtf regime momentum")
+    min_risk_reward: float = Field(default=0.90, description="Minimum blended risk:reward ratio (1:1 primary profile)")
     # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
-    sl_roi_pct: float = Field(default=0.08, description="Stop-loss ROI fraction (8.0% of margin -> 1.60% price at 5x)")
+    sl_roi_pct: float = Field(default=0.088, description="Stop-loss ROI fraction (8.8% of margin -> 1.76% price at 5x)")
     max_dynamic_sl_roi: float = Field(default=0.10, description="Absolute hard ceiling for dynamic SL ROI (10.0% of margin max)")
-    tp1_roi_pct: float = Field(default=0.10, description="Single take-profit ROI fraction (10% of margin -> 2.00% price at 5x, close 100%)")
-    tp2_roi_pct: float = Field(default=0.0, description="TP2 disabled for LangGraph: single 100% TP1 only")
+    tp1_roi_pct: float = Field(default=0.08, description="TP1 ROI fraction (8.0% -> 1.60% price at 5x, close 60%)")
+    tp2_roi_pct: float = Field(default=0.12, description="TP2 runner ROI fraction (12.0% -> 2.40% price at 5x, close 40%)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
@@ -101,8 +101,8 @@ class Settings(BaseSettings):
     tp1_atr_min_mult: float = Field(default=0.70, description="Minimum ATR(5m) multiple for TP1")
     tp2_atr_min_mult: float = Field(default=1.30, description="Minimum ATR(5m) multiple for TP2")
     tp3_atr_min_mult: float = Field(default=2.10, description="Minimum ATR(5m) multiple for TP3")
-    tp1_close_pct: float = Field(default=1.0, description="Fraction closed at TP1 (100%)")
-    tp2_close_pct: float = Field(default=0.0, description="TP2 disabled for LangGraph")
+    tp1_close_pct: float = Field(default=0.60, description="Fraction closed at TP1 (60%)")
+    tp2_close_pct: float = Field(default=0.40, description="Fraction closed at TP2 runner (40%)")
     tp3_close_pct: float = Field(default=0.0, description="TP3 disabled for LangGraph")
     sl_min_pct: float = Field(default=0.0035, description="Minimum SL distance as fraction of entry (0.35%)")
     sl_max_atr_mult: float = Field(default=2.0, description="Hard cap on SL distance in ATR(1m) multiples")
@@ -133,7 +133,7 @@ class Settings(BaseSettings):
     min_position_margin_usdt: float = Field(default=5.0, description="Minimum initial margin per position in USDT")
     max_position_margin_usdt: float = Field(default=6.0, description="Maximum initial margin per position in USDT")
     okx_min_margin_usdt: float = Field(
-        default=3.5,
+        default=3.8,
         description="OKX-specific minimum live margin floor (small-balance venue)",
     )
     okx_max_margin_usdt: float = Field(
@@ -148,7 +148,7 @@ class Settings(BaseSettings):
         default=0.72,
         description="Fraction of OKX available USDT used for the single live position",
     )
-    min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
+    min_positions_per_broker: int = Field(default=1, description="Wake the scanner when a broker drops below this many slots")
     blocked_symbols: str = Field(
         default=(
             "LIGHTUSDT,BARDUSDT,HANAUSDT,AGTUSDT,AKEUSDT,"
@@ -275,7 +275,7 @@ class Settings(BaseSettings):
     hunter_max_scan_candidates: int = Field(default=24, description="Max candidates evaluated per 15s hunter tick")
     hunter_flat_tick_seconds: float = Field(default=5.0, description="Fast aggressive scan tick interval while flat (0 open positions)")
     hunter_flat_max_scan_candidates: int = Field(default=60, description="Expanded scan breadth while flat (0 open positions)")
-    hunter_min_rr: float = Field(default=1.5, description="Minimum blended risk:reward ratio for autonomous supervisor execution")
+    hunter_min_rr: float = Field(default=0.90, description="Minimum blended risk:reward ratio for autonomous supervisor execution")
     hunter_scan_concurrency: int = Field(default=10, description="Concurrent candidate evaluations per hunter tick")
     hunter_symbol_cooldown_seconds: float = Field(default=600.0, description="Do not re-enter the same hunter symbol within this window")
     target_positions_per_broker: int = Field(default=2, description="Hunter target open positions per broker")
@@ -319,11 +319,11 @@ class Settings(BaseSettings):
         description="Simulated micro-account equity cap on DEMO (USDT, mirrors live account)",
     )
     demo_max_total_open_positions: int = Field(
-        default=3,
+        default=15,
         description="Max concurrent open DEMO practice positions total across all brokers",
     )
     demo_max_open_positions_per_broker: int = Field(
-        default=2,
+        default=5,
         description="Max concurrent open DEMO practice positions per broker",
     )
     demo_training_tick_seconds: float = Field(

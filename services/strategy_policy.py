@@ -15,10 +15,13 @@ DEFAULT_POLICY: dict[str, Any] = {
     "block_short_if_1h_pump_above_pct": 2.0,
     "require_htf_ema_vwap_alignment": True,
     "sl_atr_multiplier": 1.8,
-    "sl_roi_min": 0.08,
-    "sl_roi_max": 0.12,
-    "single_tp_only": True,
-    "tp1_roi": 0.12,
+    "sl_roi_min": 0.088,
+    "sl_roi_max": 0.088,
+    "single_tp_only": False,
+    "tp1_roi": 0.08,
+    "tp2_roi": 0.12,
+    "tp1_close_pct": 0.60,
+    "tp2_close_pct": 0.40,
     "post_close_symbol_cooldown_minutes": 30,
     "max_margin_usdt": 6.0,
     "diagnosis_summary": "Safe baseline policy",
@@ -54,13 +57,25 @@ def _normalize(policy: dict[str, Any]) -> dict[str, Any]:
         )
     except (TypeError, ValueError):
         merged["sl_atr_multiplier"] = 1.8
-    for key in ("sl_roi_min", "sl_roi_max", "tp1_roi"):
+    for key in ("sl_roi_min", "sl_roi_max", "tp1_roi", "tp2_roi"):
         try:
             merged[key] = max(0.01, float(merged.get(key, DEFAULT_POLICY[key])))
         except (TypeError, ValueError):
             merged[key] = DEFAULT_POLICY[key]
+    # 1:1 primary profile: keep the stop in the 8.5-9.0% ROI band.
+    merged["sl_roi_min"] = min(0.090, max(0.085, float(merged["sl_roi_min"])))
+    merged["sl_roi_max"] = min(0.090, max(0.085, float(merged["sl_roi_max"])))
     if merged["sl_roi_min"] > merged["sl_roi_max"]:
         merged["sl_roi_min"] = merged["sl_roi_max"]
+    if merged["tp2_roi"] <= merged["tp1_roi"]:
+        merged["tp2_roi"] = max(merged["tp1_roi"] + 0.01, DEFAULT_POLICY["tp2_roi"])
+    for key in ("tp1_close_pct", "tp2_close_pct"):
+        try:
+            merged[key] = min(1.0, max(0.0, float(merged.get(key, DEFAULT_POLICY[key]))))
+        except (TypeError, ValueError):
+            merged[key] = DEFAULT_POLICY[key]
+    if merged["tp1_close_pct"] + merged["tp2_close_pct"] <= 0:
+        merged["tp1_close_pct"], merged["tp2_close_pct"] = 0.60, 0.40
     try:
         merged["max_margin_usdt"] = max(1.0, float(merged.get("max_margin_usdt", 6.0)))
     except (TypeError, ValueError):
@@ -77,7 +92,7 @@ def _normalize(policy: dict[str, Any]) -> dict[str, Any]:
     merged["allowed_sides"] = [
         s for s in (str(x).upper() for x in sides) if s in {"LONG", "SHORT"}
     ] or ["LONG", "SHORT"]
-    merged["single_tp_only"] = bool(merged.get("single_tp_only", True))
+    merged["single_tp_only"] = bool(merged.get("single_tp_only", False))
     merged["require_htf_ema_vwap_alignment"] = bool(
         merged.get("require_htf_ema_vwap_alignment", True)
     )

@@ -372,7 +372,7 @@ class BreakoutEngine:
         universe_service = CoinUniverseService(settings=settings)
         pos_monitor = get_position_monitor()
         replenish = ReplenishTracker(
-            min_positions=int(getattr(settings, "min_positions_per_broker", 3) or 3)
+            min_positions=int(getattr(settings, "min_positions_per_broker", 1) or 1)
         )
         if hasattr(pos_monitor, "set_thread_purge_callback"):
             pos_monitor.set_thread_purge_callback(self.purge_thread_checkpoint)
@@ -428,6 +428,8 @@ class BreakoutEngine:
         guardian = None
         hunter = None
         self_improver = None
+        demo_lab = None
+        master_controller = None
         if str(os.getenv("LIVE_GUARDIAN_ENABLED", "true")).strip().lower() in {
             "1",
             "true",
@@ -506,6 +508,42 @@ class BreakoutEngine:
             except Exception as si_err:
                 self_improver = None
                 logger.warning(f"SELF_IMPROVEMENT_START_FAILED: {si_err}")
+
+        # 24/7 1:1 Live-Realistic Demo Practice & Qdrant RAG Training Lab.
+        if bool(getattr(settings, "demo_training_lab_enabled", True)):
+            try:
+                from services.demo_training_lab import get_demo_training_lab
+
+                demo_market = await get_market_service()
+                demo_lab = await get_demo_training_lab(
+                    settings=settings,
+                    market_service=demo_market,
+                    universe_service=universe_service,
+                )
+                await demo_lab.start()
+            except Exception as demo_err:
+                demo_lab = None
+                logger.warning(f"DEMO_TRAINING_LAB_START_FAILED: {demo_err}")
+
+        # Deterministic 15-second Flat-State Master Position Controller:
+        # computes dynamic per-broker capacity from free USDT headroom.
+        try:
+            from services.position_controller import MasterPositionController
+
+            master_controller = MasterPositionController(
+                settings=settings,
+                gateway=getattr(guardian, "gateway", None),
+                hunter=hunter,
+                demo_lab=demo_lab,
+                replenish=replenish,
+                tick_seconds=15.0,
+                target_live_slots=15,
+                target_demo_slots=int(getattr(settings, "demo_max_total_open_positions", 15) or 15),
+            )
+            await master_controller.start()
+        except Exception as ctrl_err:
+            master_controller = None
+            logger.warning(f"MASTER_CONTROLLER_START_FAILED: {ctrl_err}")
 
         async def _write_status(
             cycle_num: int,
@@ -655,7 +693,7 @@ class BreakoutEngine:
                             broker
                             for broker in ACTIVE_BROKERS
                             if int(live_counts.get(broker, 0) or 0)
-                            < int(getattr(settings, "min_positions_per_broker", 3) or 3)
+                            < int(getattr(settings, "min_positions_per_broker", 1) or 1)
                         ]
                         short_brokers = live_short_brokers
                     action = (
@@ -821,6 +859,16 @@ class BreakoutEngine:
                     await self_improver.stop()
                 except Exception as si_stop_err:
                     logger.warning(f"SELF_IMPROVEMENT_STOP_FAILED: {si_stop_err}")
+            if demo_lab is not None:
+                try:
+                    await demo_lab.stop()
+                except Exception as demo_stop_err:
+                    logger.warning(f"DEMO_TRAINING_LAB_STOP_FAILED: {demo_stop_err}")
+            if master_controller is not None:
+                try:
+                    await master_controller.stop()
+                except Exception as ctrl_stop_err:
+                    logger.warning(f"MASTER_CONTROLLER_STOP_FAILED: {ctrl_stop_err}")
 
         logger.info(f"Continuous monitoring stopped after {cycles} cycles")
     

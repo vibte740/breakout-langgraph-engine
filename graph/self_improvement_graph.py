@@ -191,7 +191,7 @@ def diagnose_failures(report: dict[str, Any], policy: dict[str, Any]) -> list[st
         failures.append("INVERTED_RISK_REWARD")
     if int(metrics.get("revenge_reentry_losses") or 0) > 0:
         failures.append("REVENGE_REENTRY_BLEED")
-    if int(metrics.get("tp2_runner_losses") or 0) > 0 or not bool(policy.get("single_tp_only", True)):
+    if int(metrics.get("tp2_runner_losses") or 0) > 0:
         failures.append("TP2_RUNNER_GIVEBACK")
     return list(dict.fromkeys(failures))
 
@@ -302,18 +302,24 @@ def fallback_policy_mutation(
         summary.append("blocked counter-trend SHORTs into 15m/1h pumps")
     if "INVERTED_RISK_REWARD" in failures:
         policy["sl_atr_multiplier"] = 1.8
-        policy["sl_roi_min"] = 0.08
-        policy["sl_roi_max"] = 0.12
-        policy["single_tp_only"] = True
-        policy["tp1_roi"] = max(0.12, _f(policy.get("tp1_roi"), 0.12))
+        policy["sl_roi_min"] = 0.088
+        policy["sl_roi_max"] = 0.088
+        policy["single_tp_only"] = False
+        policy["tp1_roi"] = 0.08
+        policy["tp2_roi"] = 0.12
+        policy["tp1_close_pct"] = 0.60
+        policy["tp2_close_pct"] = 0.40
         summary.append("ATR-sized SL 8-12% ROI and single TP1 >=12% ROI")
     if "REVENGE_REENTRY_BLEED" in failures:
         policy["post_close_symbol_cooldown_minutes"] = 30
         summary.append("enforced 30m post-close symbol cooldown")
     if "TP2_RUNNER_GIVEBACK" in failures:
-        policy["single_tp_only"] = True
-        policy["tp2_roi"] = 0.0
-        summary.append("removed TP2 runner; 100% exits at TP1")
+        policy["single_tp_only"] = False
+        policy["tp1_roi"] = 0.08
+        policy["tp2_roi"] = 0.12
+        policy["tp1_close_pct"] = 0.60
+        policy["tp2_close_pct"] = 0.40
+        summary.append("kept the 60/40 runner: TP1 8% ROI, TP2 12% ROI")
     metrics = report.get("metrics") or {}
     if int(metrics.get("consecutive_losses") or 0) >= 4 or _f(metrics.get("net_pnl_last_15")) < -3.0:
         policy["strategy_mode"] = "CAPITAL_PROTECTION_STANDBY"
@@ -334,7 +340,11 @@ def fallback_policy_mutation(
     policy.update(
         {
             "policy_updated": True,
-            "single_tp_only": True,
+            "single_tp_only": False,
+            "tp1_roi": 0.08,
+            "tp2_roi": 0.12,
+            "tp1_close_pct": 0.60,
+            "tp2_close_pct": 0.40,
             "max_margin_usdt": min(6.0, max(5.0, _f(policy.get("max_margin_usdt"), 6.0))),
             "post_close_symbol_cooldown_minutes": max(
                 30, int(policy.get("post_close_symbol_cooldown_minutes") or 30)
@@ -616,15 +626,15 @@ DETECTED FAILURES: {failures}
 
 ZERO-TOLERANCE RULES:
 - Never allow counter-trend SHORTs into pumping coins. If change_1h_pct > +2% or close > 15m EMA20/VWAP, reject SHORT.
-- single_tp_only MUST be true; never restore TP2.
-- ATR stop must be 8%-12% ROI at 5x.
+- single_tp_only MUST be false: close 60% at TP1 8.0% ROI and 40% at TP2 12.0% ROI.
+- SL must be 8.8% ROI at 5x; TP1 8.0% ROI (60%), TP2 12.0% ROI runner (40%).
 - Enforce a 30-minute post-close symbol cooldown.
 - max_margin_usdt <= 6.0 at 5x isolated.
 - Extract concrete lessons from BOTH DEMO practice wins/losses and LIVE outcomes.
 - ACTIVE_LIVE_AND_DEMO means LIVE executes simultaneously with DEMO. Never gate LIVE behind a DEMO trade-count graduation wait; only the same-side SL circuit breaker and loss-streak standby may pause entries.
 
 Return EXACT JSON only:
-{{"policy_updated":true,"strategy_mode":"ACTIVE_LIVE_AND_DEMO"|"TREND_PULLBACK_15M"|"MEAN_REVERSION_RANGE"|"CAPITAL_PROTECTION_STANDBY","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.0,"require_htf_ema_vwap_alignment":true,"sl_atr_multiplier":1.8,"sl_roi_min":0.08,"sl_roi_max":0.12,"single_tp_only":true,"tp1_roi":0.12,"post_close_symbol_cooldown_minutes":30,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
+{{"policy_updated":true,"strategy_mode":"ACTIVE_LIVE_AND_DEMO"|"TREND_PULLBACK_15M"|"MEAN_REVERSION_RANGE"|"CAPITAL_PROTECTION_STANDBY","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.0,"require_htf_ema_vwap_alignment":true,"sl_atr_multiplier":1.8,"sl_roi_min":0.088,"sl_roi_max":0.088,"single_tp_only":false,"tp1_roi":0.08,"tp2_roi":0.12,"tp1_close_pct":0.60,"tp2_close_pct":0.40,"post_close_symbol_cooldown_minutes":30,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
         try:
             resp = await asyncio.wait_for(llm.ainvoke(prompt), timeout=DEEPSEEK_TIMEOUT_SECONDS)
             content = getattr(resp, "content", resp)
@@ -632,7 +642,7 @@ Return EXACT JSON only:
             if not parsed:
                 raise ValueError("DeepSeek returned no JSON")
             proposal = {**fallback, **parsed}
-            proposal["single_tp_only"] = True
+            proposal["single_tp_only"] = False
             proposal["policy_updated"] = True
             proposal["max_margin_usdt"] = min(6.0, max(5.0, _f(proposal.get("max_margin_usdt"), 6.0)))
             proposal["post_close_symbol_cooldown_minutes"] = max(

@@ -39,7 +39,7 @@ def test_okx_is_capped_to_one_live_slot(tmp_path):
 
 def test_okx_margin_settings_defaults():
     settings = Settings(_env_file=None)
-    assert settings.okx_min_margin_usdt == 3.50
+    assert settings.okx_min_margin_usdt == 3.80
     assert settings.okx_max_margin_usdt == 4.60
     assert settings.okx_max_open_positions == 1
     assert 0.70 <= settings.okx_balance_allocation_pct <= 0.75

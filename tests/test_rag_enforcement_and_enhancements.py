@@ -9,7 +9,13 @@ import pytest
 from qdrant_client import QdrantClient
 
 from config.settings import Settings
-from graph.guardian_graph import GuardianGraphRunner, ACTION_HOLD, ACTION_RATCHET_PROFIT
+from graph.guardian_graph import (
+    GuardianGraphRunner,
+    ACTION_HOLD,
+    ACTION_RATCHET_PROFIT,
+    ACTION_TIGHTEN_BREAKEVEN,
+    ACTION_TIGHTEN_LOSS_SL,
+)
 from graph.nodes import execute_trade_node
 from graph.self_improvement_graph import evaluate_standby_recovery
 from models.state import AIGatekeeperDecision, BreakoutSignal, MarketData, create_initial_state
@@ -139,7 +145,10 @@ def test_standby_recovers_to_trend_mode_on_aligned_regime_and_52pct_rag():
             "ema_50_15m": 97.0, "vwap_15m": 98.0, "adx_15m": 26.0,
             "change_1h_pct": 0.5,
         }],
-        "rag_recovery": {"LONG": {"historical_win_rate_similar": 0.55}},
+        "demo_graduation_stats": {
+            "LONG": {"count": 6, "wins": 4, "losses": 2, "win_rate": 0.6667, "net_pnl": 1.25},
+        },
+        "rag_recovery": {"LONG": {"historical_win_rate_similar": 0.6667}},
     }
     recovery = evaluate_standby_recovery(report, policy)
     assert recovery["recovered"] is True
@@ -196,13 +205,16 @@ def test_guardian_blocks_early_breakeven_and_small_flip_exit():
     assert not gw.actions
 
 
-def test_guardian_allows_early_flip_exit_only_beyond_5pct_drawdown():
+def test_guardian_tightens_loss_sl_on_confirmed_flip():
     result, gw = _run_guardian(mark=1.012, age=120)  # -6% ROI
     assert result["executed"] is True
-    assert gw.actions == ["CLOSE"]
+    assert result["action"] == ACTION_TIGHTEN_LOSS_SL
+    assert result["target_sl_roi"] == pytest.approx(0.065)
+    assert gw.actions == ["TIGHTEN_SL"]
 
 
-def test_guardian_keeps_profit_ratchet_after_8pct():
-    result, gw = _run_guardian(mark=0.982, age=120)  # +9% ROI SHORT
-    assert result["action"] == ACTION_RATCHET_PROFIT
-    assert result["target_sl_roi"] == pytest.approx(0.03)
+def test_guardian_flip_in_profit_snaps_sl_to_1_5pct():
+    result, gw = _run_guardian(mark=0.982, age=120)  # +9% ROI SHORT + flip
+    assert result["action"] == ACTION_TIGHTEN_BREAKEVEN
+    assert result["target_sl_roi"] == pytest.approx(0.015)
+    assert gw.actions == ["TIGHTEN_SL"]

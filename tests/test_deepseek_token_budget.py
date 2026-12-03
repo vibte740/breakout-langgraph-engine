@@ -116,7 +116,7 @@ async def test_live_calls_deepseek_with_120_token_cap_and_60s_dedup():
 
 @pytest.mark.asyncio
 async def test_live_slots_full_skips_deepseek_entirely():
-    state = _state(mode="LIVE", origin="lg", active_positions=3)
+    state = _state(mode="LIVE", origin="lg", active_positions=15)
 
     with patch("graph.nodes.ChatOpenAI") as fake_cls:
         result = await ai_gatekeeper_node(state)

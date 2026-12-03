@@ -41,7 +41,7 @@ HUNTER_HEARTBEAT_SECONDS = 60.0
 HUNTER_UNIVERSE_TTL_SECONDS = 60.0
 BROKERS = ("binance", "bybit", "okx")
 REGIMES = ("Breakout", "Pullback", "Range")
-MIN_SUPERVISOR_RR = 1.5
+MIN_SUPERVISOR_RR = 0.90
 
 
 def score_candidate_ev(
@@ -546,8 +546,35 @@ class OpportunityHunter:
             }
 
     def _target_per_broker(self, broker: str | None = None) -> int:
-        if str(broker or "").strip().lower() == "okx":
-            return max(1, int(getattr(self.settings, "okx_max_open_positions", 1) or 1))
+        """Dynamic slots from free USDT: floor(available * 0.85 / min_margin)."""
+        key = str(broker or "").strip().lower()
+        if not key:
+            from services.capacity import GLOBAL_MAX_POSITIONS
+
+            return GLOBAL_MAX_POSITIONS
+        balances = getattr(self.gateway, "last_balances", None) or {}
+        bal = balances.get(key) if isinstance(balances, dict) else None
+        if isinstance(bal, dict):
+            try:
+                available = float(
+                    bal.get("available") or bal.get("equity") or bal.get("total") or 0.0
+                )
+            except (TypeError, ValueError):
+                available = 0.0
+            if available > 0:
+                from services.capacity import broker_max_slots
+
+                return broker_max_slots(
+                    key,
+                    available,
+                    max_total_margin_pct=float(
+                        getattr(self.settings, "max_total_margin_pct", 0.85) or 0.85
+                    ),
+                )
+        # No balance snapshot yet: fall back to the configured target so the
+        # first scan can run; the receiver still enforces the margin floor.
+        if key == "okx":
+            return max(1, int(getattr(self.settings, "okx_max_open_positions", 15) or 15))
         return max(
             1,
             int(getattr(self.settings, "target_positions_per_broker", 2) or 2),
@@ -847,7 +874,7 @@ class OpportunityHunter:
             stop_loss=levels.sl_price,
             take_profit=levels.tp1_price,
             take_profit_1=levels.tp1_price,
-            take_profit_2=0.0,
+            take_profit_2=levels.tp2_price,
             take_profit_3=0.0,
             breakeven_price=entry,
             risk_reward=round(blended_rr, 3),

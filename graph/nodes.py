@@ -470,7 +470,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                     signal.stop_loss = levels.sl_price
                     signal.take_profit = levels.tp1_price
                     signal.take_profit_1 = levels.tp1_price
-                    signal.take_profit_2 = 0.0
+                    signal.take_profit_2 = levels.tp2_price
                     signal.take_profit_3 = 0.0
                     signal.breakeven_price = signal.entry_price
                     signal.risk_reward = levels.tp1_roi_pct / levels.sl_roi_pct
@@ -1258,7 +1258,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 signal.stop_loss = atr_levels.sl_price
                 signal.take_profit = atr_levels.tp1_price
                 signal.take_profit_1 = atr_levels.tp1_price
-                signal.take_profit_2 = 0.0
+                signal.take_profit_2 = atr_levels.tp2_price
                 signal.take_profit_3 = 0.0
                 signal.breakeven_price = signal.entry_price
                 signal.risk_reward = atr_levels.tp1_roi_pct / atr_levels.sl_roi_pct
@@ -1541,15 +1541,16 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         target_lev_cap = max(1, int(getattr(settings, "target_leverage", 5)))
         broker_key = str(exchange_name or "").strip().lower()
         if broker_key == "okx":
-            broker_min_margin = float(getattr(settings, "okx_min_margin_usdt", 3.5) or 3.5)
+            broker_min_margin = float(getattr(settings, "okx_min_margin_usdt", 3.8) or 3.8)
             broker_max_margin = float(getattr(settings, "okx_max_margin_usdt", 4.6) or 4.6)
-            broker_min_notional = broker_min_margin * target_lev_cap
+            broker_min_notional = broker_min_margin * target_lev_cap  # $19 @ 5x
         else:
             broker_min_margin = float(getattr(settings, "min_position_margin_usdt", 5.0) or 5.0)
             broker_max_margin = float(getattr(settings, "max_position_margin_usdt", 6.0) or 6.0)
+            # Hard $24 notional floor (= $4.80 margin) and $30 ceiling.
             broker_min_notional = max(
-                float(getattr(settings, "min_position_notional_usd", 25.0) or 0.0),
-                broker_min_margin * target_lev_cap,
+                24.0,
+                float(getattr(settings, "min_position_notional_usd", 24.0) or 24.0),
             )
 
         # Optional per-position notional cap (disabled by default: the receiver's
@@ -1730,15 +1731,15 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Signal already carries 5m-calibrated TP1; keep it when set so callers
         # (and tests) get the level that was validated at detection time.
         tp1_px = signal.take_profit_1 or signal.take_profit or tiers.tp1
-        # LangGraph is single-TP only: 100% closes at TP1.
-        tp2_px = 0.0
+        # ~1:1 primary + runner: TP1 60% at 8% ROI, TP2 40% at 12% ROI.
+        tp2_px = signal.take_profit_2 or 0.0
         tp3_px = 0.0
         # Pull TPs closer to entry for fast 5m scalps (default 0.85x distance).
         tp_factor = float(getattr(settings, "tp_pullback_factor", 1.0) or 1.0)
         if 0 < tp_factor < 1 and signal.entry_price > 0:
             tp1_px = signal.entry_price + (tp1_px - signal.entry_price) * tp_factor
         be_px = signal.breakeven_price or tiers.breakeven_price
-        tp_shares = [1.0, 0.0, 0.0]
+        tp_shares = [0.60, 0.40, 0.0]
 
         # Create approved perpetual trade decision
         trade_decision = TradeDecision(

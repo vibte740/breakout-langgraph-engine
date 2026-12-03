@@ -1,6 +1,6 @@
 {
   "policy_updated": true,
-  "strategy_mode": "TREND_PULLBACK_15M",
+  "strategy_mode": "ACTIVE_LIVE_AND_DEMO",
   "allowed_sides": [
     "LONG",
     "SHORT"
@@ -8,13 +8,16 @@
   "block_short_if_1h_pump_above_pct": 2.0,
   "require_htf_ema_vwap_alignment": true,
   "sl_atr_multiplier": 1.8,
-  "sl_roi_min": 0.08,
-  "sl_roi_max": 0.12,
-  "single_tp_only": true,
-  "tp1_roi": 0.12,
+  "sl_roi_min": 0.088,
+  "sl_roi_max": 0.088,
+  "single_tp_only": false,
+  "tp1_roi": 0.08,
   "post_close_symbol_cooldown_minutes": 30,
   "max_margin_usdt": 6.0,
-  "diagnosis_summary": "blocked counter-trend SHORTs into 15m/1h pumps; ATR-sized SL 8-12% ROI and single TP1 >=12% ROI; enforced 30m post-close symbol cooldown",
+  "diagnosis_summary": "~1:1 profile: SL 8.8% ROI, TP1 8.0% (60%), TP2 12.0% runner (40%), $5-$6 Binance/Bybit, $3.80-$4.60 OKX, 30m cooldown",
   "expected_impact": "Reduce counter-trend/re-entry bleed and protect TP profits.",
-  "flat_state_bidirectional": true
+  "flat_state_bidirectional": true,
+  "tp2_roi": 0.12,
+  "tp1_close_pct": 0.6,
+  "tp2_close_pct": 0.4
 }

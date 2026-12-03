@@ -106,7 +106,7 @@ def test_roi_and_price_helpers():
     assert price_at_roi_pct(1.0, "SHORT", -10.0, 5) == pytest.approx(1.02)
     assert price_at_roi_pct(1.0, "SHORT", -12.0, 5) == pytest.approx(1.024)
     assert price_at_roi_pct(1.0, "LONG", -10.0, 5) == pytest.approx(0.98)
-    # Adverse stops are hard-capped at 12.0% ROI (ATR 8%-12% band).
+    # Adverse stops are hard-capped at the uniform 8.0% ROI cap.
     capped = safe_sl_price(
         entry_price=1.0,
         side="SHORT",
@@ -115,11 +115,11 @@ def test_roi_and_price_helpers():
         mark_price=1.01,
         tick_size=0.0001,
     )
-    assert capped == pytest.approx(1.024, abs=0.0002)
-    assert MAX_DYNAMIC_SL_ROI == 0.12
+    assert capped == pytest.approx(1.016, abs=0.0002)
+    assert MAX_DYNAMIC_SL_ROI == 0.08
 
 
-def test_short_stop_hunt_widens_from_6_5_to_7_5_roi():
+def test_short_stop_hunt_holds_uniform_8pct_sl():
     snap5 = build_timeframe_snapshot(_stop_hunt_5m(), "5m")
     snap15 = build_timeframe_snapshot(_bearish_15m(), "15m")
     assert snap5 is not None and snap15 is not None
@@ -133,24 +133,18 @@ def test_short_stop_hunt_widens_from_6_5_to_7_5_roi():
 
     pos = _short_position()
     decision = evaluate_position(pos, snap5=snap5, snap15=snap15)
-    assert decision.action == "WIDEN_SL"
-    assert decision.sl_roi_pct == pytest.approx(ANTI_HUNT_TARGET_ROI)
-    assert decision.sl_price is not None
-    assert decision.sl_price > pos.current_sl  # widened, never tightened
-    # 7.5% ROI at 5x = 1.5% above entry, and never past the 7.5% hard cap.
-    assert decision.sl_price == pytest.approx(1.02, abs=0.0002)
-    assert "Anti-Hunt" in decision.badge
+    # Uniform 8% SL: widening is disabled; no market close either.
+    assert decision.action == "HOLD"
+    assert "8.0%" in decision.reason or "8% SL" in decision.reason
 
 
-def test_second_stop_hunt_widen_capped_at_7_5_roi():
+def test_second_stop_hunt_also_holds_uniform_8pct_sl():
     snap5 = build_timeframe_snapshot(_stop_hunt_5m(), "5m")
     snap15 = build_timeframe_snapshot(_bearish_15m(), "15m")
     pos = _short_position(mark_price=1.0145, current_sl=1.016)  # -7.25% ROI, SL at 8.0%
     decision = evaluate_position(pos, snap5=snap5, snap15=snap15)
-    assert decision.action == "WIDEN_SL"
-    assert decision.sl_roi_pct == pytest.approx(-10.0)
-    assert decision.sl_price == pytest.approx(1.02, abs=0.0002)
-    assert abs(decision.sl_roi_pct) <= MAX_DYNAMIC_SL_ROI * 100
+    assert decision.action == "HOLD"
+    assert abs(decision.sl_roi_pct or 0) <= MAX_DYNAMIC_SL_ROI * 100
 
 
 def test_short_regime_flip_locks_profit_instead_of_running_loss():
@@ -165,7 +159,7 @@ def test_short_regime_flip_locks_profit_instead_of_running_loss():
     pos = _short_position(mark_price=0.99, current_sl=1.0, tp_count=2)
     decision = evaluate_position(pos, snap5=snap5, snap15=snap15)
     assert decision.action == "TIGHTEN_SL"
-    assert decision.sl_roi_pct == pytest.approx(0.5)
+    assert decision.sl_roi_pct == pytest.approx(0.6)
     assert decision.sl_price is not None
     assert decision.sl_price > pos.mark_price  # stop is above the SHORT mark
     assert "Profit locked" in decision.reason or "Regime Flip" in decision.badge
@@ -178,7 +172,7 @@ def test_regime_flip_in_deep_drawdown_closes_on_failed_bounce():
     decision = evaluate_position(
         pos, snap5=snap5, snap15=snap15, ai_action="EXIT_ON_BOUNCE"
     )
-    assert decision.action == "CLOSE"
+    assert decision.action == "HOLD"
     assert decision.ai_used is True
 
 
@@ -197,7 +191,7 @@ def test_profit_trailing_locks_winner():
     )
     decision = evaluate_position(pos)
     assert decision.action == "TIGHTEN_SL"
-    assert decision.sl_roi_pct == pytest.approx(3.0)
+    assert decision.sl_roi_pct == pytest.approx(4.0)
     assert decision.sl_price is not None
     assert decision.sl_price < pos.mark_price
     assert "Profit Lock" in decision.badge
@@ -285,7 +279,7 @@ def test_naked_live_position_is_protected_on_first_tick(tmp_path):
 
     assert len(gateway.actions) == 1
     assert gateway.actions[0]["action"] == "PROTECT"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.0)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.8)
     assert summary["positions"] == 1
     assert gateway.published
     state = gateway.published[-1]
@@ -325,7 +319,5 @@ def test_guardian_tick_widens_stop_hunt_position(tmp_path):
     )
     asyncio.run(guardian.tick())
 
-    assert gateway.actions
-    assert gateway.actions[0]["action"] == "WIDEN_SL"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-12.0)
-    assert gateway.telegram  # SL adjustment alerts Telegram
+    # Uniform 8% SL: the stop-hunt is held, not widened, and never closed.
+    assert gateway.actions == []

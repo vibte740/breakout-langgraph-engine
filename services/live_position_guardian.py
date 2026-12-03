@@ -66,19 +66,20 @@ logger = logging.getLogger(__name__)
 
 GUARDIAN_TICK_SECONDS = 3.0
 INITIAL_SL_ROI = 0.08          # 8.0% ROI = 1.60% price at 5x
-TP1_ROI = 0.09                 # 9% ROI = 1.80% price at 5x
-TP2_ROI = 0.15                 # 15% ROI = 3.00% price at 5x
+TP1_ROI = 0.12                 # single 100% TP1 = 12.0% ROI
+TP2_ROI = 0.0                  # zero TP2
 ANTI_HUNT_TRIGGER_ROI = -6.0   # enter stop-hunt defence zone
-ANTI_HUNT_TARGET_ROI = -10.0   # widen from 8% -> 10% ROI hard cap
-ANTI_HUNT_SECOND_TARGET_ROI = -10.0
-MAX_DYNAMIC_SL_ROI = 0.12      # ATR-calibrated hard cap: 12.0% ROI
+ANTI_HUNT_TARGET_ROI = -8.0    # uniform 8% SL; widening disabled
+ANTI_HUNT_SECOND_TARGET_ROI = -8.0
+MAX_DYNAMIC_SL_ROI = 0.08      # uniform 8.0% ROI hard cap
 MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
-RESTORE_SL_ROI = -8.0          # restore tighter 8% SL once recovered
+RESTORE_SL_ROI = -8.8          # restore tighter 8% SL once recovered
 RESTORE_TRIGGER_ROI = -4.0
-PROFIT_LOCK_TRIGGER_ROI = 6.0
-PROFIT_LOCK_ROI = 3.0
-PROFIT_LOCK_MAX_ROI = 5.0
-BREAKEVEN_LOCK_ROI = 0.5
+PROFIT_LOCK_TRIGGER_ROI = 8.5
+PROFIT_LOCK_ROI = 4.0
+PROFIT_LOCK_MAX_ROI = 4.0
+BREAKEVEN_ARM_ROI = 5.0
+BREAKEVEN_LOCK_ROI = 0.6
 DANGER_AI_ROI = -6.0
 AI_COOLDOWN_SECONDS = 30.0
 SL_ADJUST_ACTIONS = {
@@ -592,7 +593,7 @@ def evaluate_position(
     # 2. Confirmed regime flip against the position.
     flip, flip_reason = detect_regime_flip(position.side, snap5, snap15)
     if flip:
-        if roi > 2.0:
+        if roi >= BREAKEVEN_ARM_ROI:
             target = BREAKEVEN_LOCK_ROI
             return GuardianDecision(
                 action="TIGHTEN_SL",
@@ -612,17 +613,17 @@ def evaluate_position(
             )
         if roi <= -7.5:
             return GuardianDecision(
-                action="CLOSE",
-                reason=f"{flip_reason}; drawdown {roi:+.2f}% beyond recovery envelope",
-                badge="🚨 Regime Flip | Closing failed position",
+                action="HOLD",
+                reason=f"{flip_reason}; drawdown {roi:+.2f}% — market close disabled, exchange SL remains",
+                badge="🛡️ Regime Flip | Exchange SL only (no market close)",
                 severity="critical",
                 ai_used=bool(ai_action),
             )
         if ai_action == "EXIT_ON_BOUNCE":
             return GuardianDecision(
-                action="CLOSE",
-                reason=f"{flip_reason}; AI confirmed EXIT_ON_BOUNCE",
-                badge="🚨 AI Exit | Regime flip confirmed",
+                action="HOLD",
+                reason=f"{flip_reason}; AI exit disabled — exchange SL remains",
+                badge="🛡️ Regime Flip | Exchange SL only (no market close)",
                 severity="critical",
                 ai_used=True,
             )
@@ -636,26 +637,19 @@ def evaluate_position(
             )
         if roi <= -8.5:
             return GuardianDecision(
-                action="CLOSE",
-                reason=f"{flip_reason}; failed bounce at {roi:+.2f}%",
-                badge="🚨 Regime Flip | Closing failed bounce",
+                action="HOLD",
+                reason=f"{flip_reason}; bounce failed at {roi:+.2f}% — exchange SL remains",
+                badge="🛡️ Regime Flip | Exchange SL only (no market close)",
                 severity="critical",
                 ai_used=bool(ai_action),
             )
-        target = ANTI_HUNT_TARGET_ROI
         return GuardianDecision(
-            action="WIDEN_SL",
-            reason=f"{flip_reason}; letting the 7.5% anti-hunt SL catch the bounce",
-            sl_roi_pct=target,
-            sl_price=safe_sl_price(
-                entry_price=position.entry_price,
-                side=position.side,
-                target_roi_pct=target,
-                leverage=position.leverage,
-                mark_price=position.mark_price,
-                tick_size=position.tick_size,
+            action="HOLD",
+            reason=(
+                f"{flip_reason}; uniform 8.0% ROI SL remains the exit "
+                "(no widening, no market close)"
             ),
-            badge="⚠️ Regime Flip | Anti-hunt SL 7.5% ROI",
+            badge="🛡️ Regime Flip | Exchange SL only",
             severity="warning",
             ai_used=bool(ai_action),
         )
@@ -695,9 +689,9 @@ def evaluate_position(
         hunt, hunt_reason = detect_stop_hunt(position.side, snap5, snap15)
         if ai_action == "EXIT_ON_BOUNCE":
             return GuardianDecision(
-                action="CLOSE",
-                reason=f"AI confirmed EXIT_ON_BOUNCE at ROI {roi:+.2f}%",
-                badge="🚨 AI Exit | Bounce failed",
+                action="HOLD",
+                reason=f"AI exit disabled at ROI {roi:+.2f}% — exchange SL remains",
+                badge="🛡️ AI Exit Disabled | Exchange SL only",
                 severity="critical",
                 ai_used=True,
             )
@@ -710,57 +704,21 @@ def evaluate_position(
                 ai_used=True,
             )
         if hunt:
-            # Already at/beyond the first widened stop?
-            if sl_roi is not None and sl_roi <= (ANTI_HUNT_TARGET_ROI + 0.1):
-                if roi <= -9.0 and sl_roi > (ANTI_HUNT_SECOND_TARGET_ROI + 0.1):
-                    target = ANTI_HUNT_SECOND_TARGET_ROI
-                else:
-                    return GuardianDecision(
-                        action="HOLD",
-                        reason=(
-                            f"{hunt_reason}; SL already widened to {sl_roi:+.2f}% ROI "
-                            f"(hard cap {MAX_DYNAMIC_SL_ROI:.0%})"
-                        ),
-                        badge="🛡️ Anti-Hunt Active | SL 7.5% ROI",
-                        severity="warning",
-                        ai_used=bool(ai_action),
-                    )
-            else:
-                target = ANTI_HUNT_TARGET_ROI
             return GuardianDecision(
-                action="WIDEN_SL",
-                reason=f"{hunt_reason}; widening SL to defeat the stop-hunt",
-                sl_roi_pct=target,
-                sl_price=safe_sl_price(
-                    entry_price=position.entry_price,
-                    side=position.side,
-                    target_roi_pct=target,
-                    leverage=position.leverage,
-                    mark_price=position.mark_price,
-                    tick_size=position.tick_size,
+                action="HOLD",
+                reason=(
+                    f"{hunt_reason}; uniform 8.0% ROI SL is fixed — widening disabled"
                 ),
-                badge=f"🛡️ Anti-Hunt Active | SL 6.5%→{abs(target):.1f}% ROI",
+                badge="🛡️ Anti-Hunt | Uniform 8% SL held",
                 severity="warning",
                 ai_used=bool(ai_action),
             )
 
         if ai_action == "WIDEN_SL_TO_10_ROI":
-            target = ANTI_HUNT_TARGET_ROI
-            if sl_roi is not None and sl_roi <= (target + 0.1):
-                target = ANTI_HUNT_SECOND_TARGET_ROI
             return GuardianDecision(
-                action="WIDEN_SL",
-                reason=f"AI confirmed WIDEN_SL_TO_10_ROI at ROI {roi:+.2f}%",
-                sl_roi_pct=target,
-                sl_price=safe_sl_price(
-                    entry_price=position.entry_price,
-                    side=position.side,
-                    target_roi_pct=target,
-                    leverage=position.leverage,
-                    mark_price=position.mark_price,
-                    tick_size=position.tick_size,
-                ),
-                badge="🛡️ AI Anti-Hunt | SL widened",
+                action="HOLD",
+                reason=f"AI widen ignored at ROI {roi:+.2f}%; uniform 8.0% SL is fixed",
+                badge="🛡️ Uniform 8% SL held",
                 severity="warning",
                 ai_used=True,
             )
@@ -778,7 +736,7 @@ def evaluate_position(
     #    left alone rather than silently tightened under the position.
     if (
         sl_roi is not None
-        and (RESTORE_SL_ROI - 0.5) >= sl_roi >= (ANTI_HUNT_SECOND_TARGET_ROI - 0.5)
+        and sl_roi <= (RESTORE_SL_ROI - 0.5)
         and roi > RESTORE_TRIGGER_ROI
     ):
         target = -INITIAL_SL_ROI * 100.0
@@ -933,7 +891,24 @@ class ReceiverGateway:
         *,
         sl_roi_pct: float | None,
         reason: str,
+        force_tp_rebuild: bool = False,
     ) -> dict[str, Any]:
+        if str(action).upper() in {
+            "CLOSE",
+            "EXIT_ON_BOUNCE",
+            "REGIME_FLIP_HARD_EXIT",
+            "PROFIT_TAKE_NO_TP_FALLBACK",
+        }:
+            logger.warning(
+                "GUARDIAN_MARKET_CLOSE_BLOCKED | %s %s %s | automated close disabled",
+                position.broker, position.symbol, action,
+            )
+            return {
+                "ok": False,
+                "skipped": True,
+                "error": "automated_market_close_disabled",
+                "action": str(action).upper(),
+            }
         pos_mode = "demo" if str(getattr(position, "mode", "live") or "live").strip().lower() == "demo" else "live"
         payload: dict[str, Any] = {
             "broker": position.broker,
@@ -943,10 +918,12 @@ class ReceiverGateway:
             "action": action,
             "reason": reason,
             "sl_roi_pct": sl_roi_pct,
-            "tp1_roi_pct": 12.0,
-            "single_tp": True,
-            "tp2_roi_pct": 0.0,
+            "tp1_roi_pct": 8.0,
+            "single_tp": False,
+            "tp2_roi_pct": 12.0,
         }
+        if force_tp_rebuild:
+            payload["force_tp_rebuild"] = True
         if str(action).upper() == "CLOSE":
             # Per-position proof-of-intent: prevents stale loops / accidental
             # flatten-all scripts from batch-closing unrelated positions.
@@ -1284,6 +1261,11 @@ class LivePositionGuardian:
                         "thread_key": thread_key,
                         "errors": [],
                         "ai_allowed": ai_allowed,
+                        "peak_roi_pct": (
+                            state.peak_roi_pct
+                            if math.isfinite(state.peak_roi_pct)
+                            else pos.roi_pct
+                        ),
                         "position_age_seconds": max(0.0, now - state.first_seen_ts),
                         "regime_flip_min_hold_seconds": float(
                             getattr(self.settings, "guardian_regime_flip_min_hold_seconds", 900.0)
@@ -1387,6 +1369,43 @@ class LivePositionGuardian:
             float(row.get("new_sl_roi_pct") or 0.0),
             row.get("reason"),
         )
+        action = str(row.get("action") or "")
+        if action and action not in {"HOLD_SL", "NO_ACTION"}:
+            try:
+                from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+                lesson = {
+                    "narrative": (
+                        f"{str(row.get('broker') or '').upper()} {row.get('symbol')} "
+                        f"{row.get('side')} {action} at {float(row.get('roi_pct') or 0.0):+.2f}% ROI"
+                    ),
+                    "kind": "guardian_action",
+                    "broker": row.get("broker"),
+                    "symbol": row.get("symbol"),
+                    "side": row.get("side"),
+                    "action": action,
+                    "roi_pct": round(float(row.get("roi_pct") or 0.0), 4),
+                    "sl": row.get("new_sl"),
+                    "tp": row.get("new_tp") or row.get("tp"),
+                    "mode": row.get("mode") or "live",
+                    "reason": row.get("reason"),
+                    "timestamp": int(time.time() * 1000),
+                }
+                asyncio.create_task(
+                    asyncio.to_thread(get_qdrant_rag_memory().record_lesson, lesson)
+                )
+            except Exception as exc:
+                logger.debug("guardian Qdrant lesson skipped: %s", exc)
+            try:
+                tg_line = (
+                    f"{str(row.get('broker') or '').upper()} | {row.get('symbol')} | "
+                    f"{row.get('side')} | Action: {action} | "
+                    f"ROI: {float(row.get('roi_pct') or 0.0):+.2f}% | "
+                    f"SL: {row.get('new_sl')} | TP: {row.get('new_tp') or row.get('tp') or '-'}"
+                )
+                asyncio.create_task(self.gateway.send_telegram(tg_line))
+            except Exception as exc:
+                logger.debug("guardian Telegram action alert skipped: %s", exc)
 
     async def _publish(self, *, seen: set[str], errors: list[str]) -> None:
         payload = self._build_state_payload(errors=errors, seen=seen)

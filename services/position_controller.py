@@ -369,8 +369,8 @@ class PositionController:
 
 
 MASTER_CONTROLLER_TICK_SECONDS = 15.0
-MASTER_TARGET_LIVE_SLOTS = 3
-MASTER_TARGET_DEMO_SLOTS = 3
+MASTER_TARGET_LIVE_SLOTS = 15
+MASTER_TARGET_DEMO_SLOTS = 15
 
 
 class MasterPositionController:
@@ -477,6 +477,27 @@ class MasterPositionController:
             live_count = len(live_positions)
             demo_count = len(demo_positions)
 
+            # Dynamic per-broker capacity from free USDT headroom (85% cap).
+            from services.capacity import dynamic_capacity, total_max_slots
+
+            live_counts = {"binance": 0, "bybit": 0, "okx": 0}
+            for p in live_positions:
+                b = str(p.get("broker") or p.get("exchange") or "").strip().lower()
+                if b in live_counts:
+                    live_counts[b] += 1
+            balances = getattr(self.gateway, "last_balances", None) or {}
+            capacity = dynamic_capacity(
+                balances, live_counts,
+                max_total_margin_pct=float(
+                    getattr(self.settings, "max_total_margin_pct", 0.85) or 0.85
+                ),
+            )
+            live_max_dynamic = total_max_slots(capacity)
+            if not balances or live_max_dynamic <= 0:
+                # Balance probe unavailable: keep scanning, the receiver still
+                # rejects any order that cannot fund its minimum margin.
+                live_max_dynamic = self.target_live_slots
+
             try:
                 from services.strategy_policy import load_policy
 
@@ -487,7 +508,7 @@ class MasterPositionController:
 
             opened_live = 0
             opened_demo = 0
-            need_live = live_count < self.target_live_slots
+            need_live = live_count < live_max_dynamic
             need_demo = (
                 bool(getattr(self.settings, "demo_training_lab_enabled", True))
                 and demo_count < self.target_demo_slots
@@ -551,7 +572,13 @@ class MasterPositionController:
                     logger.debug(f"FLAT_STATE_BLOCKER probe failed: {exc}")
 
             heartbeat = (
-                f"CONTROLLER_TICK | LiveOpen={live_count}/{self.target_live_slots} "
+                f"CONTROLLER_TICK | LiveOpen={live_count}/{live_max_dynamic} "
+                f"(Bin:{capacity.get('binance', {}).get('open', 0)}/"
+                f"{capacity.get('binance', {}).get('max_slots', 0)}, "
+                f"Byb:{capacity.get('bybit', {}).get('open', 0)}/"
+                f"{capacity.get('bybit', {}).get('max_slots', 0)}, "
+                f"Okx:{capacity.get('okx', {}).get('open', 0)}/"
+                f"{capacity.get('okx', {}).get('max_slots', 0)}) "
                 f"| DemoOpen={demo_count}/{self.target_demo_slots} "
                 f"| PolicyMode={policy_mode} | Action={action}"
             )
@@ -561,7 +588,8 @@ class MasterPositionController:
                 "timestamp_utc": datetime.utcnow().isoformat() + "Z",
                 "tick": self.tick_count,
                 "live_open": live_count,
-                "target_live_slots": self.target_live_slots,
+                "target_live_slots": live_max_dynamic,
+                "dynamic_capacity": capacity,
                 "demo_open": demo_count,
                 "target_demo_slots": self.target_demo_slots,
                 "policy_mode": policy_mode,

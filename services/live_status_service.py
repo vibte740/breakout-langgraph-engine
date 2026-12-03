@@ -162,7 +162,7 @@ def write_live_status(
     allowed_sides = [str(x).upper() for x in (policy.get("allowed_sides") or ["LONG", "SHORT"])]
     strategy_mode = str(policy.get("strategy_mode") or "TREND_PULLBACK_15M")
     sl_min = float(policy.get("sl_roi_min", 0.08) or 0.08) * 100.0
-    sl_max = float(policy.get("sl_roi_max", 0.12) or 0.12) * 100.0
+    sl_max = float(policy.get("sl_roi_max", 0.08) or 0.12) * 100.0
     tp1_roi = float(policy.get("tp1_roi", 0.12) or 0.12) * 100.0
     max_margin = float(policy.get("max_margin_usdt", 6.0) or 6.0)
     cooldown_min = int(float(policy.get("post_close_symbol_cooldown_minutes", 30) or 30))
@@ -182,7 +182,7 @@ def write_live_status(
         f"  Margin          : max {max_margin:.2f} USDT per position; "
         f"{cooldown_min}m post-close symbol cooldown"
     )
-    lines.append("  Max broker slots: 3 minimum per broker; 15 global")
+    lines.append("  Max broker slots: dynamic per-broker 85% headroom; 15 global")
     if engine_mode:
         lines.append(f"  Engine mode     : {engine_mode}")
     lines.append("")

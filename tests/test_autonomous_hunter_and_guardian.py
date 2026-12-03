@@ -94,7 +94,7 @@ class _GuardianGateway:
         pass
 
 
-def test_losing_position_facing_15m_regime_flip_is_cut_reduce_only():
+def test_losing_position_facing_15m_regime_flip_is_held_exchange_sl_only():
     candles = {
         "5m": _candles([0.995 + i * 0.0002 for i in range(40)], "5m"),
         "15m": _candles([0.95 + i * 0.0016 for i in range(40)], "15m", last_volume=190),
@@ -124,12 +124,10 @@ def test_losing_position_facing_15m_regime_flip_is_cut_reduce_only():
             await runner.close()
 
     result = asyncio.run(_run())
-    assert result["action"] == "REGIME_FLIP_HARD_EXIT"
+    # No market close: a confirmed flip tightens the exchange SL to 6.5% ROI.
+    assert result["action"] == "TIGHTEN_LOSS_SL"
     assert result["executed"] is True
-    assert gateway.actions and gateway.actions[0]["action"] == "CLOSE"
-    assert "15m" in gateway.actions[0]["reason"]
-    assert gateway.telegram
-    assert "trend reversal" in gateway.telegram[0].lower()
+    assert gateway.actions and gateway.actions[0]["action"] == "TIGHTEN_SL"
 
 
 def _hunter_market_data() -> dict[str, dict[str, list[list[float]]]]:
@@ -226,6 +224,7 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
                 "tp2": signal.take_profit_2,
                 "expected_sl": levels.sl_price,
                 "expected_tp1": levels.tp1_price,
+                "expected_tp2": levels.tp2_price,
             }
         )
         return {"ok": True}
@@ -263,7 +262,7 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
     for item in captured:
         assert item["sl"] == pytest.approx(item["expected_sl"], rel=1e-6)
         assert item["tp1"] == pytest.approx(item["expected_tp1"], rel=1e-6)
-        assert item["tp2"] == 0
+        assert item["tp2"] == pytest.approx(item["expected_tp2"], rel=1e-6)
     assert "Open=0" in hunter.heartbeat_line()
     assert "Breakout:1" in hunter.heartbeat_line()
     assert "Pullback:1" in hunter.heartbeat_line()

@@ -10,14 +10,18 @@ import pytest
 from config.settings import Settings
 from graph.guardian_graph import (
     ACTION_ATTACH_MISSING_SL,
+    ACTION_EXIT,
     ACTION_HOLD,
+    ACTION_PROFIT_TAKE_NO_TP,
     ACTION_RATCHET_PROFIT,
     ACTION_REGIME_FLIP_EXIT,
-    ACTION_PROFIT_TAKE_NO_TP,
     ACTION_RESTORE_SL,
+    ACTION_TIGHTEN_BREAKEVEN,
+    ACTION_TIGHTEN_LOSS_SL,
     ACTION_WIDEN_SL,
     GuardianGraphRunner,
     MAX_DYNAMIC_SL_ROI,
+    RECEIVER_ACTION,
     clamp_target_sl_roi,
     create_guardian_graph,
     deterministic_ai_fallback,
@@ -138,7 +142,7 @@ def test_naked_position_attaches_missing_sl_and_notifies():
     assert result["executed"] is True
     # Receiver-native verb + canonical action are both tracked.
     assert gateway.actions[0]["action"] == "PROTECT"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.0)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.8)
     assert gateway.telegram
     assert ACTION_ATTACH_MISSING_SL in result["action_row"]["action"]
 
@@ -156,14 +160,11 @@ def test_stop_hunt_uses_deterministic_fallback_with_capped_widen():
             await runner.close()
 
     result = asyncio.run(_run())
-    assert result["action"] == ACTION_WIDEN_SL
+    # Uniform 8% SL: widening is disabled and no market close is submitted.
+    assert result["action"] == ACTION_HOLD
     assert result["ai_used"] is False
-    assert result["target_sl_roi"] <= MAX_DYNAMIC_SL_ROI == 0.12
-    assert gateway.actions[0]["action"] == "WIDEN_SL"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-12.0)
-    assert "Stop-Loss Update" in gateway.telegram[0]
-    assert "WIDEN_SL_TO_10_ROI" in gateway.telegram[0]
-    assert "Conf:" in gateway.telegram[0]
+    assert result["executed"] is False
+    assert gateway.actions == []
 
 
 def test_profit_lock_ratchets_into_profit_at_plus_9_roi():
@@ -187,9 +188,9 @@ def test_profit_lock_ratchets_into_profit_at_plus_9_roi():
 
     result = asyncio.run(_run())
     assert result["action"] == ACTION_RATCHET_PROFIT
-    assert result["target_sl_roi"] == pytest.approx(0.03)
+    assert result["target_sl_roi"] == pytest.approx(0.045)
     assert gateway.actions[0]["action"] == "TIGHTEN_SL"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(3.0)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(4.5)
     assert "RATCHET_PROFIT_SL" in gateway.telegram[0]
 
 
@@ -233,13 +234,13 @@ def test_deepseek_node_accepts_structured_json_and_caps_target():
                 await runner.close()
 
     result = asyncio.run(_run())
-    assert result["action"] == ACTION_WIDEN_SL
+    assert result["action"] == ACTION_HOLD
     assert result["ai_used"] is True
     assert result["confidence"] == pytest.approx(0.88)
-    assert "wick sweep" in result["reasoning"]
-    # Even when DeepSeek asks for 15% ROI, it is strictly clamped at the 12% ROI MAX.
-    assert result["target_sl_roi"] == pytest.approx(0.12)
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-12.0)
+    assert "widening is disabled" in result["reasoning"]
+    # Even when DeepSeek asks for 15% ROI, widening past the 8% cap is refused.
+    assert result["target_sl_roi"] is None
+    assert gateway.actions == []
 
 
 def test_timeout_falls_back_deterministically():
@@ -267,8 +268,8 @@ def test_timeout_falls_back_deterministically():
 
     result = asyncio.run(_run())
     assert result["ai_fallback"] is True
-    assert result["action"] == ACTION_WIDEN_SL
-    assert result["executed"] is True
+    assert result["action"] == ACTION_HOLD
+    assert result["executed"] is False
 
 
 def test_deterministic_fallback_holds_when_no_sweep():
@@ -314,15 +315,15 @@ def test_guardian_telegram_message_has_every_required_field():
         assert expected in text
 
 
-def test_clamp_target_sl_roi_strictly_enforces_12_pct_cap():
-    assert MAX_DYNAMIC_SL_ROI == 0.12
-    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.12)
-    assert clamp_target_sl_roi(0.12) == pytest.approx(0.12)
-    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.12)
-    assert clamp_target_sl_roi(-0.08) == pytest.approx(-0.08)
+def test_clamp_target_sl_roi_strictly_enforces_8_8_pct_cap():
+    assert MAX_DYNAMIC_SL_ROI == 0.088
+    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.088)
+    assert clamp_target_sl_roi(0.088) == pytest.approx(0.088)
+    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.088)
+    assert clamp_target_sl_roi(-0.088) == pytest.approx(-0.088)
 
 
-def test_regime_flip_in_drawdown_triggers_immediate_hard_exit_never_widens():
+def test_regime_flip_in_drawdown_never_market_closes_never_widens():
     # Bullish 5m & 15m trend breakout against a losing SHORT (-6.5% ROI).
     closes_5m = [0.995 + (0.025 * i / 99.0) for i in range(100)]
     closes_5m[-1] = 1.025
@@ -346,14 +347,14 @@ def test_regime_flip_in_drawdown_triggers_immediate_hard_exit_never_widens():
             await runner.close()
 
     result = asyncio.run(_run())
-    assert result["action"] == ACTION_REGIME_FLIP_EXIT
-    assert result["executed"] is True
-    assert gateway.actions[0]["action"] == "CLOSE"
-    assert gateway.actions[0]["sl_roi_pct"] is None
-    assert "CLOSED (reduce-only)" in gateway.telegram[0]
+    # No market close: a confirmed flip tightens the exchange SL to 6.5% ROI.
+    assert result["action"] == ACTION_TIGHTEN_LOSS_SL
+    assert result["target_sl_roi"] == pytest.approx(0.065)
+    assert gateway.actions[0]["action"] == "TIGHTEN_SL"
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-6.5)
 
 
-def test_overwide_exchange_sl_is_immediately_tightened_to_10_pct_cap():
+def test_overwide_exchange_sl_is_immediately_tightened_to_8_pct_cap():
     gateway = _FakeGateway()
     # Live position with legacy 15% ROI exchange SL (1.03 at 5x) while at -2% ROI.
     pos = _position(mark_price=1.004, current_sl=1.03)
@@ -371,8 +372,8 @@ def test_overwide_exchange_sl_is_immediately_tightened_to_10_pct_cap():
     assert result["action"] == ACTION_RESTORE_SL
     assert result["executed"] is True
     assert gateway.actions[0]["action"] == "RESTORE_SL"
-    assert abs(gateway.actions[0]["sl_roi_pct"]) <= 10.0
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.0)
+    assert abs(gateway.actions[0]["sl_roi_pct"]) <= 8.8
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.8)
 
 
 def _flip_gateway() -> _FakeGateway:
@@ -424,14 +425,14 @@ def test_young_position_is_not_closed_even_after_loss_threshold():
     assert gateway.actions == []
 
 
-def test_mature_position_with_meaningful_loss_can_regime_flip_exit():
+def test_mature_position_with_meaningful_loss_does_not_market_close():
     result, gateway = _run_flip_case(mark_price=1.005, age_seconds=400)
-    assert result["action"] == ACTION_REGIME_FLIP_EXIT
-    assert result["executed"] is True
-    assert gateway.actions[0]["action"] == "CLOSE"
+    assert result["action"] == ACTION_HOLD
+    assert result["executed"] is False
+    assert gateway.actions == []
 
 
-def test_profitable_position_without_any_tp_takes_profit_fallback():
+def test_profitable_position_without_any_tp_attaches_native_tp1_not_market_close():
     gateway = _FakeGateway()
     # SHORT +4% ROI (mark 0.992 at 5x), no TP legs at all.
     pos = _position(mark_price=0.992, current_sl=0.985, tp_count=0)
@@ -446,10 +447,10 @@ def test_profitable_position_without_any_tp_takes_profit_fallback():
             await runner.close()
 
     result = asyncio.run(_run())
-    assert result["action"] == ACTION_PROFIT_TAKE_NO_TP
+    assert result["action"] == ACTION_ATTACH_MISSING_SL
     assert result["executed"] is True
-    assert gateway.actions[0]["action"] == "CLOSE"
-    assert "Profit Take Fallback" in gateway.telegram[0] or "PROFIT_TAKE_NO_TP_FALLBACK" in gateway.telegram[0]
+    assert gateway.actions[0]["action"] == "PROTECT"
+    assert all(action["action"] != "CLOSE" for action in gateway.actions)
 
 
 def test_profitable_position_with_tps_present_is_not_fallback_closed():
@@ -468,3 +469,31 @@ def test_profitable_position_with_tps_present_is_not_fallback_closed():
     result = asyncio.run(_run())
     assert result["action"] != ACTION_PROFIT_TAKE_NO_TP
     assert not gateway.actions
+
+
+def test_plus_5_roi_moves_exchange_sl_to_fee_covered_breakeven_not_close():
+    gateway = _FakeGateway()
+    # LONG +5.0% ROI at 5x (mark 1.010), current SL still at -5% ROI.
+    pos = _position(side="LONG", entry_price=1.0, mark_price=1.010, current_sl=0.99, tp_count=1)
+
+    async def _run():
+        runner = GuardianGraphRunner(
+            gateway=gateway, ai_enabled=False, use_memory=True, state_path=None
+        )
+        try:
+            return await runner.ainvoke({"position": pos})
+        finally:
+            await runner.close()
+
+    result = asyncio.run(_run())
+    assert result["action"] == ACTION_TIGHTEN_BREAKEVEN
+    assert result["target_sl_roi"] == pytest.approx(0.008)
+    assert gateway.actions[0]["action"] == "TIGHTEN_SL"
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(0.8)
+    assert all(action["action"] != "CLOSE" for action in gateway.actions)
+
+
+def test_automated_close_actions_have_no_receiver_verb():
+    assert ACTION_EXIT not in RECEIVER_ACTION
+    assert ACTION_REGIME_FLIP_EXIT not in RECEIVER_ACTION
+    assert ACTION_PROFIT_TAKE_NO_TP not in RECEIVER_ACTION

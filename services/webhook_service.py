@@ -220,7 +220,7 @@ class WebhookService:
             broker_max_margin = float(MAX_MARGIN_USDT)
         elif broker == "okx":
             broker_min_margin = float(
-                getattr(self.settings, "okx_min_margin_usdt", 3.5) or 3.5
+                getattr(self.settings, "okx_min_margin_usdt", 3.8) or 3.8
             )
             broker_max_margin = float(
                 getattr(self.settings, "okx_max_margin_usdt", 4.6) or 4.6
@@ -255,11 +255,30 @@ class WebhookService:
             sl_roi_pct_out = round(float(getattr(self.settings, "sl_roi_pct", 0.08)) * 100.0, 4)
 
         if is_demo_trainer:
+            # DEMO practice keeps the 1:1 single-TP training bracket.
             tp1_roi_pct_out = 12.0
-        elif _is_lg and raw_tp1_roi_pct is not None:
-            tp1_roi_pct_out = round(max(1.0, min(12.0, float(raw_tp1_roi_pct))), 4)
+            tp2_roi_pct_out = 0.0
+            single_tp_out = True
+            tp1_close_out = 1.0
+            tp2_close_out = 0.0
+            tp2_price_out = 0.0
         else:
-            tp1_roi_pct_out = round(float(policy_get("tp1_roi", 0.12)) * 100.0, 4)
+            if _is_lg and raw_tp1_roi_pct is not None:
+                tp1_roi_pct_out = round(max(1.0, min(15.0, float(raw_tp1_roi_pct))), 4)
+            else:
+                tp1_roi_pct_out = round(float(policy_get("tp1_roi", 0.08)) * 100.0, 4)
+            raw_tp2 = payload.get("tp2") or payload.get("take_profit_2")
+            try:
+                tp2_price_out = float(raw_tp2) if raw_tp2 else 0.0
+            except (TypeError, ValueError):
+                tp2_price_out = 0.0
+            tp2_roi_pct_out = round(
+                float(payload.get("tp2_roi_pct") or policy_get("tp2_roi", 0.12) * 100.0),
+                4,
+            )
+            single_tp_out = bool(policy_get("single_tp_only", False))
+            tp1_close_out = float(payload.get("tp1_close_pct") or policy_get("tp1_close_pct", 0.60))
+            tp2_close_out = float(payload.get("tp2_close_pct") or policy_get("tp2_close_pct", 0.40))
 
         # Inject the shared webhook secret into the JSON body — the execution
         # receiver validates payload["secret"] (not just the HMAC header).
@@ -279,11 +298,11 @@ class WebhookService:
                 "market_type": "PERPETUAL",
                 "sl_roi_pct": sl_roi_pct_out,
                 "tp1_roi_pct": tp1_roi_pct_out,
-                "single_tp": True if is_demo_trainer else bool(policy_get("single_tp_only", True)),
-                "tp2": 0,
-                "tp2_roi_pct": 0.0,
-                "tp1_close_pct": 1.0,
-                "tp2_close_pct": 0.0,
+                "single_tp": single_tp_out,
+                "tp2": tp2_price_out,
+                "tp2_roi_pct": tp2_roi_pct_out,
+                "tp1_close_pct": tp1_close_out,
+                "tp2_close_pct": tp2_close_out,
             }
             if self.settings.webhook_secret:
                 payload = {**payload, "secret": self.settings.webhook_secret}

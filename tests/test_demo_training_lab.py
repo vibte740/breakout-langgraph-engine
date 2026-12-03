@@ -425,7 +425,9 @@ async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(
     assert updated["strategy_mode"] == "TREND_PULLBACK_15M"
     assert "LONG" in updated["allowed_sides"]
     assert updated["max_margin_usdt"] <= 6.0
-    assert updated["single_tp_only"] is True
+    assert updated["single_tp_only"] is False
+    assert updated["tp1_roi"] == pytest.approx(0.08)
+    assert updated["tp2_roi"] == pytest.approx(0.12)
     assert updated["post_close_symbol_cooldown_minutes"] >= 30
 
 
@@ -477,8 +479,8 @@ async def test_master_position_controller_wakes_scanner_and_emits_heartbeat(tmp_
         hunter=hunter,
         demo_lab=demo_lab,
         tick_seconds=15.0,
-        target_live_slots=3,
-        target_demo_slots=3,
+        target_live_slots=15,
+        target_demo_slots=15,
     )
     summary = await ctrl.tick()
     assert hunter.called == 1
@@ -486,7 +488,7 @@ async def test_master_position_controller_wakes_scanner_and_emits_heartbeat(tmp_
     assert summary["action"] == "OPENING_NEW"
     assert (
         summary["heartbeat"]
-        == "CONTROLLER_TICK | LiveOpen=0/3 | DemoOpen=0/3 | PolicyMode=CAPITAL_PROTECTION_STANDBY | Action=OPENING_NEW"
+        == "CONTROLLER_TICK | LiveOpen=0/15 (Bin:0/0, Byb:0/0, Okx:0/0) | DemoOpen=0/15 | PolicyMode=CAPITAL_PROTECTION_STANDBY | Action=OPENING_NEW"
     )
 
 

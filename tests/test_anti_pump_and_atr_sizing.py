@@ -85,15 +85,14 @@ def test_high_atr_coin_gets_atr_stop_and_single_tp_only():
         atr_pct_15m=2.0,
         leverage=5,
         tick_size=0.01,
-        min_risk_reward=1.25,
+        min_risk_reward=0.90,
     )
     assert levels is not None
-    # Raw 1.8 * 2.0% = 3.6% price (18% ROI) is capped so that a fixed
-    # 12% ROI TP1 still yields at least 1.25 R:R -> 9.6% ROI stop.
-    assert levels.sl_roi_pct == pytest.approx(9.6, abs=0.05)
-    assert levels.tp1_roi_pct == pytest.approx(12.0, abs=0.05)
-    assert levels.tp1_roi_pct / levels.sl_roi_pct >= 1.25
-    assert levels.tp1_price < 170.30 < levels.sl_price
+    # ~1:1 primary: SL 8.8%, TP1 8.0% (60%), TP2 12.0% runner (40%).
+    assert levels.sl_roi_pct == pytest.approx(8.8, abs=0.05)
+    assert levels.tp1_roi_pct == pytest.approx(8.0, abs=0.05)
+    assert levels.tp2_roi_pct == pytest.approx(12.0, abs=0.05)
+    assert levels.tp2_price < levels.tp1_price < 170.30 < levels.sl_price
 
 
 def test_low_atr_coin_respects_minimum_atr_stop_band():
@@ -105,5 +104,6 @@ def test_low_atr_coin_respects_minimum_atr_stop_band():
         tick_size=0.01,
     )
     assert levels is not None
-    assert 8.0 <= levels.sl_roi_pct <= 12.0
-    assert levels.tp1_roi_pct > levels.sl_roi_pct
+    assert levels.sl_roi_pct == pytest.approx(8.8, abs=0.05)
+    assert levels.tp1_roi_pct == pytest.approx(8.0, abs=0.05)
+    assert levels.tp2_roi_pct == pytest.approx(12.0, abs=0.05)
