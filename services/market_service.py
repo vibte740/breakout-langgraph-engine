@@ -192,6 +192,30 @@ class MarketService:
                     logger.warning(f"Failed to fetch OHLCV for {symbol} ({resolved_symbol}) {timeframe} on {ex_id}: {e}")
         return []
 
+    async def fetch_spread_pct(
+        self, symbol: str, market_type: str = "futures"
+    ) -> float | None:
+        """Best-effort top-of-book spread as a fraction of mid price."""
+        candidates = self._iter_exchanges_for_symbol(symbol)
+        for ex_id, client, resolved_symbol in candidates:
+            async with self._rate_limited():
+                try:
+                    ticker = await client.fetch_ticker(resolved_symbol)
+                except Exception as exc:
+                    logger.debug(f"Spread fetch failed {symbol} on {ex_id}: {exc}")
+                    continue
+            try:
+                bid = float(ticker.get("bid") or 0.0)
+                ask = float(ticker.get("ask") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if bid <= 0 or ask <= 0 or ask < bid:
+                continue
+            mid = (ask + bid) / 2.0
+            if mid > 0:
+                return (ask - bid) / mid
+        return None
+
     async def fetch_multi_timeframe_ohlcv(
         self,
         symbol: str,

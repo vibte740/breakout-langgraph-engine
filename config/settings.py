@@ -103,17 +103,19 @@ class Settings(BaseSettings):
     min_breakout_volume_multiplier: float = Field(default=1.75, description="Minimum closed-1m breakout volume (x 20-bar avg)")
     min_candle_body_ratio: float = Field(default=0.35, description="Min directional candle body / range ratio")
     require_candle_body: bool = Field(default=False, description="Require clean directional candle body (off to restore trade flow)")
-    max_breakout_wick_ratio: float = Field(default=0.35, description="Max rejection wick as fraction of closed 1m candle range")
-    exhaustion_atr_mult: float = Field(default=1.8, description="Reject 1m trigger candles whose range exceeds this ATR(1m) multiple")
-    max_single_bar_spike_pct: float = Field(default=0.01, description="Reject 1m trigger candles with a single-bar range > 1.0%")
-    impulse_window_seconds: float = Field(default=90.0, description="Max seconds after the 1m close to enter the impulse")
-    max_entry_chase_atr_mult: float = Field(default=0.25, description="Max ATR(1m) chase from the 1m breakout candle close")
+    max_breakout_wick_ratio: float = Field(default=0.35, description="Max rejection wick as fraction of closed 5m candle range")
+    exhaustion_atr_mult: float = Field(default=1.8, description="Reject 5m confirmation candles whose range exceeds this ATR(5m) multiple")
+    max_single_bar_spike_pct: float = Field(default=0.01, description="Reject 5m confirmation candles with a single-bar range > 1.0%")
+    impulse_window_seconds: float = Field(default=30.0, description="Max seconds after the 5m close to enter the impulse")
+    max_entry_chase_atr_mult: float = Field(default=0.25, description="Max ATR(5m) chase from the 5m breakout candle close")
     enable_macd_fallback: bool = Field(default=False, description="Allow MACD fallback signals (still must pass the closed-candle impulse gate)")
     max_concurrent_positions: int = Field(default=15, description="Max concurrent open positions across all broker/mode slots")
-    max_position_notional_usd: float = Field(default=0.0, description="Hard cap per-position notional in USD (0 = disabled; 25% balance sizing authoritative)")
+    max_position_notional_usd: float = Field(default=250.0, description="Hard cap per-position notional in USD (50 USDT margin at 5x)")
     min_position_notional_usd: float = Field(default=75.0, description="Minimum per-position notional in USD (15 USDT margin at 5x)")
     min_position_margin_usdt: float = Field(default=15.0, description="Minimum initial margin per position in USDT")
+    max_position_margin_usdt: float = Field(default=50.0, description="Maximum initial margin per position in USDT")
     min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
+    blocked_symbols: str = Field(default="LIGHTUSDT,BARDUSDT,HANAUSDT,AGTUSDT,AKEUSDT", description="Comma-separated perpetual tickers blocked from entries")
 
     # Fresh 1m breakout pulse gate (no late entries)
     stale_pulse_max_age_seconds: int = Field(default=55, description="Max age of breakout pulse before entry is stale")
@@ -145,9 +147,9 @@ class Settings(BaseSettings):
     live_discovery_max_depth_checks: int = Field(default=20, description="Max orderbook depth checks per discovery refresh")
     live_discovery_max_candidates: int = Field(default=120, description="Cap on live-discovered candidates per refresh")
 
-    # 80% balance margin cap (3 x 25% positions) + 5x isolated leverage guard
+    # 50% balance margin cap + 5x isolated leverage guard
     target_leverage: int = Field(default=5, description="Target isolated leverage for perpetual scalps")
-    max_total_margin_pct: float = Field(default=0.80, description="Max total used margin as fraction of account balance")
+    max_total_margin_pct: float = Field(default=0.50, description="Max total used margin as fraction of account balance")
     max_sl_distance_pct: float = Field(default=0.045, description="Max SL distance from entry for 5x safety (4.5%)")
 
     # Scanner Configuration
@@ -167,9 +169,9 @@ class Settings(BaseSettings):
     min_24h_volume_usd: float = Field(default=5_000_000, description="Minimum 24h volume in USD")
     min_market_cap_usd: float = Field(default=500_000_000.0, description="Minimum coin market cap in USD ($500M)")
 
-    # Timeframes: 1m trigger + 5m/15m structure alignment
-    primary_timeframe: str = Field(default="1m", description="Closed-candle trigger timeframe")
-    structure_timeframe: str = Field(default="5m", description="Intermediate structure timeframe")
+    # Timeframes: 5m closed-candle confirmation + 15m bias
+    primary_timeframe: str = Field(default="5m", description="Closed-candle confirmation timeframe")
+    structure_timeframe: str = Field(default="5m", description="Deprecated alias for the primary structure timeframe")
     confirmation_timeframe: str = Field(default="15m", description="Higher-timeframe bias/clear-path timeframe")
 
     # Persistence

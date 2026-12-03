@@ -377,9 +377,9 @@ class StrategyService:
         if candle_range <= 0 or close_px <= 0:
             return None
         open_ts = int(getattr(last, "timestamp", 0) or 0)
-        # CCXT candle timestamps are bar-open times. The trigger timeframe is 1m
+        # CCXT candle timestamps are bar-open times. The confirmation timeframe is 5m
         # (60s); fall back to 5m (300s) for legacy 5m market data.
-        tf = str(getattr(market_data, "timeframe", "1m") or "1m").strip().lower()
+        tf = str(getattr(market_data, "timeframe", "5m") or "5m").strip().lower()
         bar_ms = 60_000 if tf in {"1m", "1min", "min", "minute"} else 300_000
         close_ts = (open_ts + bar_ms) if open_ts > 0 else 0
         return {
@@ -476,14 +476,14 @@ class StrategyService:
         diagnostics: dict[str, Any] | None = None,
     ) -> BreakoutSignal | None:
         """
-        Detect a strict closed-1m-candle Donchian breakout/impulse.
+        Detect a strict closed-5m-candle Donchian breakout/impulse.
 
-        The just-closed 1m candle must:
+        The just-closed 5m candle must:
           - close cleanly beyond the prior Donchian level,
           - align with the 5m and 15m EMA/BOS bias,
           - have a directional body with a small rejection wick (<= 35% of range),
-          - print >= 1.75x the 20-bar average 1m volume,
-          - not be exhausted (> 1.8 * ATR(1m) or > 1.0% single-bar range).
+          - print >= 1.75x the 20-bar average 5m volume,
+          - not be exhausted (> 1.8 * ATR(5m) or > 1.0% single-bar range).
         Live price must still be beyond the breakout level (no re-entry/bounce).
         """
         current_price = market_data.current_price
@@ -515,7 +515,7 @@ class StrategyService:
         # Exhausted blow-off / capitulation candle: the move has already spent itself.
         if candle and atr > 0 and float(candle["range"]) > self.exhaustion_atr_mult * atr:
             _mark(
-                "exhausted_1m_candle",
+                "exhausted_5m_candle",
                 candle_range=float(candle["range"]),
                 range_atr=float(candle["range"]) / atr,
                 max_atr=self.exhaustion_atr_mult,
@@ -537,7 +537,7 @@ class StrategyService:
         elif ref_price < donchian_low:
             direction = "short"
 
-        # Hybrid-timeframe gate: the 1m trigger must agree with both the 5m and
+        # Hybrid-timeframe gate: the 5m trigger must agree with both the 5m and
         # 15m EMA/BOS bias. Missing/neutral bias fails closed in production.
         if self.require_htf_alignment and direction:
             wanted = "bullish" if direction == "long" else "bearish"

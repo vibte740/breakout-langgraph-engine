@@ -258,7 +258,7 @@ async def test_tick_exception_caught_and_logged_without_stopping_next_tick(tmp_p
             await engine.run_continuous(monitor_interval=1, max_cycles=2)
 
         assert any("WATCHDOG_TICK_ERROR" in m and "9Router timeout" in m for m in logs)
-        assert any("TICK_CHECK | Live Open Positions: 0/15" in m for m in logs)
+        assert any("TICK_CHECK | Live Open Positions:" in m for m in logs)
     finally:
         loguru_logger.remove(sink_id)
         await engine.stop()

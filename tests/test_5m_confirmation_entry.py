@@ -1,4 +1,4 @@
-"""Hybrid 5m/15m structure + closed 1m breakout/impulse entry tests (5x)."""
+"""Closed 5m confirmation + 15m structure entry tests (5x)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from config.settings import Settings
-from graph.nodes import evaluate_1m_impulse_gate, execute_trade_node
+from graph.nodes import evaluate_5m_impulse_gate, execute_trade_node
 from models.state import (
     AIGatekeeperDecision,
     OHLCV,
@@ -39,7 +39,7 @@ def _market_data(
 ) -> MarketData:
     now_ms = int(time.time() * 1000)
     close_ts = now_ms - int(age_s * 1000)
-    open_ts = close_ts - 60_000
+    open_ts = close_ts - 300_000
     if direction == "long":
         o, c = 100.2, 100.9
         h, l = c + 0.1, o
@@ -55,7 +55,7 @@ def _market_data(
     ]
     return MarketData(
         symbol=SYM,
-        timeframe="1m",
+        timeframe="5m",
         ohlcv=prior + [last],
         current_price=float(live_price if live_price is not None else c),
         closed_candle_close=c,
@@ -144,20 +144,20 @@ def _fake_market() -> SimpleNamespace:
 async def _run_execute(signal, market_data):
     state = create_initial_state(
         symbols=[SYM],
-        thread_id="perp_breakout:binance:BTC/USDT:USDT:1m",
+        thread_id="perp_breakout:binance:BTC/USDT:USDT:5m",
         exchange="binance",
     )
     state["market_data"][SYM] = market_data
     state["breakout_signals"][SYM] = signal
     state["ai_decisions"][SYM] = AIGatekeeperDecision(
-        symbol=SYM, action="approve", confidence=0.9, reasoning="clean 1m impulse"
+        symbol=SYM, action="approve", confidence=0.9, reasoning="clean 5m impulse"
     )
     webhook = SimpleNamespace(
         send_signal=AsyncMock(
             return_value={
                 "success": True,
                 "status_code": 200,
-                "response": {"status": "ok", "order_id": "ord-1m"},
+                "response": {"status": "ok", "order_id": "ord-5m"},
             }
         )
     )
@@ -175,7 +175,7 @@ async def _run_execute(signal, market_data):
 
 
 @pytest.mark.asyncio
-async def test_valid_long_and_short_1m_breakouts_dispatch_exact_5x_roi_levels():
+async def test_valid_long_and_short_5m_breakouts_dispatch_exact_5x_roi_levels():
     strategy = _strategy()
     lev = 5.0
     for direction in ("long", "short"):
@@ -206,7 +206,7 @@ async def test_valid_long_and_short_1m_breakouts_dispatch_exact_5x_roi_levels():
             assert payload["tp2"] == pytest.approx(entry * (1 - 0.12 / lev))
         assert payload["leverage"] == 5
         assert payload["origin"] == "lg"
-        assert payload["timeframe"] == "1m"
+        assert payload["timeframe"] == "5m"
         assert payload["tp_levels"][0]["close_pct"] == pytest.approx(0.50)
         assert payload["tp_levels"][1]["close_pct"] == pytest.approx(0.50)
         assert payload["tp_levels"][2]["close_pct"] == pytest.approx(0.0)
@@ -221,24 +221,24 @@ def test_htf_bias_misalignment_is_rejected():
     assert diag["bias_15m"] == "bearish"
 
 
-def test_late_entry_after_90s_is_rejected():
+def test_late_entry_after_30s_is_rejected():
     md = _market_data(direction="long", age_s=5.0)
     signal = _strategy().detect_breakout(md)
     assert signal is not None
     close_ts_s = signal.breakout_candle_close_ts / 1000.0
-    ok, reason, details = evaluate_1m_impulse_gate(signal, md, now_ts=close_ts_s + 91.0)
+    ok, reason, details = evaluate_5m_impulse_gate(signal, md, now_ts=close_ts_s + 31.0)
     assert ok is False
-    assert reason == "late_1m_window_elapsed"
-    assert details["age_s"] > 90
+    assert reason == "late_5m_window_elapsed"
+    assert details["age_s"] > 30
 
 
-def test_exhausted_1m_spike_is_rejected():
+def test_exhausted_5m_spike_is_rejected():
     md = _market_data(direction="long")
     md.ohlcv[-1].high = md.ohlcv[-1].close + 1.2  # range 1.3 > 1.8 * 0.6
     diag: dict = {}
     signal = _strategy().detect_breakout(md, diagnostics=diag)
     assert signal is None
-    assert diag["reason"] == "exhausted_1m_candle"
+    assert diag["reason"] == "exhausted_5m_candle"
     assert diag["range_atr"] > 1.8
 
 
@@ -291,7 +291,7 @@ def test_chase_beyond_025_atr_is_rejected():
     signal = _strategy().detect_breakout(md)
     assert signal is not None
     md.current_price = signal.breakout_candle_close - (0.25 * signal.atr) - 0.01
-    ok, reason, details = evaluate_1m_impulse_gate(signal, md)
+    ok, reason, details = evaluate_5m_impulse_gate(signal, md)
     assert ok is False
     assert reason == "overextended_entry"
     assert details["chase_atr"] > 0.25
@@ -299,12 +299,12 @@ def test_chase_beyond_025_atr_is_rejected():
 
 @pytest.mark.asyncio
 async def test_execute_node_rejects_late_signal_without_dispatch():
-    md = _market_data(direction="long", age_s=95.0)
+    md = _market_data(direction="long", age_s=35.0)
     signal = _strategy().detect_breakout(md)
     assert signal is not None
     signal.confirmed = True
     result, webhook = await _run_execute(signal, md)
     decision = result["trade_decisions"][SYM]
     assert decision.status == "rejected"
-    assert decision.error == "late_1m_window_elapsed"
+    assert decision.error == "late_5m_window_elapsed"
     assert webhook.send_signal.await_count == 0

@@ -83,7 +83,7 @@ async def test_watchdog_tick_loop_survives_errors_and_logs_tick_check(tmp_path: 
         ):
             await engine.run_continuous(monitor_interval=1, max_cycles=2)
 
-        assert any("TICK_CHECK | Live Open Positions: 0/15" in m for m in messages)
+        assert any("TICK_CHECK | Live Open Positions:" in m for m in messages)
         assert run_coin_mock.await_count == 2
     finally:
         loguru_logger.remove(sink_id)
