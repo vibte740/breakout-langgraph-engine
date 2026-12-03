@@ -110,6 +110,7 @@ def atr_calibrated_levels(
     atr_pct_15m: float,
     leverage: float = 5.0,
     tick_size: float = 0.0,
+    min_risk_reward: float = 0.0,
 ) -> AtrRiskLevels | None:
     """ATR(14,15m)-calibrated SL and single 100% TP1 at 5x isolated."""
     entry = _f(entry_price)
@@ -130,6 +131,10 @@ def atr_calibrated_levels(
     # Do NOT expand it to 1.5x the SL: with a 12% ATR stop that silently
     # produced an 18% ROI TP and broke the single-TP contract.
     tp_pct = min(0.036, max(0.0, tp1_roi_target / lev))
+    # Keep R:R >= min_risk_reward by capping the ATR stop (e.g. 12% SL ->
+    # 9.6% at TP1=12% and min R:R 1.25) while never going below sl_roi_min.
+    if min_risk_reward > 0 and tp_pct > 0:
+        sl_pct = max(sl_roi_min / lev, min(sl_pct, tp_pct / min_risk_reward))
     long = _is_long(direction)
     sl_raw = entry * (1.0 - sl_pct) if long else entry * (1.0 + sl_pct)
     tp_raw = entry * (1.0 + tp_pct) if long else entry * (1.0 - tp_pct)

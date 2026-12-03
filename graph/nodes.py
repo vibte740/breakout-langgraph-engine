@@ -1536,12 +1536,27 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             stop_loss=signal.stop_loss,
         )
 
+        # Per-broker sizing envelope: OKX is a small-balance lane at
+        # $3.50-$4.60 isolated; Binance/Bybit keep the $5-$6 floor.
+        target_lev_cap = max(1, int(getattr(settings, "target_leverage", 5)))
+        broker_key = str(exchange_name or "").strip().lower()
+        if broker_key == "okx":
+            broker_min_margin = float(getattr(settings, "okx_min_margin_usdt", 3.5) or 3.5)
+            broker_max_margin = float(getattr(settings, "okx_max_margin_usdt", 4.6) or 4.6)
+            broker_min_notional = broker_min_margin * target_lev_cap
+        else:
+            broker_min_margin = float(getattr(settings, "min_position_margin_usdt", 5.0) or 5.0)
+            broker_max_margin = float(getattr(settings, "max_position_margin_usdt", 6.0) or 6.0)
+            broker_min_notional = max(
+                float(getattr(settings, "min_position_notional_usd", 25.0) or 0.0),
+                broker_min_margin * target_lev_cap,
+            )
+
         # Optional per-position notional cap (disabled by default: the receiver's
         # 25%-of-target-balance sizing is authoritative).
         try:
-            target_lev_cap = max(1, int(getattr(settings, "target_leverage", 5)))
             max_notional = float(getattr(settings, "max_position_notional_usd", 250.0) or 0.0)
-            max_margin_cap = float(getattr(settings, "max_position_margin_usdt", 7.0) or 0.0)
+            max_margin_cap = broker_max_margin
             if max_margin_cap > 0:
                 margin_notional = max_margin_cap * target_lev_cap
                 max_notional = (
@@ -1561,14 +1576,11 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         except Exception as cap_err:
             logger.warning(f"Notional cap warning for {symbol}: {cap_err}")
 
-        # Minimum meaningful position floor: 5 USDT margin at 5x => 25 USDT notional.
+        # Minimum meaningful position floor (OKX: 3.50 * 5 = 17.50 notional).
         try:
-            target_lev = max(1, int(getattr(settings, "target_leverage", 5)))
-            min_margin = float(getattr(settings, "min_position_margin_usdt", 5.0) or 0.0)
-            min_notional = max(
-                float(getattr(settings, "min_position_notional_usd", 75.0) or 0.0),
-                min_margin * target_lev,
-            )
+            target_lev = target_lev_cap
+            min_margin = broker_min_margin
+            min_notional = broker_min_notional
             if min_notional > 0 and signal.entry_price > 0:
                 current_notional = quantity * signal.entry_price
                 if current_notional < min_notional:
@@ -1617,12 +1629,15 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             total_balance = await market_svc.fetch_account_balance_usdt(exchange_name)
             used_margin = await market_svc.fetch_used_initial_margin_usdt(exchange_name)
             if total_balance and total_balance > 0:
-                max_used_margin = float(settings.max_total_margin_pct) * float(total_balance)
+                max_used_margin = min(
+                    float(settings.max_total_margin_pct) * float(total_balance),
+                    broker_max_margin,
+                )
                 new_margin = (quantity * signal.entry_price) / leverage
                 if used_margin + new_margin > max_used_margin:
                     headroom = max(0.0, max_used_margin - used_margin)
                     new_notional = headroom * leverage
-                    if headroom <= 0 or new_notional < float(settings.min_position_notional_usd):
+                    if headroom <= 0 or new_notional < broker_min_notional:
                         gate_logger.bind(symbol=symbol, reason="max_50pct_margin_cap_reached").info(
                             "execution skip | {sym} reason=max_50pct_margin_cap_reached "
                             "balance={bal:.2f} used={used:.2f} headroom={head:.2f}",
@@ -1766,10 +1781,12 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 live_open = len(get_position_monitor().active_positions)
             except Exception:
                 live_open = active_positions
-            if live_open >= settings.max_concurrent_positions:
+            # Count in-flight dispatches too, otherwise two concurrent
+            # approvals can both see the same pre-entry count and overshoot.
+            if live_open + _PENDING_ENTRIES >= settings.max_concurrent_positions:
                 gate_logger.bind(symbol=symbol, reason="max_positions").info(
                     "execution skip | {sym} reason=max_positions open={open}",
-                    sym=symbol, open=live_open,
+                    sym=symbol, open=live_open + _PENDING_ENTRIES,
                 )
                 trade_decision.status = "rejected"
                 trade_decision.error = f"max_positions ({live_open}/{settings.max_concurrent_positions})"

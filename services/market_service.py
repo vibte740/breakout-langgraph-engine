@@ -1,6 +1,14 @@
-"""CCXT async market data service for fetching trending pairs and OHLCV."""
+"""CCXT async market data service for fetching trending pairs and OHLCV.
+
+Public REST is aggressively throttled and cached so Binance's ``418``/``429``
+IP bans cannot snowball: at most ``PACE_CONCURRENCY`` in-flight requests per
+pace, a 0.35s gap between calls, a 30s ticker cache, short OHLCV TTLs, and an
+exchange-wide backoff that serves stale cache instead of retrying.
+"""
 import asyncio
 import logging
+import re
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -11,6 +19,29 @@ from config.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
+TICKER_TTL_SECONDS = 30.0
+PACE_CONCURRENCY = 2
+PACE_SECONDS = 0.35
+RATE_LIMIT_BACKOFF_SECONDS = 120.0
+OHLCV_TTL_SECONDS = {
+    "1m": 15.0,
+    "3m": 20.0,
+    "5m": 30.0,
+    "15m": 60.0,
+    "30m": 90.0,
+    "1h": 120.0,
+    "4h": 300.0,
+    "1d": 600.0,
+}
+
+
+def _looks_rate_limited(exc: BaseException | str) -> bool:
+    text = str(exc).lower()
+    return any(
+        token in text
+        for token in ("418", "429", "-1003", "too many requests", "rate limit", "banned")
+    )
+
 
 class MarketService:
     """Async CCXT wrapper for market data fetching."""
@@ -20,7 +51,116 @@ class MarketService:
         self._exchange: ccxt.Exchange | None = None
         self._exchanges: dict[str, ccxt.Exchange] = {}
         self._markets_loaded = False
-        self._semaphore = asyncio.Semaphore(10)  # Limit concurrent requests
+        self._semaphore = asyncio.Semaphore(PACE_CONCURRENCY)
+        self._pace_locks: dict[str, asyncio.Lock] = {}
+        self._last_call_ts: dict[str, float] = {}
+        self._backoff_until: dict[str, float] = {}
+        self._init_attempt_ts: dict[str, float] = {}
+        self._ticker_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._ohlcv_cache: dict[tuple[str, str, str], tuple[float, list[list[float]]]] = {}
+
+    # ------------------------------------------------------------------
+    # Rate-limit / pacing helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _now() -> float:
+        return time.monotonic()
+
+    def is_backing_off(self, exchange_id: str) -> bool:
+        return self._now() < self._backoff_until.get(exchange_id, 0.0)
+
+    def backoff_remaining(self, exchange_id: str) -> float:
+        return max(0.0, self._backoff_until.get(exchange_id, 0.0) - self._now())
+
+    def arm_backoff(self, exchange_id: str, exc: BaseException | str) -> float:
+        """Pause an exchange's public REST after 418/429. Returns seconds armed."""
+        msg = str(exc)
+        until = self._now() + RATE_LIMIT_BACKOFF_SECONDS
+        # Binance: "banned until 1796333573940"
+        match = re.search(r"banned\s+until\s+(\d{10,13})", msg, re.IGNORECASE)
+        if match:
+            raw = float(match.group(1))
+            if raw > 1e12:
+                raw /= 1000.0
+            until = max(until, self._now() + max(0.0, raw - time.time()))
+        # Standard Retry-After honouring (seconds), capped at 10 minutes.
+        retry = re.search(r"retry[-_ ]?after[^0-9]*(\d+)", msg, re.IGNORECASE)
+        if retry:
+            until = max(until, self._now() + min(600.0, float(retry.group(1))))
+        if until > self._backoff_until.get(exchange_id, 0.0):
+            self._backoff_until[exchange_id] = until
+            logger.warning(
+                "RATE_LIMIT_BACKOFF | %s public REST paused for %.0fs | %s",
+                exchange_id,
+                until - self._now(),
+                msg[:200],
+            )
+        return max(0.0, until - self._now())
+
+    async def _pace(self, exchange_id: str) -> None:
+        """Serialize calls per exchange with a minimum 0.35s gap."""
+        lock = self._pace_locks.setdefault(exchange_id, asyncio.Lock())
+        async with lock:
+            elapsed = self._now() - self._last_call_ts.get(exchange_id, 0.0)
+            if elapsed < PACE_SECONDS:
+                await asyncio.sleep(PACE_SECONDS - elapsed)
+            self._last_call_ts[exchange_id] = self._now()
+
+    def _cached_ohlcv(self, key: tuple[str, str, str]) -> tuple[float, list[list[float]]] | None:
+        return self._ohlcv_cache.get(key)
+
+    async def _ensure_exchange(self, exchange_id: str) -> None:
+        """Retry a failed exchange init at most once a minute, outside bans."""
+        if exchange_id in self._exchanges or self.is_backing_off(exchange_id):
+            return
+        now = self._now()
+        if now - self._init_attempt_ts.get(exchange_id, 0.0) < 60.0:
+            return
+        self._init_attempt_ts[exchange_id] = now
+        client = self._build_exchange_client(exchange_id)
+        try:
+            await client.load_markets()
+            self._exchanges[exchange_id] = client
+            if self._exchange is None:
+                self._exchange = client
+            self._markets_loaded = True
+            logger.info(
+                "Re-initialized %s after rate-limit pause (markets=%d)",
+                exchange_id,
+                len(client.markets),
+            )
+        except Exception as exc:
+            if _looks_rate_limited(exc):
+                self.arm_backoff(exchange_id, exc)
+            try:
+                await client.close()
+            except Exception:
+                pass
+
+    async def fetch_tickers(self, exchange_id: str) -> dict[str, Any]:
+        """Batched full-market tickers with a 30s cache and backoff guard."""
+        await self._ensure_exchange(exchange_id)
+        client = self._exchanges.get(exchange_id)
+        if client is None:
+            return {}
+        now = self._now()
+        cached = self._ticker_cache.get(exchange_id)
+        if cached and now - cached[0] < TICKER_TTL_SECONDS:
+            return cached[1]
+        if self.is_backing_off(exchange_id):
+            return cached[1] if cached else {}
+        async with self._semaphore:
+            await self._pace(exchange_id)
+            try:
+                tickers = await client.fetch_tickers()
+            except Exception as exc:
+                if _looks_rate_limited(exc):
+                    self.arm_backoff(exchange_id, exc)
+                else:
+                    logger.warning("%s: failed to fetch tickers: %s", exchange_id, exc)
+                return cached[1] if cached else {}
+        self._ticker_cache[exchange_id] = (now, tickers or {})
+        return tickers or {}
 
     async def __aenter__(self):
         await self._init_exchange()
@@ -100,6 +240,10 @@ class MarketService:
                 logger.info(f"Initialized {ex_id} ({self.settings.exchange_market_type}, markets={len(client.markets)})")
                 return ex_id, client
             except Exception as e:
+                if _looks_rate_limited(e):
+                    # Remember the ban window so a background re-init never
+                    # retries into it and extends the IP ban.
+                    self.arm_backoff(ex_id, e)
                 logger.warning(f"Failed to initialize {ex_id}: {e}")
                 try:
                     await client.close()
@@ -109,6 +253,7 @@ class MarketService:
 
         results = await asyncio.gather(*[_load_one(ex_id) for ex_id in enabled])
         self._exchanges = {ex_id: client for ex_id, client in results if client is not None}
+        self._init_attempt_ts = {ex_id: self._now() for ex_id in enabled}
         if self._exchanges:
             first_key = next(iter(self._exchanges))
             self._exchange = self._exchanges[first_key]
@@ -144,20 +289,15 @@ class MarketService:
         best_volumes: dict[str, float] = {}
 
         async def _fetch_ex_tickers(ex_id: str, client: ccxt.Exchange) -> None:
-            async with self._rate_limited():
-                try:
-                    tickers = await client.fetch_tickers()
-                except Exception as e:
-                    logger.warning(f"{ex_id}: failed to fetch tickers: {e}")
-                    return
-                for symbol, ticker in tickers.items():
-                    if not symbol.endswith("/USDT") and not symbol.endswith("USDT") and not symbol.endswith(":USDT"):
-                        continue
-                    norm_sym = symbol.split(":")[0]
-                    volume_24h = ticker.get("quoteVolume") or ticker.get("baseVolume") or 0
-                    if volume_24h and volume_24h >= self.settings.min_24h_volume_usd:
-                        if volume_24h > best_volumes.get(norm_sym, 0):
-                            best_volumes[norm_sym] = float(volume_24h)
+            tickers = await self.fetch_tickers(ex_id)
+            for symbol, ticker in (tickers or {}).items():
+                if not symbol.endswith("/USDT") and not symbol.endswith("USDT") and not symbol.endswith(":USDT"):
+                    continue
+                norm_sym = symbol.split(":")[0]
+                volume_24h = ticker.get("quoteVolume") or ticker.get("baseVolume") or 0
+                if volume_24h and volume_24h >= self.settings.min_24h_volume_usd:
+                    if volume_24h > best_volumes.get(norm_sym, 0):
+                        best_volumes[norm_sym] = float(volume_24h)
 
         await asyncio.gather(*[_fetch_ex_tickers(k, v) for k, v in self._exchanges.items()])
 
@@ -188,21 +328,48 @@ class MarketService:
         limit: int = 100,
     ) -> list[list[float]]:
         """Fetch OHLCV candles for a symbol, falling back across enabled exchanges."""
+        # Attempt recovery of an exchange that failed its initial handshake
+        # (e.g. a residual 418 ban at boot) without restarting the process.
+        for ex_id in (self.settings.get_enabled_exchanges() or []):
+            if ex_id not in self._exchanges:
+                await self._ensure_exchange(ex_id)
         candidates = self._iter_exchanges_for_symbol(symbol)
         if not candidates and self._exchange:
             candidates = [(next(iter(self._exchanges.keys()), self.settings.exchange_id), self._exchange, symbol)]
+        ttl = OHLCV_TTL_SECONDS.get(timeframe, 60.0)
         for ex_id, client, resolved_symbol in candidates:
-            async with self._rate_limited():
+            key = (ex_id, resolved_symbol, timeframe)
+            cached = self._cached_ohlcv(key)
+            now = self._now()
+            if cached and now - cached[0] < ttl:
+                return cached[1]
+            if self.is_backing_off(ex_id):
+                # Serve stale data rather than hammering a banned endpoint.
+                if cached:
+                    return cached[1]
+                continue
+            async with self._semaphore:
+                await self._pace(ex_id)
                 try:
                     ohlcv = await client.fetch_ohlcv(
                         symbol=resolved_symbol,
                         timeframe=timeframe,
                         limit=limit,
                     )
-                    if ohlcv:
-                        return ohlcv
                 except Exception as e:
-                    logger.warning(f"Failed to fetch OHLCV for {symbol} ({resolved_symbol}) {timeframe} on {ex_id}: {e}")
+                    if _looks_rate_limited(e):
+                        self.arm_backoff(ex_id, e)
+                    else:
+                        logger.warning(
+                            f"Failed to fetch OHLCV for {symbol} ({resolved_symbol}) "
+                            f"{timeframe} on {ex_id}: {e}"
+                        )
+                    if cached:
+                        return cached[1]
+                    continue
+            if ohlcv:
+                self._ohlcv_cache[key] = (self._now(), ohlcv)
+                return ohlcv
         return []
 
     async def fetch_spread_pct(
@@ -211,12 +378,10 @@ class MarketService:
         """Best-effort top-of-book spread as a fraction of mid price."""
         candidates = self._iter_exchanges_for_symbol(symbol)
         for ex_id, client, resolved_symbol in candidates:
-            async with self._rate_limited():
-                try:
-                    ticker = await client.fetch_ticker(resolved_symbol)
-                except Exception as exc:
-                    logger.debug(f"Spread fetch failed {symbol} on {ex_id}: {exc}")
-                    continue
+            tickers = await self.fetch_tickers(ex_id)
+            ticker = (tickers or {}).get(resolved_symbol)
+            if not ticker:
+                continue
             try:
                 bid = float(ticker.get("bid") or 0.0)
                 ask = float(ticker.get("ask") or 0.0)
@@ -639,12 +804,9 @@ class MarketService:
             if client is None:
                 return []
             markets = getattr(client, "markets", None) or {}
-            async with self._rate_limited():
-                try:
-                    tickers = await client.fetch_tickers()
-                except Exception as e:
-                    logger.warning(f"[{ex_id}] fetch_live_perpetual_tickers failed: {e}")
-                    return []
+            tickers = await self.fetch_tickers(ex_id)
+            if not tickers:
+                return []
             out: list[dict[str, Any]] = []
             for sym, tk in (tickers or {}).items():
                 mkt = markets.get(sym)

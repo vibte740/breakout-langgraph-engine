@@ -406,7 +406,15 @@ class CoinUniverseService:
         depth_checks = 0
         discovered: list[PerpetualCandidate] = []
 
-        async def _tickers(client: Any) -> dict[str, Any]:
+        async def _tickers(ex_id: str, client: Any) -> dict[str, Any]:
+            # Prefer the central 30s-cached batched ticker path so discovery does
+            # not bypass pacing/418 backoff.
+            if market_service is not None and hasattr(market_service, "fetch_tickers"):
+                try:
+                    return await market_service.fetch_tickers(ex_id) or {}
+                except Exception as exc:
+                    logger.debug(f"live discovery cached fetch_tickers failed: {exc}")
+                    return {}
             fn = getattr(client, "fetch_tickers", None)
             if fn is None:
                 return {}
@@ -434,7 +442,7 @@ class CoinUniverseService:
             return total
 
         for ex_id, client in exchanges.items():
-            tickers = await _tickers(client)
+            tickers = await _tickers(ex_id, client)
             if not tickers:
                 continue
             markets = getattr(client, "markets", None) or {}

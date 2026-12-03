@@ -132,6 +132,22 @@ class Settings(BaseSettings):
     min_position_notional_usd: float = Field(default=25.0, description="Minimum per-position notional in USD ($25 at 5x = $5 margin)")
     min_position_margin_usdt: float = Field(default=5.0, description="Minimum initial margin per position in USDT")
     max_position_margin_usdt: float = Field(default=6.0, description="Maximum initial margin per position in USDT")
+    okx_min_margin_usdt: float = Field(
+        default=3.5,
+        description="OKX-specific minimum live margin floor (small-balance venue)",
+    )
+    okx_max_margin_usdt: float = Field(
+        default=4.6,
+        description="OKX-specific maximum live margin per position",
+    )
+    okx_max_open_positions: int = Field(
+        default=1,
+        description="Maximum concurrent LIVE positions on OKX",
+    )
+    okx_balance_allocation_pct: float = Field(
+        default=0.72,
+        description="Fraction of OKX available USDT used for the single live position",
+    )
     min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
     blocked_symbols: str = Field(
         default=(
@@ -389,6 +405,17 @@ class Settings(BaseSettings):
             )
         if self.min_position_margin_usdt > self.max_position_margin_usdt:
             self.min_position_margin_usdt = self.max_position_margin_usdt
+        # OKX small-balance lane: $3.50-$4.60 isolated, one slot only.
+        self.okx_min_margin_usdt = min(
+            6.0, max(1.0, float(self.okx_min_margin_usdt or 3.5))
+        )
+        self.okx_max_margin_usdt = min(
+            6.0, max(self.okx_min_margin_usdt, float(self.okx_max_margin_usdt or 4.6))
+        )
+        self.okx_max_open_positions = max(1, int(self.okx_max_open_positions or 1))
+        self.okx_balance_allocation_pct = min(
+            1.0, max(0.05, float(self.okx_balance_allocation_pct or 0.72))
+        )
         if self.max_position_notional_usd > 0:
             self.max_position_notional_usd = min(
                 30.0,

@@ -313,7 +313,7 @@ class OpportunityHunter:
                     live_symbol_brokers.setdefault(sym_key, set()).add(broker)
             self._open_count = open_count
             deficit = {
-                broker: max(0, self._target_per_broker() - count)
+                broker: max(0, self._target_per_broker(broker) - count)
                 for broker, count in broker_counts.items()
             }
             balances = getattr(self.gateway, "last_balances", None) or {}
@@ -412,11 +412,11 @@ class OpportunityHunter:
                     continue
                 self._regime_counts[regime] = self._regime_counts.get(regime, 0) + 1
                 try:
-                    from services.strategy_policy import load_policy
+                    from services.strategy_policy import effective_allowed_sides, load_policy
 
                     policy = load_policy()
                     if str(signal.direction).upper() not in set(
-                        policy.get("allowed_sides") or ["LONG", "SHORT"]
+                        effective_allowed_sides(policy, open_positions=open_count)
                     ):
                         logger.info(
                             "HUNTER_SKIP | %s | %s | policy_side_blocked",
@@ -545,7 +545,9 @@ class OpportunityHunter:
                 "supervisor_log": sup_log,
             }
 
-    def _target_per_broker(self) -> int:
+    def _target_per_broker(self, broker: str | None = None) -> int:
+        if str(broker or "").strip().lower() == "okx":
+            return max(1, int(getattr(self.settings, "okx_max_open_positions", 1) or 1))
         return max(
             1,
             int(getattr(self.settings, "target_positions_per_broker", 2) or 2),
@@ -560,7 +562,14 @@ class OpportunityHunter:
         cap = float(getattr(self.settings, "max_total_margin_pct", 0.85) or 0.85)
         if equity <= 0:
             return True
-        return used < cap * equity
+        if str(broker).strip().lower() == "okx":
+            min_margin = float(getattr(self.settings, "okx_min_margin_usdt", 3.5) or 3.5)
+        else:
+            min_margin = float(
+                getattr(self.settings, "min_position_margin_usdt", 5.0) or 5.0
+            )
+        headroom = cap * equity - used
+        return headroom >= min_margin
 
     async def _list_live_positions(self) -> list[dict[str, Any]]:
         if self.gateway is None:
@@ -736,6 +745,43 @@ class OpportunityHunter:
             change_4h_pct=change_4h,
             higher_highs_lows=hh_hl,
         )
+        if setup is None:
+            # Multi-setup LONG standby path: when policy is in CAPITAL_PROTECTION_STANDBY
+            # or LONG-only, approve valid LONG entries when 15m close > EMA20 or VWAP
+            # with 15m RSI in [35, 68] on either a 5m breakout or 5m pullback bounce.
+            try:
+                from services.strategy_policy import load_policy as _load_hunter_policy
+
+                _hpol = _load_hunter_policy()
+                _h_standby_long = (
+                    str(_hpol.get("strategy_mode") or "") == "CAPITAL_PROTECTION_STANDBY"
+                    or list(_hpol.get("allowed_sides") or []) == ["LONG"]
+                )
+            except Exception:
+                _h_standby_long = False
+            if _h_standby_long and snap15 is not None and snap5 is not None:
+                bull_15 = (
+                    (snap15.close > snap15.ema20 > 0)
+                    or (vwap15 > 0 and snap15.close > vwap15)
+                )
+                rsi_ok = 35.0 <= float(snap15.rsi) <= 68.0
+                c5 = float(last5.get("close") or snap5.close)
+                o5 = float(last5.get("open") or c5)
+                l5 = float(last5.get("low") or c5)
+                is_bo5 = snap5.bos == "bullish" or (snap5.swing_high > 0 and c5 > snap5.swing_high)
+                sup5 = max(snap5.ema20, vwap15) if min(snap5.ema20, vwap15) > 0 else (snap5.ema20 or vwap15)
+                is_pb5 = (
+                    sup5 > 0
+                    and l5 <= sup5 * 1.004
+                    and c5 >= min(snap5.ema20 or sup5, vwap15 or sup5) * 0.998
+                    and c5 >= o5
+                )
+                if bull_15 and rsi_ok and (is_bo5 or is_pb5):
+                    setup = (
+                        "Breakout" if is_bo5 else "Pullback",
+                        "long",
+                        float(snap5.swing_high if is_bo5 and snap5.swing_high > 0 else sup5),
+                    )
         if setup is None and aggressive_flat:
             lower_bb5, upper_bb5, _mid_bb5 = self._bollinger(raw5)
             setup = self._detect_aggressive_5m_setup(
@@ -769,6 +815,15 @@ class OpportunityHunter:
         if levels is None:
             return None
         min_rr = float(getattr(self.settings, "hunter_min_rr", MIN_SUPERVISOR_RR) or MIN_SUPERVISOR_RR)
+        # Single 100% TP1 at 12% ROI with ATR SL in 8%-12% ROI yields RR in [1.0, 1.5];
+        # allow RR >= 1.0 when single_tp_only is active so ATR SL > 8% doesn't cause 100% rejection.
+        try:
+            from services.strategy_policy import policy_get as _h_policy_get
+
+            if bool(_h_policy_get("single_tp_only", True)):
+                min_rr = min(min_rr, 1.0)
+        except Exception:
+            pass
         blended_rr = levels.tp1_roi_pct / max(levels.sl_roi_pct, 1e-9)
         if blended_rr < min_rr:
             return None

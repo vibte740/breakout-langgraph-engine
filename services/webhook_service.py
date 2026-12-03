@@ -200,6 +200,10 @@ class WebhookService:
 
         if broker == "binance":
             balance_pct = float(getattr(self.settings, "binance_balance_pct", 0.20) or 0.20)
+        elif broker == "okx":
+            balance_pct = float(
+                getattr(self.settings, "okx_balance_allocation_pct", 0.72) or 0.72
+            )
         else:
             balance_pct = float(getattr(self.settings, "position_balance_pct", 0.50) or 0.50)
 
@@ -208,14 +212,33 @@ class WebhookService:
         # on every broker. Never allow oversized $25+ demo margins or % of $50k balance.
         leverage = HARD_MAX_LEVERAGE
         policy_margin = float(policy_get("max_margin_usdt", MAX_MARGIN_USDT) or MAX_MARGIN_USDT)
+        # OKX is a small-balance live lane: $3.50-$4.60 isolated so a ~$5.85
+        # wallet can fund one position. Binance/Bybit keep the $5-$6 floor.
+        if is_demo_trainer:
+            # DEMO practice keeps the strict 1:1 $5-$6 envelope on every broker.
+            broker_min_margin = float(MIN_MARGIN_USDT)
+            broker_max_margin = float(MAX_MARGIN_USDT)
+        elif broker == "okx":
+            broker_min_margin = float(
+                getattr(self.settings, "okx_min_margin_usdt", 3.5) or 3.5
+            )
+            broker_max_margin = float(
+                getattr(self.settings, "okx_max_margin_usdt", 4.6) or 4.6
+            )
+        else:
+            broker_min_margin = float(MIN_MARGIN_USDT)
+            broker_max_margin = float(MAX_MARGIN_USDT)
         margin_usdt = float(
             payload.get("margin_usdt")
             if is_demo_trainer and payload.get("margin_usdt") is not None
             else getattr(self.settings, "max_position_margin_usdt", policy_margin) or policy_margin
         )
-        margin_cap = min(MAX_MARGIN_USDT, max(MIN_MARGIN_USDT, policy_margin))
-        margin_usdt = max(MIN_MARGIN_USDT, min(margin_cap, margin_usdt))
-        max_notional = max(MIN_NOTIONAL_USDT, min(MAX_NOTIONAL_USDT, margin_usdt * leverage))
+        margin_cap = min(broker_max_margin, max(broker_min_margin, policy_margin))
+        margin_usdt = max(broker_min_margin, min(margin_cap, margin_usdt))
+        max_notional = max(
+            broker_min_margin * leverage,
+            min(MAX_NOTIONAL_USDT, margin_usdt * leverage),
+        )
 
         # ATR-calibrated SL ROI (8%-12%) and fixed 12% TP1.  For LangGraph
         # payloads preserve the ROI that matches the actual bracket prices;
@@ -249,8 +272,8 @@ class WebhookService:
                 "balance_pct": balance_pct,
                 "leverage": leverage,
                 "margin_usdt": margin_usdt,
-                "min_margin_usdt": MIN_MARGIN_USDT,
-                "max_margin_usdt": MAX_MARGIN_USDT,
+                "min_margin_usdt": broker_min_margin,
+                "max_margin_usdt": broker_max_margin,
                 "max_notional_usdt": max_notional,
                 "margin_mode": "isolated",
                 "market_type": "PERPETUAL",
