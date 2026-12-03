@@ -25,9 +25,12 @@ from models.state import (
     update_bulk_state,
 )
 from services.llm_service import (
+    GATEKEEPER_MAX_TOKENS,
+    SKIP_LLM_FOR_DEMO,
     clamp_confidence,
     extract_json_object,
     format_llm_error,
+    format_rag_bullets,
     normalize_action,
 )
 from services.live_status_service import record_candidate, record_gatekeeper
@@ -44,6 +47,15 @@ logger = logging.getLogger(__name__)
 # MAX_CONCURRENT_POSITIONS (e.g. open 6 when the cap is 5).
 _PENDING_ENTRY_LOCK = asyncio.Lock()
 _PENDING_ENTRIES = 0
+
+# 60s per-(symbol, side) DeepSeek decision cache. Consecutive scan ticks for
+# the same setup must not re-send an identical prompt.
+_LLM_DECISION_CACHE: dict[tuple[str, str], tuple[float, AIGatekeeperDecision]] = {}
+
+
+def reset_llm_decision_cache() -> None:
+    """Clear the gatekeeper decision cache (used by tests and manual resets)."""
+    _LLM_DECISION_CACHE.clear()
 
 
 def _impulse_limits(settings: Any, direction: str) -> tuple[float, float]:
@@ -438,6 +450,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                         direction=signal.direction,
                         atr_pct_15m=float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
                         leverage=float(getattr(settings, "target_leverage", 5)),
+                        min_risk_reward=float(getattr(settings, "min_risk_reward", 1.25) or 0.0),
                     )
                     if levels is None:
                         raise ValueError("atr_levels_unavailable")
@@ -588,18 +601,34 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
     
     logger.info(f"AI Gatekeeper evaluating {len(candidates)} confirmed breakouts")
     
-    # Official DeepSeek API (OpenAI-compatible). No 9Router hop: the node
-    # talks directly to DEEPSEEK_API_BASE with DEEPSEEK_API_KEY/MODEL.
-    llm = ChatOpenAI(
-        api_key=settings.deepseek_api_key,
-        base_url=settings.deepseek_api_base,
-        model=settings.deepseek_model,
-        temperature=0.0,
-        max_tokens=500,
-        timeout=settings.deepseek_timeout,
-        max_retries=0,
+    # Official DeepSeek API (OpenAI-compatible). Constructed lazily so a
+    # DEMO-only or already-full LIVE cycle never even instantiates the client.
+    _llm_client: Any | None = None
+
+    def _get_llm() -> Any:
+        nonlocal _llm_client
+        if _llm_client is None:
+            _llm_client = ChatOpenAI(
+                api_key=settings.deepseek_api_key,
+                base_url=settings.deepseek_api_base,
+                model=settings.deepseek_model,
+                temperature=0.0,
+                max_tokens=int(
+                    getattr(settings, "deepseek_gatekeeper_max_tokens", GATEKEEPER_MAX_TOKENS)
+                    or GATEKEEPER_MAX_TOKENS
+                ),
+                timeout=settings.deepseek_timeout,
+                max_retries=0,
+            )
+        return _llm_client
+
+    skip_llm_for_demo = bool(
+        getattr(settings, "skip_llm_for_demo", SKIP_LLM_FOR_DEMO)
     )
-    
+    max_live_slots = max(1, int(getattr(settings, "max_concurrent_positions", 3) or 3))
+    active_positions = int(state.get("active_positions") or 0)
+    cache_ttl = max(0.0, float(getattr(settings, "llm_decision_cache_seconds", 60.0) or 0.0))
+
     ai_decisions = {}
     gate = asyncio.Semaphore(settings.ai_gatekeeper_max_concurrency)
     strategy = StrategyService()
@@ -719,46 +748,87 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
         except Exception as rag_err:
             logger.debug(f"Qdrant RAG retrieval skipped for {symbol}: {rag_err}")
 
-        prompt = f"""You are a disciplined 15-minute perpetual regime-momentum gatekeeper. The strategy is mtf_regime_momentum_15m: BIDIRECTIONAL, regime-aligned, never counter-trend.
+        # ---- Zero-token deterministic shortcuts (before any DeepSeek call) ----
+        cache_key = (symbol, side)
+        now_mono = time.monotonic()
+        cached = _LLM_DECISION_CACHE.get(cache_key)
+        if cached and cache_ttl > 0 and (now_mono - cached[0]) < cache_ttl:
+            logger.info(
+                "AI Gatekeeper cache hit %s %s (%.0fs TTL); DeepSeek skipped",
+                symbol, side, cache_ttl,
+            )
+            return symbol, cached[1]
 
-SYMBOL: {symbol}
-DIRECTION: {signal.direction.upper()}
-SETUP: {getattr(signal, "setup_type", "mtf_regime_momentum")}
-ENTRY: {signal.entry_price:.6f}
-BOS/CHOCH LEVEL: {signal.breakout_price:.6f}
-BREAKOUT STRENGTH: {signal.breakout_strength:.2f} ATR
-VOLUME RATIO (15m): {signal.volume_ratio:.2f}x avg (require >= 1.60x)
-ATR: {signal.atr:.6f} ({signal.atr_pct:.2f}%)
-STOP LOSS: {signal.stop_loss:.6f}
-TAKE PROFIT: {signal.take_profit:.6f}
-RISK:REWARD: {signal.risk_reward:.2f} (require >= 1.50)
+        if is_demo_trainer_state and skip_llm_for_demo:
+            decision = AIGatekeeperDecision(
+                symbol=symbol,
+                action="approve",
+                confidence=0.9,
+                reasoning="DEMO deterministic+RAG approve (DeepSeek skipped)",
+                risk_factors=["demo_no_llm"],
+                market_context=(
+                    f"trend={structure['trend']}, momentum={structure['momentum']}, "
+                    f"ADX={market_data.adx:.1f}"
+                ),
+            )
+            record_candidate(
+                symbol=symbol, exchange=exchange_name, stage="ai",
+                direction=signal.direction, reason="demo_no_llm_approve",
+                action="approve", confidence=0.9,
+            )
+            _LLM_DECISION_CACHE[cache_key] = (now_mono, decision)
+            return symbol, decision
 
-REGIME (must agree on BOTH 15m and 1h):
-- 15m trend: {market_data.bias_15m_trend} | close={market_data.closed_candle_close_15m:.6g} EMA20={market_data.ema_20_15m:.6g} EMA50={market_data.ema_50_15m:.6g} VWAP={market_data.vwap_15m:.6g} ADX={market_data.adx_15m:.1f}
-- 1h trend: {market_data.bias_1h_trend} | close={market_data.closed_candle_close_1h:.6g} EMA20={market_data.ema_20_1h:.6g} EMA50={market_data.ema_50_1h:.6g} VWAP={market_data.vwap_1h:.6g} ADX={market_data.adx_1h:.1f}
-- 5m bias: {market_data.bias_5m_trend} (BOS: {market_data.bias_5m_bos})
-- 15m BOS: {market_data.bias_15m_bos} | 15m CHOCH: {market_data.bias_15m_choch} | 1h BOS: {market_data.bias_1h_bos}
-- ADX(14) 15m: {market_data.adx_15m:.1f} (require >= 22)
-- CHANGE 1h: {market_data.change_1h_pct:+.2f}% | CHANGE 4h: {market_data.change_4h_pct:+.2f}% | RSI(14) 15m: {market_data.rsi_15m:.1f}
-- EMA20 slope 15m: {market_data.ema20_slope_15m:+.3f}% | ATR% 15m: {market_data.atr_pct_15m:.2f}%
-- Last two 15m candles higher-highs/higher-lows: {market_data.higher_highs_lows_15m}
+        if not is_demo_trainer_state and active_positions >= max_live_slots:
+            decision = AIGatekeeperDecision(
+                symbol=symbol, action="reject", confidence=1.0,
+                reasoning=(
+                    f"live_slots_full ({active_positions}/{max_live_slots}); "
+                    "DeepSeek skipped"
+                ),
+                risk_factors=["live_slots_full_no_llm"],
+            )
+            record_candidate(
+                symbol=symbol, exchange=exchange_name, stage="ai",
+                direction=signal.direction, reason="live_slots_full_no_llm",
+                action="reject",
+            )
+            return symbol, decision
 
-HARD REJECTION RULES:
-1. For LONG, 15m AND 1h must both satisfy close > EMA20 > EMA50 and close > VWAP. For SHORT, the exact mirror (close < EMA20 < EMA50 and close < VWAP).
-1b. ZERO-TOLERANCE: If a coin is pumping (change_1h_pct > +2.0% or close > ema20_15m or close > vwap_15m), you MUST output REJECT for any SHORT signal. Never short a pumping coin.
-2. Reject ANY counter-trend entry, including a SHORT while either 15m or 1h is bullish.
-3. Reject if R:R < 1.60.
-4. Reject if 15m ADX < 22, volume < 1.60x, or no fresh 15m BOS/CHOCH in the trade direction.
-5. Reject obvious exhaustion (RSI > 80 long / < 20 short) or illiquid wick traps.
+        live_headroom = state.get("live_available_usdt")
+        if not is_demo_trainer_state and live_headroom is not None:
+            try:
+                need_margin = float(
+                    getattr(settings, "min_position_margin_usdt", 5.0) or 5.0
+                )
+                if float(live_headroom) < need_margin:
+                    decision = AIGatekeeperDecision(
+                        symbol=symbol, action="reject", confidence=1.0,
+                        reasoning=(
+                            f"insufficient_live_balance ({float(live_headroom):.2f} < "
+                            f"{need_margin:.2f}); DeepSeek skipped"
+                        ),
+                        risk_factors=["live_balance_no_llm"],
+                    )
+                    record_candidate(
+                        symbol=symbol, exchange=exchange_name, stage="ai",
+                        direction=signal.direction, reason="live_balance_no_llm",
+                        action="reject",
+                    )
+                    return symbol, decision
+            except (TypeError, ValueError):
+                pass
 
-Approve only a clean bidirectional regime continuation with immediate single TP1 10% ROI (100% close) room.
-
-{rag_context}
-
-Consult the retrieved Qdrant RAG Memory above. If similar setups in this regime repeatedly hit SL or violate learned lessons (e.g., shorting a pumping coin or re-entering too soon), output REJECT with the exact historical evidence.
-
-RESPOND WITH EXACT JSON (no markdown, no prose):
-{{"action": "APPROVE" | "REJECT", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
+        rag_bullets = format_rag_bullets(rag_context, limit=3)
+        prompt = f"""15m perp gatekeeper. Approve only a clean regime continuation.
+{symbol} {side} entry={signal.entry_price:.6f} SL={signal.stop_loss:.6f} TP={signal.take_profit:.6f} RR={signal.risk_reward:.2f}
+15m: close={market_data.closed_candle_close_15m:.6g} ema20={market_data.ema_20_15m:.6g} ema50={market_data.ema_50_15m:.6g} vwap={market_data.vwap_15m:.6g} adx={market_data.adx_15m:.1f} rsi={market_data.rsi_15m:.1f} bos={market_data.bias_15m_bos} vol={signal.volume_ratio:.2f}x
+1h: close={market_data.closed_candle_close_1h:.6g} ema20={market_data.ema_20_1h:.6g} ema50={market_data.ema_50_1h:.6g} vwap={market_data.vwap_1h:.6g} adx={market_data.adx_1h:.1f} bias={market_data.bias_1h_trend}
+5m={market_data.bias_5m_trend} change1h={market_data.change_1h_pct:+.2f}% atr%={market_data.atr_pct_15m:.2f}
+RAG:
+{rag_bullets}
+REJECT if counter-trend, shorting a pump (change1h>+2%), no BOS, or RR<1.25.
+JSON only: {{"action":"APPROVE"|"REJECT","confidence":0.85,"reason":"<12 words>"}}"""
 
         def _fallback(reason: str, risk_factor: str, confidence: float = 0.50) -> AIGatekeeperDecision:
             return AIGatekeeperDecision(
@@ -774,7 +844,7 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
             )
 
         try:
-            response = await llm.ainvoke(prompt)
+            response = await _get_llm().ainvoke(prompt)
             raw_content = response.content
             if isinstance(raw_content, list):
                 content = "".join(
@@ -813,7 +883,11 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
                 symbol=symbol,
                 action=normalize_action(decision_data.get("action")),
                 confidence=clamp_confidence(decision_data.get("confidence", 0.0)),
-                reasoning=str(decision_data.get("reasoning", "") or ""),
+                reasoning=str(
+                    decision_data.get("reasoning")
+                    or decision_data.get("reason")
+                    or ""
+                ),
                 risk_factors=risk_factors,
                 market_context=f"trend={structure['trend']}, momentum={structure['momentum']}, ADX={market_data.adx:.1f}",
             )
@@ -845,6 +919,8 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
                 confidence=decision.confidence,
                 detail=decision.reasoning,
             )
+            if cache_ttl > 0:
+                _LLM_DECISION_CACHE[cache_key] = (time.monotonic(), decision)
             return symbol, decision
 
         except APITimeoutError as exc:
@@ -1166,6 +1242,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     direction=signal.direction,
                     atr_pct_15m=float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
                     leverage=lev,
+                    min_risk_reward=float(getattr(settings, "min_risk_reward", 1.25) or 0.0),
                 )
                 if atr_levels is None:
                     raise ValueError("atr_levels_unavailable")

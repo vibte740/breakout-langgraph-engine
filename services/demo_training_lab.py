@@ -46,6 +46,9 @@ from services.risk_guards import (
 logger = logging.getLogger(__name__)
 
 DEMO_ORIGIN = "lg_demo_trainer"
+# DEMO practice is gated deterministically (15m EMA20/VWAP + ATR bounds) plus
+# Qdrant RAG veto only. DeepSeek is reserved for LIVE entries.
+SKIP_LLM_FOR_DEMO = True
 DEMO_BROKERS = ("binance", "bybit", "okx")
 DEMO_MIN_MARGIN_USDT = MIN_MARGIN_USDT          # 5.0
 DEMO_MAX_MARGIN_USDT = MAX_MARGIN_USDT          # 6.0
@@ -381,6 +384,11 @@ class DemoTrainingLab:
             self.simulated_equity_usdt,
             self.max_total_open,
         )
+        if SKIP_LLM_FOR_DEMO:
+            logger.info(
+                "DEMO_LLM_BYPASS | DeepSeek disabled for DEMO; deterministic "
+                "15m EMA20/VWAP + ATR + Qdrant RAG gating only"
+            )
 
     async def stop(self) -> None:
         self._stop.set()
@@ -489,8 +497,10 @@ class DemoTrainingLab:
             elif not eligible_brokers:
                 skipped_reason = "all_brokers_at_cap"
             else:
-                scan_symbols = await self._resolve_symbols()
-                sem = asyncio.Semaphore(6)
+                # Bound public REST usage: top-8 candidates, 2 concurrent, and
+                # the MarketService 0.35s pacing/418 backoff apply underneath.
+                scan_symbols = (await self._resolve_symbols())[:8]
+                sem = asyncio.Semaphore(2)
 
                 async def _scan_one(ccxt_sym: str) -> dict[str, Any] | None:
                     norm = _normalize_symbol(ccxt_sym)

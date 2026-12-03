@@ -14,7 +14,7 @@ from services.strategy_policy import load_policy, resolve_policy_path
 
 logger = logging.getLogger(__name__)
 
-SELF_IMPROVE_INTERVAL_SECONDS = 180.0
+SELF_IMPROVE_INTERVAL_SECONDS = 900.0
 SELF_IMPROVE_CLOSE_WATCH_SECONDS = 5.0
 
 
@@ -27,7 +27,7 @@ class SelfImprovementLoop:
         market_service: Any | None = None,
         telegram_service: Any | None = None,
         runner: SelfImprovementGraphRunner | None = None,
-        interval_seconds: float = SELF_IMPROVE_INTERVAL_SECONDS,
+        interval_seconds: float | None = None,
         close_watch_seconds: float = SELF_IMPROVE_CLOSE_WATCH_SECONDS,
     ) -> None:
         self.settings = settings or get_settings()
@@ -35,13 +35,20 @@ class SelfImprovementLoop:
         self.market_service = market_service
         self.telegram_service = telegram_service
         self.runner = runner
-        self.interval_seconds = max(5.0, float(interval_seconds))
+        configured_interval = getattr(
+            self.settings, "self_improve_interval_seconds", SELF_IMPROVE_INTERVAL_SECONDS
+        )
+        self.interval_seconds = max(
+            5.0,
+            float(interval_seconds if interval_seconds is not None else configured_interval),
+        )
         self.close_watch_seconds = max(1.0, float(close_watch_seconds))
         self._stop = asyncio.Event()
         self._task: asyncio.Task[Any] | None = None
         self._watch_task: asyncio.Task[Any] | None = None
         self._run_lock = asyncio.Lock()
         self._known_positions: set[str] = set()
+        self._known_demo_positions: set[str] = set()
         self.last_run_ts = 0.0
         self.last_result: dict[str, Any] = {}
         self.run_count = 0
@@ -65,13 +72,16 @@ class SelfImprovementLoop:
                 telegram_service=self.telegram_service,
             )
         await self.runner.start()
-        # One-time idempotent RAG backfill: existing live trades + log archive.
+        # One-time idempotent RAG backfill: existing LIVE + DEMO trades + log archive.
         try:
             from services.qdrant_rag_memory import get_qdrant_rag_memory
 
             rag = get_qdrant_rag_memory()
             if self.gateway is not None:
-                trades = await self.gateway.list_closed_trades(500)
+                try:
+                    trades = await self.gateway.list_closed_trades(500, mode="all")
+                except TypeError:
+                    trades = await self.gateway.list_closed_trades(500)
                 await asyncio.to_thread(
                     lambda: [rag.upsert_trade(t) for t in trades]
                 )
@@ -133,8 +143,12 @@ class SelfImprovementLoop:
                 return {"errors": [str(exc)]}
 
     async def _loop(self) -> None:
-        # Mandatory immediate first run, then every 3 minutes.
-        await self.run_once("startup")
+        # No startup LLM run: burn tokens only on the 15-minute cadence or an
+        # immediate LIVE position close.
+        logger.info(
+            "SELF_IMPROVEMENT_WAIT | next periodic run in %.0fs",
+            self.interval_seconds,
+        )
         while not self._stop.is_set():
             try:
                 await asyncio.wait_for(
@@ -162,13 +176,48 @@ class SelfImprovementLoop:
                     f"{str(p.get('symbol') or '').upper()}"
                     for p in positions
                 }
-                closed = self._known_positions - keys
-                if closed and self._known_positions:
-                    logger.info(
-                        "SELF_IMPROVEMENT_CLOSE_TRIGGER | closed=%s", sorted(closed)
-                    )
-                    await self.run_once("position_closed")
+                closed_live = self._known_positions - keys
                 self._known_positions = keys
+
+                closed_demo: set[str] = set()
+                if hasattr(self.gateway, "list_demo_positions"):
+                    try:
+                        demo_positions = await self.gateway.list_demo_positions()
+                        demo_keys = {
+                            f"demo:{str(p.get('broker') or p.get('exchange') or '').lower()}:"
+                            f"{str(p.get('symbol') or '').upper()}"
+                            for p in (demo_positions or [])
+                        }
+                        if self._known_demo_positions:
+                            closed_demo = self._known_demo_positions - demo_keys
+                        self._known_demo_positions = demo_keys
+                    except Exception as demo_watch_err:
+                        logger.debug("self-improvement demo close watch skipped: %s", demo_watch_err)
+
+                if closed_live or closed_demo:
+                    logger.info(
+                        "SELF_IMPROVEMENT_CLOSE_TRIGGER | closed_live=%s | closed_demo=%s | llm_run=%s",
+                        sorted(closed_live),
+                        sorted(closed_demo),
+                        bool(closed_live),
+                    )
+                    # Ingest every closed trade (LIVE + DEMO) into Qdrant at zero
+                    # LLM cost; only a LIVE close may trigger the DeepSeek graph.
+                    try:
+                        from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+                        rag = get_qdrant_rag_memory()
+                        try:
+                            recent_closed = await self.gateway.list_closed_trades(30, mode="all", sync=True)
+                        except TypeError:
+                            recent_closed = await self.gateway.list_closed_trades(30)
+                        await asyncio.to_thread(
+                            lambda: [rag.upsert_trade(t) for t in recent_closed]
+                        )
+                    except Exception as sync_err:
+                        logger.debug("close-trigger Qdrant sync skipped: %s", sync_err)
+                    if closed_live:
+                        await self.run_once("live_position_closed")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

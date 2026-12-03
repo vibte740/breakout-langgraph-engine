@@ -466,6 +466,7 @@ class LivePosition:
     position_idx: int = 0
     pos_side: str | None = None
     unrealized_pnl: float | None = None
+    mode: str = "live"
 
     @classmethod
     def from_raw(cls, raw: dict[str, Any]) -> "LivePosition":
@@ -475,6 +476,8 @@ class LivePosition:
             except (TypeError, ValueError):
                 return default
 
+        raw_mode = str(raw.get("mode") or "live").strip().lower()
+        mode = "demo" if raw_mode == "demo" else "live"
         return cls(
             broker=str(raw.get("broker") or "").strip().lower(),
             symbol=str(raw.get("symbol") or "").strip().upper(),
@@ -493,11 +496,13 @@ class LivePosition:
                 if raw.get("unrealized_pnl") is not None
                 else None
             ),
+            mode=mode,
         )
 
     @property
     def key(self) -> str:
-        return f"{self.broker}:{_normalize_symbol(self.symbol)}:{self.side}"
+        base = f"{self.broker}:{_normalize_symbol(self.symbol)}:{self.side}"
+        return f"demo:{base}" if self.mode == "demo" else base
 
     @property
     def roi_pct(self) -> float:
@@ -893,9 +898,32 @@ class ReceiverGateway:
                 for row in rows or []:
                     item = dict(row)
                     item.setdefault("broker", broker)
+                    item.setdefault("mode", "live")
                     out.append(item)
         elif isinstance(positions, list):
-            out.extend(positions)
+            for row in positions:
+                item = dict(row)
+                item.setdefault("mode", "live")
+                out.append(item)
+        return out
+
+    async def list_demo_positions(self) -> list[dict[str, Any]]:
+        """Read-only DEMO open positions for 1:1 Demo Practice Lab & Guardian."""
+        data = await self._post("/internal/demo-positions", {})
+        out: list[dict[str, Any]] = []
+        positions = data.get("positions") or {}
+        if isinstance(positions, dict):
+            for broker, rows in positions.items():
+                for row in rows or []:
+                    item = dict(row)
+                    item.setdefault("broker", broker)
+                    item["mode"] = "demo"
+                    out.append(item)
+        elif isinstance(positions, list):
+            for row in positions:
+                item = dict(row)
+                item["mode"] = "demo"
+                out.append(item)
         return out
 
     async def apply_action(
@@ -906,14 +934,16 @@ class ReceiverGateway:
         sl_roi_pct: float | None,
         reason: str,
     ) -> dict[str, Any]:
+        pos_mode = "demo" if str(getattr(position, "mode", "live") or "live").strip().lower() == "demo" else "live"
         payload: dict[str, Any] = {
             "broker": position.broker,
+            "mode": pos_mode,
             "symbol": position.symbol,
             "side": position.side,
             "action": action,
             "reason": reason,
             "sl_roi_pct": sl_roi_pct,
-            "tp1_roi_pct": 10.0,
+            "tp1_roi_pct": 12.0,
             "single_tp": True,
             "tp2_roi_pct": 0.0,
         }
@@ -931,9 +961,18 @@ class ReceiverGateway:
             )
         return await self._post("/internal/guardian/apply", payload)
 
-    async def list_closed_trades(self, limit: int = 15) -> list[dict[str, Any]]:
-        """Last closed LIVE trades from the receiver's trade journal."""
-        data = await self._post("/internal/closed-trades", {"limit": int(limit)})
+    async def list_closed_trades(
+        self,
+        limit: int = 15,
+        *,
+        mode: str = "live",
+        sync: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Last closed trades (live, demo, or all) from the receiver's trade journal."""
+        body: dict[str, Any] = {"limit": int(limit), "mode": str(mode or "live").lower()}
+        if sync:
+            body["sync"] = True
+        data = await self._post("/internal/closed-trades", body)
         trades = data.get("trades") if isinstance(data, dict) else []
         return [dict(t) for t in trades] if isinstance(trades, list) else []
 
@@ -1194,7 +1233,18 @@ class LivePositionGuardian:
     async def tick(self) -> dict[str, Any]:
         async with self._tick_lock:
             now = self.clock()
-            positions = await self.gateway.list_live_positions()
+            positions = list(await self.gateway.list_live_positions())
+            if bool(getattr(self.settings, "demo_training_lab_enabled", False)) and hasattr(
+                self.gateway, "list_demo_positions"
+            ):
+                try:
+                    demo_positions = await self.gateway.list_demo_positions()
+                    for dp in demo_positions or []:
+                        item = dict(dp)
+                        item["mode"] = "demo"
+                        positions.append(item)
+                except Exception as demo_exc:
+                    logger.debug("LIVE_GUARDIAN | list_demo_positions skipped: %s", demo_exc)
             actions: list[dict[str, Any]] = []
             errors: list[str] = []
             seen: set[str] = set()
@@ -1214,27 +1264,41 @@ class LivePositionGuardian:
                     # AI cooldown: deterministic fallback still runs inside the
                     # graph when the LLM budget is in cooldown, so the position
                     # is never left unprotected.
-                    ai_allowed = (now - state.ai_last_ts) >= AI_COOLDOWN_SECONDS
+                    # DEMO tracking is deterministic-only: no DeepSeek tokens.
+                    demo_llm_bypass = (
+                        pos.mode == "demo"
+                        and bool(getattr(self.settings, "skip_llm_for_demo", True))
+                    )
+                    ai_allowed = (
+                        not demo_llm_bypass
+                        and (now - state.ai_last_ts) >= AI_COOLDOWN_SECONDS
+                    )
+                    thread_key = (
+                        f"guardian:demo:{pos.broker}:{pos.symbol}:{pos.side}"
+                        if pos.mode == "demo"
+                        else f"guardian:{pos.broker}:{pos.symbol}:{pos.side}"
+                    )
                     initial_state: dict[str, Any] = {
-                        "position": dict(raw),
-                        "thread_key": f"guardian:{pos.broker}:{pos.symbol}:{pos.side}",
+                        "position": {**dict(raw), "mode": pos.mode},
+                        "mode": pos.mode,
+                        "thread_key": thread_key,
                         "errors": [],
                         "ai_allowed": ai_allowed,
                         "position_age_seconds": max(0.0, now - state.first_seen_ts),
                         "regime_flip_min_hold_seconds": float(
-                            getattr(self.settings, "guardian_regime_flip_min_hold_seconds", 300.0)
-                            or 300.0
+                            getattr(self.settings, "guardian_regime_flip_min_hold_seconds", 900.0)
+                            or 900.0
                         ),
                         "regime_flip_min_loss_roi": -abs(
                             float(
-                                getattr(self.settings, "guardian_regime_flip_min_loss_roi", 1.5)
-                                or 1.5
+                                getattr(self.settings, "guardian_regime_flip_min_loss_roi", 5.0)
+                                or 5.0
                             )
                         ),
                     }
                     result = await self.graph.ainvoke(
                         initial_state,
-                        thread_key=f"guardian:{pos.broker}:{pos.symbol}:{pos.side}",
+                        thread_key=thread_key,
                     )
 
                     for err in result.get("errors") or []:

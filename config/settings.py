@@ -197,6 +197,22 @@ class Settings(BaseSettings):
     universe_refresh_seconds: int = Field(default=60, description="Re-read DB coin universe interval")
     per_coin_max_concurrency: int = Field(default=10, description="Max concurrent per-coin LangGraph evaluations")
     ai_gatekeeper_max_concurrency: int = Field(default=3, description="Max concurrent AI gatekeeper calls")
+    skip_llm_for_demo: bool = Field(
+        default=True,
+        description="DEMO practice trades use deterministic+RAG gating with zero DeepSeek calls",
+    )
+    llm_decision_cache_seconds: float = Field(
+        default=60.0,
+        description="Per-(symbol,side) cache TTL so consecutive ticks do not re-query DeepSeek",
+    )
+    deepseek_gatekeeper_max_tokens: int = Field(
+        default=120,
+        description="Hard max_tokens cap for the LIVE entry gatekeeper response",
+    )
+    self_improve_interval_seconds: float = Field(
+        default=900.0,
+        description="Background self-improvement cadence (15 minutes)",
+    )
     webhook_cooldown_seconds: int = Field(default=900, description="Per-symbol cooldown between webhook dispatches (any direction)")
     use_closed_candles: bool = Field(default=True, description="Evaluate only fully closed candles (excludes forming candle)")
     default_leverage: int = Field(default=5, description="Default perpetual leverage (5x isolated, hard capped)")
@@ -276,6 +292,32 @@ class Settings(BaseSettings):
         description="Comma-separated enabled exchanges",
     )
     demo_only: bool = Field(default=True, description="Enforce demo/sandbox trading")
+
+    # 1:1 Live-Realistic 24/7 Demo Practice & Qdrant RAG Training Lab
+    demo_training_lab_enabled: bool = Field(
+        default=True,
+        description="Run 24/7 1:1 LIVE-realistic Demo Practice & Training Lab",
+    )
+    demo_simulated_equity_usdt: float = Field(
+        default=36.0,
+        description="Simulated micro-account equity cap on DEMO (USDT, mirrors live account)",
+    )
+    demo_max_total_open_positions: int = Field(
+        default=3,
+        description="Max concurrent open DEMO practice positions total across all brokers",
+    )
+    demo_max_open_positions_per_broker: int = Field(
+        default=2,
+        description="Max concurrent open DEMO practice positions per broker",
+    )
+    demo_training_tick_seconds: float = Field(
+        default=30.0,
+        description="Demo Practice Lab scan interval (seconds)",
+    )
+    demo_symbol_cooldown_seconds: int = Field(
+        default=1800,
+        description="30-minute post-close per-symbol cooldown for DEMO practice trades",
+    )
 
     binance_demo_enabled: bool = Field(default=True)
     binance_demo_api_key: str = Field(default="")

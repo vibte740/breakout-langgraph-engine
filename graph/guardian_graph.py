@@ -155,6 +155,7 @@ class GuardianState(TypedDict, total=False):
 
     # Live telemetry
     position: dict[str, Any]
+    mode: str
     broker: str
     symbol: str
     side: str
@@ -713,8 +714,13 @@ def create_guardian_graph(
             flip_reason = flip_15m_reason
 
         return {
-            "thread_key": f"guardian:{pos.broker}:{pos.symbol}:{pos.side}",
+            "thread_key": (
+                f"guardian:demo:{pos.broker}:{pos.symbol}:{pos.side}"
+                if pos.mode == "demo"
+                else f"guardian:{pos.broker}:{pos.symbol}:{pos.side}"
+            ),
             "position_key": pos.key,
+            "mode": pos.mode,
             "timestamp_utc": _utc_now_iso(),
             "broker": pos.broker,
             "symbol": pos.symbol,
@@ -1063,7 +1069,17 @@ def create_guardian_graph(
         """DeepSeek structured decision node with deterministic fallback."""
         cfg = _get_settings()
         fallback = deterministic_ai_fallback(state)
-        llm = _get_llm() if bool(state.get("ai_allowed", True)) else None
+        # DEMO positions use deterministic ATR/trailing logic only; they must
+        # never consume DeepSeek tokens even if a caller marks ai_allowed.
+        demo_bypass = (
+            str(state.get("mode") or "").strip().lower() == "demo"
+            and bool(getattr(cfg, "skip_llm_for_demo", True))
+        )
+        llm = (
+            None
+            if demo_bypass
+            else (_get_llm() if bool(state.get("ai_allowed", True)) else None)
+        )
         if llm is None:
             return {
                 **fallback,

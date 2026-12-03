@@ -797,11 +797,12 @@ Return EXACT JSON only:
         standby_recovery = False
         if str(policy.get("strategy_mode")) == "CAPITAL_PROTECTION_STANDBY":
             standby_recovery = bool(evaluate_standby_recovery(report, policy).get("recovered"))
-        has_demo_trigger = (
-            str(state.get("trigger") or "") == "demo_position_closed"
-            or bool(report.get("demo_closed_trades"))
+        trigger = str(state.get("trigger") or "")
+        has_live_trigger = (
+            trigger in {"position_closed", "live_position_closed"}
+            or bool(report.get("live_closed_trades"))
         )
-        return "optimize" if (failures or open_drawdown or standby_recovery or has_demo_trigger) else "end"
+        return "optimize" if (failures or open_drawdown or standby_recovery or has_live_trigger) else "end"
 
     workflow.add_conditional_edges(
         "diagnose_failures_node",

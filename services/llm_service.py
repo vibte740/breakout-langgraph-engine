@@ -13,6 +13,36 @@ from typing import Any
 DEFAULT_DEEPSEEK_API_BASE = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 
+# Token budget policy: DEMO never touches DeepSeek; LIVE gatekeeper replies are
+# capped to a single compact JSON line.
+SKIP_LLM_FOR_DEMO = True
+GATEKEEPER_MAX_TOKENS = 120
+
+
+def format_rag_bullets(context: str | None, *, limit: int = 3, max_chars: int = 420) -> str:
+    """Compress a Qdrant context block into at most ``limit`` short bullets."""
+    if not context:
+        return "- none"
+    lines = [
+        raw.strip().lstrip("-•* ").strip()
+        for raw in str(context).splitlines()
+    ]
+    lines = [line for line in lines if line]
+    if not lines:
+        return "- none"
+    # Keep the highest-signal lines: the RAG header plus the concrete lessons /
+    # failure warnings, then any remaining metrics.
+    header = [line for line in lines if "qdrant rag memory" in line.lower()]
+    high_signal = [
+        line
+        for line in lines
+        if ("lesson" in line.lower() or "warning" in line.lower())
+        and line not in header
+    ]
+    rest = [line for line in lines if line not in header and line not in high_signal]
+    ordered = (header + high_signal + rest)[:limit]
+    return "\n".join(f"- {line}" for line in ordered)[:max_chars]
+
 
 def extract_json_object(content: str | None) -> dict[str, Any] | None:
     """Return the first JSON object in an LLM response, tolerating fences."""

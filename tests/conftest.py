@@ -22,6 +22,16 @@ def _disable_wall_clock_session_guards(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _clear_llm_decision_cache():
+    """Keep the 60s DeepSeek dedup cache from leaking across tests."""
+    from graph import nodes
+
+    nodes.reset_llm_decision_cache()
+    yield
+    nodes.reset_llm_decision_cache()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_strategy_policy(tmp_path, monkeypatch):
     """Keep tests deterministic from the live self-improved policy file."""
     import json
