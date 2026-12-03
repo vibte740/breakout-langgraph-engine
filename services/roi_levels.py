@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 import math
 
-SL_ROI_PCT = 0.065
+SL_ROI_PCT = 0.08
+MAX_SL_ROI = 0.10
 MAX_SL_ROI = 0.075
 TP1_ROI_PCT = 0.09
 TP2_ROI_PCT = 0.15

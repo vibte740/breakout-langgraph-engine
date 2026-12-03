@@ -555,7 +555,7 @@ class OpportunityHunter:
                 entry,
                 direction,
                 float(getattr(self.settings, "target_leverage", 5) or 5),
-                sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.065)),
+                sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.08)),
                 tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", 0.09)),
                 tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.15)),
             )

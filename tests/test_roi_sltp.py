@@ -13,13 +13,13 @@ from services.roi_levels import (
     "side,leverage,expected_sl,expected_tp1,expected_tp2",
     [
         # LONG 5x: 1.30% / 1.80% / 3.00% price moves
-        ("long", 5, 98.70, 101.80, 103.00),
+        ("long", 5, 98.40, 101.80, 103.00),
         # SHORT 5x
-        ("short", 5, 101.30, 98.20, 97.00),
+        ("short", 5, 101.60, 98.20, 97.00),
         # LONG 10x: 0.65% / 0.90% / 1.50%
-        ("long", 10, 99.35, 100.90, 101.50),
+        ("long", 10, 99.20, 100.90, 101.50),
         # SHORT 10x
-        ("short", 10, 100.65, 99.10, 98.50),
+        ("short", 10, 100.80, 99.10, 98.50),
     ],
 )
 def test_exact_roi_levels(side, leverage, expected_sl, expected_tp1, expected_tp2):
@@ -27,7 +27,7 @@ def test_exact_roi_levels(side, leverage, expected_sl, expected_tp1, expected_tp
     assert levels.sl == pytest.approx(expected_sl, abs=1e-9)
     assert levels.tp1 == pytest.approx(expected_tp1, abs=1e-9)
     assert levels.tp2 == pytest.approx(expected_tp2, abs=1e-9)
-    assert levels.sl_price_pct == pytest.approx(0.065 / leverage)
+    assert levels.sl_price_pct == pytest.approx(0.08 / leverage)
     assert levels.tp1_price_pct == pytest.approx(0.09 / leverage)
     assert levels.tp2_price_pct == pytest.approx(0.15 / leverage)
 
@@ -43,7 +43,7 @@ def test_roi_levels_round_to_tick():
 def test_sui_example_at_5x():
     entry = 1.50
     levels = compute_roi_levels(entry, "long", 5)
-    assert levels.sl == pytest.approx(entry * (1 - 0.065 / 5))
+    assert levels.sl == pytest.approx(entry * (1 - 0.08 / 5))
     assert levels.tp1 == pytest.approx(entry * (1 + 0.09 / 5))
     assert levels.tp2 == pytest.approx(entry * (1 + 0.15 / 5))
 
@@ -54,11 +54,11 @@ def test_btc_okx_5x_exact_roi_with_tick_0_1(side):
     entry = 59421.94875
     levels = compute_roi_levels(entry, side, 5, tick_size=0.1)
     if side == "long":
-        expected_sl = round(entry * (1 - 0.065 / 5), 1)
+        expected_sl = round(entry * (1 - 0.08 / 5), 1)
         expected_tp1 = round(entry * (1 + 0.09 / 5), 1)
         expected_tp2 = round(entry * (1 + 0.15 / 5), 1)
     else:
-        expected_sl = round(entry * (1 + 0.065 / 5), 1)
+        expected_sl = round(entry * (1 + 0.08 / 5), 1)
         expected_tp1 = round(entry * (1 - 0.09 / 5), 1)
         expected_tp2 = round(entry * (1 - 0.15 / 5), 1)
     assert levels.sl == pytest.approx(expected_sl, abs=1e-9)

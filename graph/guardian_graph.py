@@ -116,13 +116,14 @@ RECEIVER_ACTION: dict[str, str] = {
     ACTION_REGIME_FLIP_EXIT: "CLOSE",
 }
 
-INITIAL_SL_ROI_FRACTION = 0.065
-MAX_DYNAMIC_SL_ROI = 0.075         # hard cap, expressed as a margin fraction
+INITIAL_SL_ROI_FRACTION = 0.08
+MAX_DYNAMIC_SL_ROI = 0.10          # absolute hard cap: 10.0% ROI on margin
+MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
 PROFIT_LOCK_TRIGGER_ROI = 8.0      # percent ROI on margin
-DANGER_AI_ROI = -5.5               # percent ROI on margin
-ANTI_HUNT_TARGET_ROI = -7.5        # percent ROI
-ANTI_HUNT_SECOND_TARGET_ROI = -7.5
-RESTORE_SL_ROI = -6.5
+DANGER_AI_ROI = -6.0               # percent ROI on margin
+ANTI_HUNT_TARGET_ROI = -10.0       # percent ROI (hard cap)
+ANTI_HUNT_SECOND_TARGET_ROI = -10.0
+RESTORE_SL_ROI = -8.0
 DEEPSEEK_TIMEOUT_SECONDS = 12.0
 
 DEFAULT_AI_ACTIONS = {
@@ -394,46 +395,22 @@ def deterministic_ai_fallback(state: GuardianState) -> dict[str, Any]:
     if flip:
         if roi < 0:
             return {
-                "action": ACTION_EXIT,
+                "action": ACTION_REGIME_FLIP_EXIT,
                 "target_sl_roi": None,
-                "confidence": 0.86,
+                "confidence": 0.90,
                 "reasoning": (
                     f"{state.get('flip_reason') or 'confirmed regime flip'}; "
-                    f"cutting the losing position at {roi:+.2f}% ROI instead of "
-                    "letting a counter-regime position bleed"
-                ),
-                "regime_flipped": True,
-            }
-        if roi > 2.0:
-            return {
-                "action": ACTION_TIGHTEN_BREAKEVEN,
-                "target_sl_roi": 0.005,
-                "confidence": 0.78,
-                "reasoning": (
-                    f"{state.get('flip_reason') or 'confirmed regime flip'}; "
-                    f"profit {roi:+.2f}% locked at breakeven+fees"
-                ),
-                "regime_flipped": True,
-            }
-        if hunt:
-            target = 0.075
-            return {
-                "action": ACTION_WIDEN_SL,
-                "target_sl_roi": target,
-                "confidence": 0.72,
-                "reasoning": (
-                    f"{state.get('hunt_reason') or 'liquidity sweep'} while the regime "
-                    f"flip is not yet decisive; widening SL to {target * 100:.0f}% ROI"
+                    f"immediate reduce-only exit at {roi:+.2f}% ROI (WIDEN_SL forbidden on regime flip)"
                 ),
                 "regime_flipped": True,
             }
         return {
-            "action": ACTION_HOLD,
-            "target_sl_roi": None,
-            "confidence": 0.62,
+            "action": ACTION_TIGHTEN_BREAKEVEN,
+            "target_sl_roi": 0.005,
+            "confidence": 0.85,
             "reasoning": (
-                f"{state.get('flip_reason') or 'regime flip'} without a decisive close; "
-                "holding the current stop inside the 7.5% cap"
+                f"{state.get('flip_reason') or 'confirmed regime flip'}; "
+                f"profit {roi:+.2f}% locked at breakeven+fees"
             ),
             "regime_flipped": True,
         }
@@ -443,47 +420,36 @@ def deterministic_ai_fallback(state: GuardianState) -> dict[str, Any]:
             current_sl_roi is not None
             and current_sl_roi <= ANTI_HUNT_TARGET_ROI + 0.1
         ):
-            if roi <= -9.0 and current_sl_roi > ANTI_HUNT_SECOND_TARGET_ROI + 0.1:
-                target = 0.075
-                action = ACTION_WIDEN_SL
-                reasoning = (
-                    f"{state.get('hunt_reason')}; second sweep at {roi:+.2f}% ROI, "
-                    "widening to the 7.5% hard cap"
-                )
-            else:
-                return {
-                    "action": ACTION_HOLD,
-                    "target_sl_roi": None,
-                    "confidence": 0.70,
-                    "reasoning": (
-                        f"{state.get('hunt_reason')}; SL already widened to "
-                        f"{current_sl_roi:+.2f}% ROI (hard cap 7.5%)"
-                    ),
-                    "regime_flipped": False,
-                }
-        else:
-            target = 0.075
-            action = ACTION_WIDEN_SL
-            reasoning = (
-                f"{state.get('hunt_reason')}; widening SL from 6.5% to 7.5% ROI "
-                "to survive the stop-hunt"
-            )
+            return {
+                "action": ACTION_HOLD,
+                "target_sl_roi": None,
+                "confidence": 0.70,
+                "reasoning": (
+                    f"{state.get('hunt_reason')}; SL already at "
+                    f"{current_sl_roi:+.2f}% ROI (hard cap 10.0% ROI MAX)"
+                ),
+                "regime_flipped": False,
+            }
+        target = MAX_DYNAMIC_SL_ROI
         return {
-            "action": action,
+            "action": ACTION_WIDEN_SL,
             "target_sl_roi": target,
             "confidence": 0.76,
-            "reasoning": reasoning,
+            "reasoning": (
+                f"{state.get('hunt_reason')}; pure intrabar wick sweep with intact "
+                "5m/15m trend — widening SL from 8% to 10% ROI hard cap"
+            ),
             "regime_flipped": False,
         }
 
-    if roi <= -11.5:
+    if roi <= -(MAX_DYNAMIC_SL_ROI * 100.0):
         return {
             "action": ACTION_EXIT,
             "target_sl_roi": None,
-            "confidence": 0.80,
+            "confidence": 0.95,
             "reasoning": (
-                f"ROI {roi:+.2f}% is at the 7.5% protective envelope with no "
-                "recovery structure; exiting via reduce-only close"
+                f"ROI {roi:+.2f}% breached the 10.0% ROI hard stop-loss cap; "
+                "exiting via reduce-only close"
             ),
             "regime_flipped": False,
         }
@@ -791,9 +757,10 @@ def create_guardian_graph(
                 "badge": f"🚨 Hard Risk Cut | {roi:+.2f}% ROI",
             }
 
-        # 2. Confirmed 15m structural reversal against a losing position: cut.
-        if flip_15m and roi < 0:
+        # 2. Confirmed 5m/15m structural reversal against a losing position: cut immediately.
+        if (flip or flip_15m) and roi < 0:
             action = ACTION_REGIME_FLIP_EXIT
+            reason_txt = flip_15m_reason if flip_15m else flip_reason
             return {
                 "zone": "REGIME_FLIP_CUT",
                 "route": "execute",
@@ -802,17 +769,18 @@ def create_guardian_graph(
                 "target_sl_roi": None,
                 "confidence": 1.0,
                 "reasoning": (
-                    f"{flip_15m_reason}; position is fighting a confirmed 15m "
-                    f"trend reversal at {roi:+.2f}% ROI — cutting via reduce-only close"
+                    f"{reason_txt or 'confirmed 5m/15m regime flip'}; position is fighting a "
+                    f"confirmed trend reversal at {roi:+.2f}% ROI — cutting via reduce-only close"
                 ),
                 "regime_flip_confirmed": True,
-                "badge": f"🚨 Regime Flip Cut | {roi:+.2f}% ROI",
+                "badge": f"🚨 Regime Flip Hard Exit | {roi:+.2f}% ROI",
             }
 
         # 2b. Flip while still in profit: lock breakeven+fees immediately.
-        if flip_15m and roi >= 0:
+        if (flip or flip_15m) and roi >= 0:
             action = ACTION_TIGHTEN_BREAKEVEN
             target = 0.005
+            reason_txt = flip_15m_reason if flip_15m else flip_reason
             return {
                 "zone": "REGIME_FLIP_BREAKEVEN",
                 "route": "execute",
@@ -821,11 +789,11 @@ def create_guardian_graph(
                 "target_sl_roi": target,
                 "confidence": 1.0,
                 "reasoning": (
-                    f"{flip_15m_reason}; locking the {roi:+.2f}% profit at "
+                    f"{reason_txt or 'confirmed 5m/15m regime flip'}; locking the {roi:+.2f}% profit at "
                     "breakeven+fees before the reversal extends"
                 ),
                 "regime_flip_confirmed": True,
-                "badge": f"⚠️ Regime Flip | Profit locked at +0.5% ROI",
+                "badge": "⚠️ Regime Flip | Profit locked at +0.5% ROI",
             }
 
         # 3. Naked / orphaned position always wins.
@@ -865,14 +833,14 @@ def create_guardian_graph(
                 "badge": _badge_for(action, {**state, "target_sl_roi": target}),
             }
 
-        # 3. Overwide legacy exchange SL: tighten it into the 7.5% cap now.
+        # 3. Overwide legacy exchange SL: tighten it into the 10.0% hard cap now.
         current_sl_roi = state.get("current_sl_roi")
         if (
             current_sl_roi is not None
             and float(current_sl_roi) < -(MAX_DYNAMIC_SL_ROI * 100.0) - 0.01
         ):
             action = ACTION_RESTORE_SL
-            target = INITIAL_SL_ROI_FRACTION
+            target = INITIAL_SL_ROI_FRACTION if roi > -6.0 else MAX_DYNAMIC_SL_ROI
             return {
                 "zone": "OVERWIDE_SL_TIGHTEN",
                 "route": "execute",
@@ -883,10 +851,10 @@ def create_guardian_graph(
                 "reasoning": (
                     f"exchange SL at {float(current_sl_roi):+.2f}% ROI exceeds the "
                     f"{MAX_DYNAMIC_SL_ROI * 100:.1f}% hard cap; tightening to "
-                    "6.5% ROI immediately"
+                    f"{target * 100:.1f}% ROI immediately"
                 ),
                 "regime_flip_confirmed": flip,
-                "badge": "🛡️ Active Tracking | Overwide SL tightened to 6.5% ROI",
+                "badge": f"🛡️ Hard SL Cap Enforced | SL → {target * 100:.0f}% ROI MAX",
             }
 
         # Recovered from the widened envelope -> restore the tighter 6.5% stop.
@@ -965,18 +933,19 @@ Unrealized ROI={_f(state.get('unrealized_roi')):+.2f}% | Current SL={_f(state.ge
 HTF TREND: {state.get('htf_trend')}
 STOP-HUNT EVIDENCE: {state.get('hunt_reason') or 'none'}
 REGIME-FLIP EVIDENCE: {state.get('flip_reason') or 'none'}
-HARD CAP: target_sl_roi may never exceed {MAX_DYNAMIC_SL_ROI:.3f} (7.5% ROI).
+HARD CAP: target_sl_roi may NEVER exceed {MAX_DYNAMIC_SL_ROI:.3f} (10.0% ROI MAX). WIDEN_SL is STRICTLY FORBIDDEN during a regime flip.
 
 Choose exactly one:
-- WIDEN_SL_TO_10_ROI: low-conviction liquidity sweep, HTF trend still agrees; widen to the 7.5% ROI hard cap (action name kept for compatibility).
-- RESTORE_SL_TO_8_ROI: recovered; restore the tighter 6.5% ROI stop.
+- WIDEN_SL_TO_10_ROI: pure intrabar liquidity sweep, 5m/15m candles have NOT closed against trend; widen to at most 10.0% ROI hard cap.
+- RESTORE_SL_TO_8_ROI: recovered; restore the tighter 8.0% ROI stop.
 - TIGHTEN_TO_BREAKEVEN: regime flip while in profit; lock breakeven + fees.
 - RATCHET_PROFIT_SL: ratchet a winning stop into +3% to +5% ROI.
+- REGIME_FLIP_HARD_EXIT: confirmed 5m/15m regime flip while in drawdown; close immediately via reduce-only.
 - EXIT_ON_BOUNCE: structure truly failed; close now via reduce-only.
 - HOLD_SL: keep the current stop and let it work.
 
 Respond with EXACT JSON only:
-{{"action":"WIDEN_SL_TO_10_ROI"|"RESTORE_SL_TO_8_ROI"|"TIGHTEN_TO_BREAKEVEN"|"RATCHET_PROFIT_SL"|"EXIT_ON_BOUNCE"|"HOLD_SL","target_sl_roi":0.075,"confidence":0.0,"reasoning":"brief","regime_flipped":false}}"""
+{{"action":"WIDEN_SL_TO_10_ROI"|"RESTORE_SL_TO_8_ROI"|"TIGHTEN_TO_BREAKEVEN"|"RATCHET_PROFIT_SL"|"REGIME_FLIP_HARD_EXIT"|"EXIT_ON_BOUNCE"|"HOLD_SL","target_sl_roi":0.10,"confidence":0.0,"reasoning":"brief","regime_flipped":false}}"""
 
         try:
             resp = await asyncio.wait_for(

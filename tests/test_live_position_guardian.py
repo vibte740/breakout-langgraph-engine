@@ -92,7 +92,7 @@ def _short_position(**overrides) -> LivePosition:
         entry_price=1.0,
         mark_price=1.012,  # -6.0% ROI at 5x
         leverage=5.0,
-        current_sl=1.013,  # 6.5% ROI SL
+        current_sl=1.016,  # 8.0% ROI SL
         tp_count=2,
         tick_size=0.0001,
     )
@@ -114,8 +114,8 @@ def test_roi_and_price_helpers():
         mark_price=1.01,
         tick_size=0.0001,
     )
-    assert capped == pytest.approx(1.015, abs=0.0002)
-    assert MAX_DYNAMIC_SL_ROI == 0.075
+    assert capped == pytest.approx(1.02, abs=0.0002)
+    assert MAX_DYNAMIC_SL_ROI == 0.10
 
 
 def test_short_stop_hunt_widens_from_6_5_to_7_5_roi():
@@ -137,18 +137,18 @@ def test_short_stop_hunt_widens_from_6_5_to_7_5_roi():
     assert decision.sl_price is not None
     assert decision.sl_price > pos.current_sl  # widened, never tightened
     # 7.5% ROI at 5x = 1.5% above entry, and never past the 7.5% hard cap.
-    assert decision.sl_price == pytest.approx(1.015, abs=0.0002)
+    assert decision.sl_price == pytest.approx(1.02, abs=0.0002)
     assert "Anti-Hunt" in decision.badge
 
 
 def test_second_stop_hunt_widen_capped_at_7_5_roi():
     snap5 = build_timeframe_snapshot(_stop_hunt_5m(), "5m")
     snap15 = build_timeframe_snapshot(_bearish_15m(), "15m")
-    pos = _short_position(mark_price=1.0145, current_sl=1.013)  # -7.25% ROI, SL at 6.5%
+    pos = _short_position(mark_price=1.0145, current_sl=1.016)  # -7.25% ROI, SL at 8.0%
     decision = evaluate_position(pos, snap5=snap5, snap15=snap15)
     assert decision.action == "WIDEN_SL"
-    assert decision.sl_roi_pct == pytest.approx(-7.5)
-    assert decision.sl_price == pytest.approx(1.015, abs=0.0002)
+    assert decision.sl_roi_pct == pytest.approx(-10.0)
+    assert decision.sl_price == pytest.approx(1.02, abs=0.0002)
     assert abs(decision.sl_roi_pct) <= MAX_DYNAMIC_SL_ROI * 100
 
 
@@ -211,14 +211,14 @@ def test_restore_tighter_sl_after_recovery():
         entry_price=1.0,
         mark_price=1.005,  # -2.5% ROI
         leverage=5.0,
-        current_sl=1.015,  # previously widened 7.5% ROI
+        current_sl=1.02,  # previously widened 10.0% ROI
         tp_count=2,
         tick_size=0.0001,
     )
     decision = evaluate_position(pos)
     assert decision.action == "RESTORE_SL"
-    assert decision.sl_roi_pct == pytest.approx(-6.5)
-    assert decision.sl_price == pytest.approx(1.013, abs=0.0002)
+    assert decision.sl_roi_pct == pytest.approx(-8.0)
+    assert decision.sl_price == pytest.approx(1.016, abs=0.0002)
 
 
 class _FakeGateway:
@@ -284,7 +284,7 @@ def test_naked_live_position_is_protected_on_first_tick(tmp_path):
 
     assert len(gateway.actions) == 1
     assert gateway.actions[0]["action"] == "PROTECT"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-6.5)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.0)
     assert summary["positions"] == 1
     assert gateway.published
     state = gateway.published[-1]
@@ -304,7 +304,7 @@ def test_guardian_tick_widens_stop_hunt_position(tmp_path):
                 "entry_price": 1.0,
                 "mark_price": 1.012,
                 "leverage": 5,
-                "current_sl": 1.013,
+                "current_sl": 1.016,
                 "tp_count": 2,
                 "tick_size": 0.0001,
             }
@@ -326,5 +326,5 @@ def test_guardian_tick_widens_stop_hunt_position(tmp_path):
 
     assert gateway.actions
     assert gateway.actions[0]["action"] == "WIDEN_SL"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-7.5)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-10.0)
     assert gateway.telegram  # SL adjustment alerts Telegram

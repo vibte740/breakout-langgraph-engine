@@ -246,9 +246,9 @@ async def test_execute_trade_node_dispatches_perpetual_and_enforces_cooldown():
     assert sent_payload["symbol"] == "BTCUSDT"
     assert sent_payload["side"] == "LONG"
     assert sent_payload["entry"] == 60100.0
-    # Deterministic ROI brackets at 5x: SL 6.5% ROI (-1.3%), TP1 9% ROI (+1.8%), TP2 15% (+3.0%)
+    # Deterministic ROI brackets at 5x: SL 8.0% ROI (-1.6%), TP1 9% ROI (+1.8%), TP2 15% (+3.0%)
     assert sent_payload["leverage"] == 5
-    assert sent_payload["stop_loss"] == pytest.approx(60100.0 * (1 - 0.065 / 5), abs=1e-6)
+    assert sent_payload["stop_loss"] == pytest.approx(60100.0 * (1 - 0.08 / 5), abs=1e-6)
     assert sent_payload["take_profit"] == pytest.approx(60100.0 * (1 + 0.09 / 5), abs=1e-6)
     assert sent_payload["tp2"] == pytest.approx(60100.0 * (1 + 0.15 / 5), abs=1e-6)
     assert sent_payload["confidence"] == 0.88

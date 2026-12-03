@@ -65,20 +65,21 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 GUARDIAN_TICK_SECONDS = 3.0
-INITIAL_SL_ROI = 0.065         # 6.5% ROI = 1.30% price at 5x
+INITIAL_SL_ROI = 0.08          # 8.0% ROI = 1.60% price at 5x
 TP1_ROI = 0.09                 # 9% ROI = 1.80% price at 5x
 TP2_ROI = 0.15                 # 15% ROI = 3.00% price at 5x
 ANTI_HUNT_TRIGGER_ROI = -6.0   # enter stop-hunt defence zone
-ANTI_HUNT_TARGET_ROI = -7.5    # widen from 6.5% -> 7.5% ROI
-ANTI_HUNT_SECOND_TARGET_ROI = -7.5
-MAX_DYNAMIC_SL_ROI = 0.075     # HARD CAP: never widen past 7.5% ROI
-RESTORE_SL_ROI = -6.5          # restore tighter SL once recovered
+ANTI_HUNT_TARGET_ROI = -10.0   # widen from 8% -> 10% ROI hard cap
+ANTI_HUNT_SECOND_TARGET_ROI = -10.0
+MAX_DYNAMIC_SL_ROI = 0.10      # ABSOLUTE HARD CAP: never widen past 10.0% ROI
+MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
+RESTORE_SL_ROI = -8.0          # restore tighter 8% SL once recovered
 RESTORE_TRIGGER_ROI = -4.0
 PROFIT_LOCK_TRIGGER_ROI = 8.0
 PROFIT_LOCK_ROI = 3.0
 PROFIT_LOCK_MAX_ROI = 5.0
 BREAKEVEN_LOCK_ROI = 0.5
-DANGER_AI_ROI = -5.5
+DANGER_AI_ROI = -6.0
 AI_COOLDOWN_SECONDS = 30.0
 SL_ADJUST_ACTIONS = {
     "WIDEN_SL",
@@ -1323,7 +1324,7 @@ class LivePositionGuardian:
             "schema": 1,
             "updated_at": now_iso,
             "tick_seconds": self.tick_seconds,
-            "anti_hunt_sl": "6.5%→7.5% ROI",
+            "anti_hunt_sl": "Hard SL Cap: 8%→10% ROI MAX",
             "max_dynamic_sl_roi": MAX_DYNAMIC_SL_ROI,
             "brain": "langgraph-guardian",
             "positions": positions_payload,

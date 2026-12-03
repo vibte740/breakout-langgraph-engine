@@ -10,8 +10,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Hard execution ceiling: automated signals may never request more than 5x,
 # regardless of env overrides or inherited/legacy payload values.
 HARD_MAX_LEVERAGE = 5
-# Hard Stop-Loss ROI ceiling: never allow base or dynamic SL above 7.5% ROI.
-HARD_MAX_SL_ROI = 0.075
+# Hard Stop-Loss ROI ceiling: never allow base or dynamic SL above 10.0% ROI.
+HARD_MAX_SL_ROI = 0.10
 MAX_SL_ROI = HARD_MAX_SL_ROI
 
 
@@ -90,8 +90,8 @@ class Settings(BaseSettings):
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
     min_risk_reward: float = Field(default=1.6, description="Minimum blended risk:reward ratio for mtf regime momentum")
     # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
-    sl_roi_pct: float = Field(default=0.065, description="Stop-loss ROI fraction (6.5% of margin -> 1.30% price at 5x)")
-    max_dynamic_sl_roi: float = Field(default=0.075, description="Absolute hard ceiling for dynamic SL ROI (7.5% of margin max)")
+    sl_roi_pct: float = Field(default=0.08, description="Stop-loss ROI fraction (8.0% of margin -> 1.60% price at 5x)")
+    max_dynamic_sl_roi: float = Field(default=0.10, description="Absolute hard ceiling for dynamic SL ROI (10.0% of margin max)")
     tp1_roi_pct: float = Field(default=0.09, description="TP1 ROI fraction (9% of margin -> 1.80% price at 5x, close 50%)")
     tp2_roi_pct: float = Field(default=0.15, description="TP2 ROI fraction (15% of margin -> 3.00% price at 5x, close remaining 50%)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")

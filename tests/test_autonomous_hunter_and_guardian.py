@@ -208,7 +208,7 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
 
     async def _executor(candidate, signal, market_data):
         levels = compute_roi_levels(
-            signal.entry_price, signal.direction, 5, sl_roi_pct=0.065,
+            signal.entry_price, signal.direction, 5, sl_roi_pct=0.08,
             tp1_roi_pct=0.09, tp2_roi_pct=0.15,
         )
         captured.append(

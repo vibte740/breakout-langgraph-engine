@@ -66,7 +66,7 @@ def _position(**overrides):
         "entry_price": 1.0,
         "mark_price": 1.012,
         "leverage": 5.0,
-        "current_sl": 1.013,
+        "current_sl": 1.016,
         "tp_count": 2,
         "tick_size": 0.0001,
     }
@@ -137,7 +137,7 @@ def test_naked_position_attaches_missing_sl_and_notifies():
     assert result["executed"] is True
     # Receiver-native verb + canonical action are both tracked.
     assert gateway.actions[0]["action"] == "PROTECT"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-6.5)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.0)
     assert gateway.telegram
     assert ACTION_ATTACH_MISSING_SL in result["action_row"]["action"]
 
@@ -157,9 +157,9 @@ def test_stop_hunt_uses_deterministic_fallback_with_capped_widen():
     result = asyncio.run(_run())
     assert result["action"] == ACTION_WIDEN_SL
     assert result["ai_used"] is False
-    assert result["target_sl_roi"] <= MAX_DYNAMIC_SL_ROI == 0.075
+    assert result["target_sl_roi"] <= MAX_DYNAMIC_SL_ROI == 0.10
     assert gateway.actions[0]["action"] == "WIDEN_SL"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-7.5)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-10.0)
     assert "Stop-Loss Update" in gateway.telegram[0]
     assert "WIDEN_SL_TO_10_ROI" in gateway.telegram[0]
     assert "Conf:" in gateway.telegram[0]
@@ -237,8 +237,8 @@ def test_deepseek_node_accepts_structured_json_and_caps_target():
     assert result["confidence"] == pytest.approx(0.88)
     assert "wick sweep" in result["reasoning"]
     # Even when DeepSeek asks for 15% ROI, it is strictly clamped at 7.5% ROI MAX.
-    assert result["target_sl_roi"] == pytest.approx(0.075)
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-7.5)
+    assert result["target_sl_roi"] == pytest.approx(0.10)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-10.0)
 
 
 def test_timeout_falls_back_deterministically():
@@ -314,11 +314,11 @@ def test_guardian_telegram_message_has_every_required_field():
 
 
 def test_clamp_target_sl_roi_strictly_enforces_7_5_pct_cap():
-    assert MAX_DYNAMIC_SL_ROI == 0.075
-    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.075)
-    assert clamp_target_sl_roi(0.12) == pytest.approx(0.075)
-    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.075)
-    assert clamp_target_sl_roi(-0.08) == pytest.approx(-0.075)
+    assert MAX_DYNAMIC_SL_ROI == 0.10
+    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.10)
+    assert clamp_target_sl_roi(0.12) == pytest.approx(0.10)
+    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.10)
+    assert clamp_target_sl_roi(-0.08) == pytest.approx(-0.08)
 
 
 def test_regime_flip_in_drawdown_triggers_immediate_hard_exit_never_widens():
@@ -352,7 +352,7 @@ def test_regime_flip_in_drawdown_triggers_immediate_hard_exit_never_widens():
     assert "CLOSED (reduce-only)" in gateway.telegram[0]
 
 
-def test_overwide_exchange_sl_is_immediately_tightened_to_7_5_pct_cap():
+def test_overwide_exchange_sl_is_immediately_tightened_to_10_pct_cap():
     gateway = _FakeGateway()
     # Live position with legacy 15% ROI exchange SL (1.03 at 5x) while at -2% ROI.
     pos = _position(mark_price=1.004, current_sl=1.03)
@@ -370,5 +370,5 @@ def test_overwide_exchange_sl_is_immediately_tightened_to_7_5_pct_cap():
     assert result["action"] == ACTION_RESTORE_SL
     assert result["executed"] is True
     assert gateway.actions[0]["action"] == "RESTORE_SL"
-    assert abs(gateway.actions[0]["sl_roi_pct"]) <= 7.5
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-6.5)
+    assert abs(gateway.actions[0]["sl_roi_pct"]) <= 10.0
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.0)
