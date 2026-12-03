@@ -160,7 +160,7 @@ class Settings(BaseSettings):
     # Full-market live discovery (every universe_refresh_seconds)
     enable_live_market_discovery: bool = Field(default=True, description="Merge live exchange perpetual tickers beyond local DBs")
     min_live_quote_volume_usd: float = Field(default=50_000_000.0, description="Min 24h quote volume for live-only discovery ($50M)")
-    max_spread_pct: float = Field(default=0.0004, description="Max live bid-ask spread for discovery (0.04%)")
+    max_spread_pct: float = Field(default=0.001, description="Max bid-ask spread for entries/discovery (0.10%)")
     min_orderbook_depth_usd: float = Field(default=100_000.0, description="Min top-5 orderbook notional for live-only discovery")
     live_discovery_max_depth_checks: int = Field(default=20, description="Max orderbook depth checks per discovery refresh")
     live_discovery_max_candidates: int = Field(default=120, description="Cap on live-discovered candidates per refresh")

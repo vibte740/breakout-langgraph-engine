@@ -104,7 +104,7 @@ def test_adx_regime_selection_and_counter_trend_block():
 def test_sub_500m_and_wide_spread_are_blocked():
     assert is_symbol_eligible("LIGHTUSDT", 2_000_000_000.0)[1] == "symbol_blocked"
     assert is_symbol_eligible("BTCUSDT", 400_000_000.0)[1] == "market_cap_below_500m"
-    assert is_symbol_eligible("BTCUSDT", 1_000_000_000.0, 0.0005)[1] == "bid_ask_spread_above_0.04pct"
+    assert is_symbol_eligible("BTCUSDT", 1_000_000_000.0, 0.002)[1] == "bid_ask_spread_above_0.04pct"
     with pytest.raises(ValueError, match="market_cap_below_500m"):
         build_grid_plan(
             broker="bybit",
