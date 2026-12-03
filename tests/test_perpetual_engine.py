@@ -246,11 +246,18 @@ async def test_execute_trade_node_dispatches_perpetual_and_enforces_cooldown():
     assert sent_payload["symbol"] == "BTCUSDT"
     assert sent_payload["side"] == "LONG"
     assert sent_payload["entry"] == 60100.0
-    # Deterministic ROI brackets at 5x: SL 8.0% ROI (-1.6%), TP1 9% ROI (+1.8%), TP2 15% (+3.0%)
+    # ATR-calibrated brackets at 5x: 8%-12% ROI SL, single 100% TP1 >=12% ROI.
     assert sent_payload["leverage"] == 5
-    assert sent_payload["stop_loss"] == pytest.approx(60100.0 * (1 - 0.08 / 5), abs=1e-6)
-    assert sent_payload["take_profit"] == pytest.approx(60100.0 * (1 + 0.09 / 5), abs=1e-6)
-    assert sent_payload["tp2"] == pytest.approx(60100.0 * (1 + 0.15 / 5), abs=1e-6)
+    assert 8.0 <= sent_payload["sl_roi_pct"] <= 12.0 + 1e-6
+    assert sent_payload["tp1_roi_pct"] >= 12.0 - 1e-6
+    assert sent_payload["stop_loss"] == pytest.approx(
+        60100.0 * (1 - sent_payload["sl_roi_pct"] / 100 / 5), abs=1e-6
+    )
+    assert sent_payload["take_profit"] == pytest.approx(
+        60100.0 * (1 + sent_payload["tp1_roi_pct"] / 100 / 5), abs=1e-6
+    )
+    assert sent_payload["tp2"] == 0
+    assert sent_payload["tp_levels"][0]["close_pct"] == pytest.approx(1.0)
     assert sent_payload["confidence"] == 0.88
     assert "timestamp" in sent_payload
 

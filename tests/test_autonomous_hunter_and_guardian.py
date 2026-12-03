@@ -107,7 +107,7 @@ def test_losing_position_facing_15m_regime_flip_is_cut_reduce_only():
         "side": "SHORT",
         "qty": 69.5,
         "entry_price": 1.0,
-        "mark_price": 1.004,  # -2.0% ROI
+        "mark_price": 1.012,  # -6.0% ROI (>=5% early-flip threshold)
         "leverage": 5.0,
         "current_sl": 1.065,
         "tp_count": 2,
@@ -207,9 +207,13 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
     captured: list[dict] = []
 
     async def _executor(candidate, signal, market_data):
-        levels = compute_roi_levels(
-            signal.entry_price, signal.direction, 5, sl_roi_pct=0.08,
-            tp1_roi_pct=0.09, tp2_roi_pct=0.15,
+        from services.market_structure import atr_calibrated_levels
+
+        levels = atr_calibrated_levels(
+            entry_price=signal.entry_price,
+            direction=signal.direction,
+            atr_pct_15m=float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
+            leverage=5.0,
         )
         captured.append(
             {
@@ -220,9 +224,8 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
                 "sl": signal.stop_loss,
                 "tp1": signal.take_profit_1,
                 "tp2": signal.take_profit_2,
-                "expected_sl": levels.sl,
-                "expected_tp1": levels.tp1,
-                "expected_tp2": levels.tp2,
+                "expected_sl": levels.sl_price,
+                "expected_tp1": levels.tp1_price,
             }
         )
         return {"ok": True}
@@ -258,9 +261,9 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
         "hunter_range",
     }
     for item in captured:
-        assert item["sl"] == pytest.approx(item["expected_sl"])
-        assert item["tp1"] == pytest.approx(item["expected_tp1"])
-        assert item["tp2"] == pytest.approx(item["expected_tp2"])
+        assert item["sl"] == pytest.approx(item["expected_sl"], rel=1e-6)
+        assert item["tp1"] == pytest.approx(item["expected_tp1"], rel=1e-6)
+        assert item["tp2"] == 0
     assert "Open=0" in hunter.heartbeat_line()
     assert "Breakout:1" in hunter.heartbeat_line()
     assert "Pullback:1" in hunter.heartbeat_line()

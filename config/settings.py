@@ -230,8 +230,8 @@ class Settings(BaseSettings):
     circuit_breaker_same_side_hits: int = Field(default=2, description="Same-side SL hits required to arm the breaker")
     circuit_breaker_enabled: bool = Field(default=True, description="Enable the same-side SL circuit breaker")
     symbol_post_close_cooldown_seconds: int = Field(default=1800, description="Block same-symbol re-entry after any LangGraph close")
-    guardian_regime_flip_min_hold_seconds: float = Field(default=300.0, description="Minimum LIVE position age before a regime-flip market exit")
-    guardian_regime_flip_min_loss_roi: float = Field(default=1.5, description="Minimum loss magnitude (ROI %) before a regime-flip market exit")
+    guardian_regime_flip_min_hold_seconds: float = Field(default=900.0, description="Minimum LIVE position age before a regime-flip market exit")
+    guardian_regime_flip_min_loss_roi: float = Field(default=5.0, description="Minimum loss magnitude (ROI %) before a regime-flip market exit")
 
     # Always-on opportunity hunter (slot-aware, 3 regimes, 15s loop).
     hunter_enabled: bool = Field(default=True, description="Run the always-on multi-regime opportunity hunter")

@@ -34,8 +34,8 @@ def _market_data(
     atr: float = 0.6,
     bias_5m: str | None = None,
     bias_15m: str | None = None,
-    swing_15m_high: float = 103.0,
-    swing_15m_low: float = 97.0,
+    swing_15m_high: float = 105.0,
+    swing_15m_low: float = 95.0,
 ) -> MarketData:
     now_ms = int(time.time() * 1000)
     close_ts = now_ms - int(age_s * 1000)
@@ -202,19 +202,24 @@ async def test_valid_long_and_short_5m_breakouts_dispatch_exact_5x_roi_levels():
 
         payload = webhook.send_signal.call_args[0][0]
         entry = float(signal.entry_price)
+        # ATR-calibrated brackets: 8%-12% ROI stop, single 100% TP1 at
+        # >=12% ROI with a minimum 1.5 reward:risk.
+        assert 8.0 <= payload["sl_roi_pct"] <= 12.0 + 1e-6
+        assert payload["tp1_roi_pct"] >= 12.0 - 1e-6
+        assert payload["tp2"] == 0
+        assert payload["tp3"] == 0
         if direction == "long":
-            assert payload["stop_loss"] == pytest.approx(entry * (1 - 0.065 / lev))
-            assert payload["tp1"] == pytest.approx(entry * (1 + 0.08 / lev))
-            assert payload["tp2"] == pytest.approx(entry * (1 + 0.12 / lev))
+            assert payload["stop_loss"] == pytest.approx(entry * (1 - payload["sl_roi_pct"] / 100 / lev))
+            assert payload["tp1"] == pytest.approx(entry * (1 + payload["tp1_roi_pct"] / 100 / lev))
         else:
-            assert payload["stop_loss"] == pytest.approx(entry * (1 + 0.065 / lev))
-            assert payload["tp1"] == pytest.approx(entry * (1 - 0.08 / lev))
-            assert payload["tp2"] == pytest.approx(entry * (1 - 0.12 / lev))
+            assert payload["stop_loss"] == pytest.approx(entry * (1 + payload["sl_roi_pct"] / 100 / lev))
+            assert payload["tp1"] == pytest.approx(entry * (1 - payload["tp1_roi_pct"] / 100 / lev))
         assert payload["leverage"] == 5
         assert payload["origin"] == "lg"
         assert payload["timeframe"] == "15m"
-        assert payload["tp_levels"][0]["close_pct"] == pytest.approx(0.50)
-        assert payload["tp_levels"][1]["close_pct"] == pytest.approx(0.50)
+        assert payload["single_tp"] is True
+        assert payload["tp_levels"][0]["close_pct"] == pytest.approx(1.0)
+        assert payload["tp_levels"][1]["close_pct"] == pytest.approx(0.0)
         assert payload["tp_levels"][2]["close_pct"] == pytest.approx(0.0)
 
 

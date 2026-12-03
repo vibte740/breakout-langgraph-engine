@@ -298,10 +298,19 @@ class OpportunityHunter:
             positions = await self._list_live_positions()
             open_count = len(positions)
             broker_counts = {b: 0 for b in BROKERS}
+            live_symbol_brokers: dict[str, set[str]] = {}
             for pos in positions:
                 broker = str(pos.get("broker") or pos.get("exchange") or "").lower()
                 if broker in broker_counts:
                     broker_counts[broker] += 1
+                sym_key = str(
+                    pos.get("perp_ticker")
+                    or pos.get("symbol")
+                    or pos.get("perp_ccxt")
+                    or ""
+                ).replace("/USDT:USDT", "USDT").replace("/", "").upper()
+                if sym_key:
+                    live_symbol_brokers.setdefault(sym_key, set()).add(broker)
             self._open_count = open_count
             deficit = {
                 broker: max(0, self._target_per_broker() - count)
@@ -350,8 +359,17 @@ class OpportunityHunter:
             concurrency = max(
                 1, int(getattr(self.settings, "hunter_scan_concurrency", 10) or 10)
             )
-            cooldown = float(
-                getattr(self.settings, "hunter_symbol_cooldown_seconds", 600.0) or 600.0
+            try:
+                from services.strategy_policy import policy_get
+
+                policy_cooldown_min = float(
+                    policy_get("post_close_symbol_cooldown_minutes", 30) or 30
+                )
+            except Exception:
+                policy_cooldown_min = 30.0
+            cooldown = max(
+                float(getattr(self.settings, "hunter_symbol_cooldown_seconds", 600.0) or 600.0),
+                policy_cooldown_min * 60.0,
             )
             scan_list = [
                 cand
@@ -393,13 +411,58 @@ class OpportunityHunter:
                 if deficit.get(broker, 0) <= 0:
                     continue
                 self._regime_counts[regime] = self._regime_counts.get(regime, 0) + 1
+                try:
+                    from services.strategy_policy import load_policy
+
+                    policy = load_policy()
+                    if str(signal.direction).upper() not in set(
+                        policy.get("allowed_sides") or ["LONG", "SHORT"]
+                    ):
+                        logger.info(
+                            "HUNTER_SKIP | %s | %s | policy_side_blocked",
+                            broker.upper(), getattr(cand, "perp_ticker", ""),
+                        )
+                        continue
+                    rag = {}
+                    if str(os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() not in {"0","false","no","off"}:
+                        from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+                        rag = await asyncio.to_thread(
+                            get_qdrant_rag_memory().retrieve_similar_experiences,
+                            {
+                                "symbol": getattr(cand, "perp_ticker", ""),
+                                "side": str(signal.direction).upper(),
+                                "strategy": getattr(signal, "setup_type", "hunter"),
+                                "change_1h_pct": float(getattr(market_data, "change_1h_pct", 0.0) or 0.0),
+                                "atr_pct": float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
+                                "market_regime_15m": getattr(market_data, "bias_15m_trend", "neutral"),
+                            },
+                        )
+                    if rag.get("rag_risk_veto"):
+                        logger.info(
+                            "HUNTER_SKIP | %s | %s | RAG_HISTORICAL_VETO | %s",
+                            broker.upper(), getattr(cand, "perp_ticker", ""), rag.get("veto_reasons"),
+                        )
+                        continue
+                    symbol_key = str(getattr(cand, "perp_ticker", "") or "").upper()
+                    holders = live_symbol_brokers.get(symbol_key, set())
+                    if any(holder and holder != broker for holder in holders):
+                        logger.info(
+                            "HUNTER_SKIP | %s | %s | cross_broker_duplicate_symbol holders=%s",
+                            broker.upper(), symbol_key, sorted(holders),
+                        )
+                        continue
+                except Exception as gate_err:
+                    logger.debug("hunter policy/RAG gate: %s", gate_err)
                 result = await self._execute_with_retry(
                     cand, signal, market_data, is_flat=is_flat
                 )
                 ok = bool(result.get("ok")) if isinstance(result, dict) else bool(result)
                 if ok:
                     deficit[broker] -= 1
-                    self._opened_ts[str(getattr(cand, "perp_ticker", ""))] = now
+                    _opened_symbol = str(getattr(cand, "perp_ticker", "") or "").upper()
+                    self._opened_ts[_opened_symbol] = now
+                    live_symbol_brokers.setdefault(_opened_symbol, set()).add(broker)
                     decision_obj = result.get("decision") if isinstance(result, dict) else None
                     order_id = (
                         getattr(decision_obj, "order_id", None)
@@ -861,6 +924,16 @@ class OpportunityHunter:
             and (not vwap15 or close15 <= vwap15 * 1.002)
             and (not vwap1h or close15 <= vwap1h * 1.005)
         )
+        try:
+            from services.strategy_policy import load_policy as _load_policy
+
+            _allowed = set(_load_policy().get("allowed_sides") or ["LONG", "SHORT"])
+        except Exception:
+            _allowed = {"LONG", "SHORT"}
+        if long_regime and "LONG" not in _allowed:
+            long_regime = False
+        if short_regime and "SHORT" not in _allowed:
+            short_regime = False
         if long_regime and change_1h_pct <= -2.5:
             return None
         if short_regime and (

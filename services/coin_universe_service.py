@@ -356,6 +356,24 @@ class CoinUniverseService:
             except Exception as exc:
                 logger.warning(f"Live market discovery skipped: {exc}")
 
+        # RAG expectancy ranking: positively-expectancy symbols first, deep
+        # Qdrant losers (PIEVERSE/INIT/XRP-style chop) last.
+        try:
+            from services.qdrant_rag_memory import get_qdrant_rag_memory
+            from services.risk_guards import normalize_ticker
+
+            expectancy = get_qdrant_rag_memory().symbol_expectancy_scores(days=7)
+            if expectancy and eligible:
+                eligible.sort(
+                    key=lambda c: (
+                        float(expectancy.get(normalize_ticker(c.perp_ticker), 0.0)),
+                        float(c.market_cap_usd or 0.0),
+                    ),
+                    reverse=True,
+                )
+        except Exception as exc:
+            logger.debug(f"Qdrant expectancy ranking skipped: {exc}")
+
         logger.info(
             f"Universe: {len(eligible)} eligible PERPETUAL coins (market_cap > ${min_cap:,.0f} "
             f"or live-liquidity verified), {rejected_count} DB rejected"

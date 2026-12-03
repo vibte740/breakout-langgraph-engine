@@ -196,6 +196,49 @@ def diagnose_failures(report: dict[str, Any], policy: dict[str, Any]) -> list[st
     return list(dict.fromkeys(failures))
 
 
+def evaluate_standby_recovery(report: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
+    """Objective exit criteria from CAPITAL_PROTECTION_STANDBY.
+
+    LONG recovery requires aligned 15m/1h EMA+VWAP, ADX >= 22 and Qdrant
+    historical win-rate >= 52%. SHORT recovery additionally requires bearish
+    breakdown and negative 1h change. This prevents permanent standby.
+    """
+    if str(policy.get("strategy_mode")) != "CAPITAL_PROTECTION_STANDBY":
+        return {"recovered": False, "allowed_sides": policy.get("allowed_sides"), "reason": "not_in_standby"}
+    rag_recovery = report.get("rag_recovery") or {}
+    open_positions = report.get("open_positions") or []
+    recovered_sides: list[str] = []
+    reasons: list[str] = []
+    for side in ("LONG", "SHORT"):
+        side_rag = rag_recovery.get(side) or report.get("rag_memory") or {}
+        win_rate = _f(side_rag.get("historical_win_rate_similar"))
+        aligned = False
+        for pos in open_positions:
+            c15 = _f(pos.get("close_15m"))
+            e20 = _f(pos.get("ema_20_15m"))
+            e50 = _f(pos.get("ema_50_15m"))
+            vwap = _f(pos.get("vwap_15m"))
+            adx = _f(pos.get("adx_15m") or pos.get("adx"))
+            c1h = _f(pos.get("change_1h_pct"))
+            if min(c15, e20, e50, vwap) <= 0:
+                continue
+            if side == "LONG" and c15 > e20 > e50 and c15 > vwap and adx >= 22:
+                aligned = True
+                break
+            if side == "SHORT" and c15 < e20 < e50 and c15 < vwap and adx >= 22 and c1h < 0:
+                aligned = True
+                break
+        if aligned and win_rate >= 0.52:
+            recovered_sides.append(side)
+            reasons.append(f"{side}: aligned EMA/VWAP+ADX>=22, Qdrant win_rate={win_rate:.2%}")
+    return {
+        "recovered": bool(recovered_sides),
+        "allowed_sides": recovered_sides or list(policy.get("allowed_sides") or ["LONG"]),
+        "strategy_mode": "TREND_PULLBACK_15M" if recovered_sides else "CAPITAL_PROTECTION_STANDBY",
+        "reason": "; ".join(reasons) if reasons else "no_regime_has_52pct_qdrant_expectancy",
+    }
+
+
 def fallback_policy_mutation(
     report: dict[str, Any],
     failures: list[str],
@@ -230,6 +273,11 @@ def fallback_policy_mutation(
         policy["strategy_mode"] = "CAPITAL_PROTECTION_STANDBY"
         policy["max_margin_usdt"] = 5.0
         summary.append("capital-protection standby after consecutive losses")
+    recovery = evaluate_standby_recovery(report, policy)
+    if recovery.get("recovered"):
+        policy["strategy_mode"] = recovery["strategy_mode"]
+        policy["allowed_sides"] = recovery["allowed_sides"]
+        summary.append("standby recovery: " + recovery["reason"])
     policy.update(
         {
             "policy_updated": True,
@@ -308,6 +356,7 @@ async def _default_telemetry(
                         vwap_15m=strategy.calculate_vwap(OpportunityHunter._to_df(raw15)),
                         atr_pct_15m=s15.atr_pct,
                         rsi_15m=s15.rsi,
+                        adx_15m=s15.adx,
                     )
                 if s1h:
                     item.update(
@@ -421,6 +470,12 @@ def create_self_improvement_graph(
             report["rag_memory"] = await asyncio.to_thread(
                 rag_memory.retrieve_similar_experiences, rag_query
             )
+            report["rag_recovery"] = {}
+            for side in ("LONG", "SHORT"):
+                report["rag_recovery"][side] = await asyncio.to_thread(
+                    rag_memory.retrieve_similar_experiences,
+                    {**rag_query, "side": side},
+                )
         except Exception as rag_err:
             errors.append(f"qdrant_rag: {rag_err}")
         return {
@@ -489,6 +544,13 @@ Return EXACT JSON only:
             proposal = {**fallback, **parsed}
             proposal["single_tp_only"] = True
             proposal["policy_updated"] = True
+            recovery = evaluate_standby_recovery(report, policy)
+            if recovery.get("recovered"):
+                proposal["strategy_mode"] = recovery["strategy_mode"]
+                proposal["allowed_sides"] = recovery["allowed_sides"]
+                proposal["diagnosis_summary"] = (
+                    str(proposal.get("diagnosis_summary") or "") + " | " + recovery["reason"]
+                )
             return {
                 "proposed_policy": proposal,
                 "policy_updated": bool(parsed.get("policy_updated", True)),
@@ -615,7 +677,16 @@ Return EXACT JSON only:
         failures = state.get("failures") or []
         report = state.get("report") or {}
         open_drawdown = any(_f(p.get("unrealized_roi")) <= -5.0 for p in (report.get("open_positions") or []))
-        return "optimize" if (failures or open_drawdown) else "end"
+        try:
+            from services.strategy_policy import load_policy
+
+            policy = load_policy()
+        except Exception:
+            policy = {}
+        standby_recovery = False
+        if str(policy.get("strategy_mode")) == "CAPITAL_PROTECTION_STANDBY":
+            standby_recovery = bool(evaluate_standby_recovery(report, policy).get("recovered"))
+        return "optimize" if (failures or open_drawdown or standby_recovery) else "end"
 
     workflow.add_conditional_edges(
         "diagnose_failures_node",
@@ -721,5 +792,6 @@ __all__ = [
     "compute_trade_metrics",
     "create_self_improvement_graph",
     "diagnose_failures",
+    "evaluate_standby_recovery",
     "fallback_policy_mutation",
 ]

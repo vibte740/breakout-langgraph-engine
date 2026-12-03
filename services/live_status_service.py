@@ -153,14 +153,35 @@ def write_live_status(
     lines.append("=" * 78)
     lines.append(f"LIVE BOT STATUS | {now.strftime('%Y-%m-%d %H:%M:%S')} UTC")
     lines.append("=" * 78)
+    try:
+        from services.strategy_policy import load_policy
+
+        policy = load_policy()
+    except Exception:
+        policy = {}
+    allowed_sides = [str(x).upper() for x in (policy.get("allowed_sides") or ["LONG", "SHORT"])]
+    strategy_mode = str(policy.get("strategy_mode") or "TREND_PULLBACK_15M")
+    sl_min = float(policy.get("sl_roi_min", 0.08) or 0.08) * 100.0
+    sl_max = float(policy.get("sl_roi_max", 0.12) or 0.12) * 100.0
+    tp1_roi = float(policy.get("tp1_roi", 0.12) or 0.12) * 100.0
+    max_margin = float(policy.get("max_margin_usdt", 6.0) or 6.0)
+    cooldown_min = int(float(policy.get("post_close_symbol_cooldown_minutes", 30) or 30))
     lines.append("STRATEGY")
-    lines.append("  Strategy        : mtf_regime_momentum_15m (BIDIRECTIONAL)")
-    lines.append("  Side focus      : LONG + SHORT, only with 15m & 1h EMA/VWAP alignment")
+    lines.append(f"  Strategy        : mtf_regime_momentum_15m | mode={strategy_mode}")
+    lines.append(f"  Side focus      : {' + '.join(allowed_sides)} (policy allowed_sides, 15m & 1h EMA/VWAP aligned)")
     lines.append("  Leverage        : 5x isolated")
-    lines.append("  SL              : 8.0% ROI = 1.60% price move (Hard SL Cap: 10.0% ROI MAX)")
-    lines.append("  TP1             : 9.0% ROI = 1.80% price move (close 50%, SL -> +0.5% ROI)")
+    lines.append(
+        f"  SL              : ATR-calibrated {sl_min:.1f}%-{sl_max:.1f}% ROI "
+        f"(Hard SL Cap: {sl_max:.1f}% ROI MAX)"
+    )
+    lines.append(
+        f"  TP1             : {tp1_roi:.1f}% ROI (single 100% TP1, TP2 disabled)"
+    )
     lines.append("  TP2             : disabled (single 100% TP1 only)")
-    lines.append("  Margin          : uniform 5.00-7.00 USDT / 25.00-35.00 USDT notional per position")
+    lines.append(
+        f"  Margin          : max {max_margin:.2f} USDT per position; "
+        f"{cooldown_min}m post-close symbol cooldown"
+    )
     lines.append("  Max broker slots: 3 minimum per broker; 15 global")
     if engine_mode:
         lines.append(f"  Engine mode     : {engine_mode}")

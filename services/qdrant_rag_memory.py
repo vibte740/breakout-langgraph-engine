@@ -55,6 +55,14 @@ def _norm_symbol(value: Any) -> str:
     return raw.replace("/USDT:USDT", "USDT").replace("/", "").replace(":USDT", "")
 
 
+def _atr_bucket(atr_pct: float) -> str:
+    if atr_pct >= 2.0:
+        return "high"
+    if atr_pct >= 1.0:
+        return "mid"
+    return "low"
+
+
 def _regime_key(change_1h: float, atr_pct: float, side: str) -> str:
     if change_1h >= 2.0:
         return f"pump_{side.lower()}"
@@ -185,6 +193,7 @@ class QdrantRAGMemory:
         change_1h = _f(trade.get("change_1h_pct"))
         atr_pct = _f(trade.get("atr_pct"))
         regime = str(trade.get("market_regime_15m") or _regime_key(change_1h, atr_pct, side))
+        atr_bucket = _atr_bucket(atr_pct)
         pnl = _f(trade.get("net_realized_pnl", trade.get("realized_pnl")))
         roi = _f(trade.get("roi_pct"))
         reason = str(trade.get("exit_reason") or "Manual")
@@ -208,8 +217,12 @@ class QdrantRAGMemory:
             "roi_pct": roi,
             "exit_reason": reason,
             "market_regime_15m": regime,
+            "atr_bucket": atr_bucket,
             "change_1h_pct": change_1h,
             "atr_pct": atr_pct,
+            "entry_order_id": str(trade.get("entry_order_id") or ""),
+            "exit_order_id": str(trade.get("exit_order_id") or ""),
+            "trade_id": str(trade.get("exit_order_id") or trade.get("entry_order_id") or ""),
             "timestamp": int(_f(trade.get("time_ms"), time.time() * 1000)),
             "narrative": narrative,
         }
@@ -427,6 +440,7 @@ class QdrantRAGMemory:
             candidate.get("market_regime_15m")
             or _regime_key(change_1h, atr_pct, side)
         )
+        atr_bucket = str(candidate.get("atr_bucket") or _atr_bucket(atr_pct))
         query = (
             f"{side} {symbol} strategy={candidate.get('strategy') or 'LANGGRAPH'} "
             f"regime={regime} change_1h={change_1h:+.2f}% atr={atr_pct:.2f}% "
@@ -436,7 +450,10 @@ class QdrantRAGMemory:
         trade_filter = None
         if Filter is not None:
             trade_filter = Filter(
-                must=[FieldCondition(key="side", match=MatchValue(value=side))],
+                must=[
+                    FieldCondition(key="side", match=MatchValue(value=side)),
+                    FieldCondition(key="atr_bucket", match=MatchValue(value=atr_bucket)),
+                ],
                 should=[
                     FieldCondition(key="symbol", match=MatchValue(value=symbol)),
                     FieldCondition(key="market_regime_15m", match=MatchValue(value=regime)),
@@ -453,6 +470,18 @@ class QdrantRAGMemory:
         losses = [p for p in pnls if p < 0]
         win_rate = (len(wins) / len(pnls)) if pnls else 0.0
         avg_pnl = (sum(pnls) / len(pnls)) if pnls else 0.0
+        historical_loss_ids = [
+            str(t.get("trade_id") or t.get("exit_order_id") or "")
+            for t in trade_payloads
+            if _f(t.get("net_pnl")) < 0 and (t.get("trade_id") or t.get("exit_order_id"))
+        ]
+        rag_risk_veto = bool(pnls) and (win_rate < 0.35 or avg_pnl < -0.15)
+        veto_reasons: list[str] = []
+        if rag_risk_veto:
+            if win_rate < 0.35:
+                veto_reasons.append(f"historical_win_rate={win_rate:.2%} < 35%")
+            if avg_pnl < -0.15:
+                veto_reasons.append(f"avg_net_pnl={avg_pnl:+.4f} < -0.15 USDT")
         warnings = [
             str(x.get("narrative") or x.get("lesson") or "")
             for x in lesson_payloads
@@ -478,10 +507,44 @@ class QdrantRAGMemory:
             "matching_failure_warnings": warnings[:5],
             "relevant_lessons": lessons_text[:3],
             "log_anomalies": [str(x.get("narrative") or "")[:500] for x in log_payloads],
+            "rag_risk_veto": rag_risk_veto,
+            "veto_reasons": veto_reasons,
+            "matching_historical_loss_ids": historical_loss_ids[:5],
+            "atr_bucket": atr_bucket,
             "trades": trade_payloads,
             "lessons": lesson_payloads,
             "context_block": block,
         }
+
+    def symbol_expectancy_scores(self, days: int = 7) -> dict[str, float]:
+        """Aggregate net Qdrant PnL by symbol for universe prioritisation."""
+        try:
+            self.ensure_collections()
+            cutoff_ms = int((time.time() - max(1, int(days)) * 86400) * 1000)
+            total = int(self.client().count(collection_name=TRADE_COLLECTION, exact=True).count or 0)
+            if total <= 0:
+                return {}
+            points, _ = self.client().scroll(
+                collection_name=TRADE_COLLECTION,
+                limit=min(total, 2000),
+                with_payload=True,
+            )
+            buckets: dict[str, list[float]] = {}
+            for point in points:
+                payload = point.payload or {}
+                if int(_f(payload.get("timestamp"))) < cutoff_ms:
+                    continue
+                sym = _norm_symbol(payload.get("symbol"))
+                if sym:
+                    buckets.setdefault(sym, []).append(_f(payload.get("net_pnl")))
+            return {
+                sym: round(sum(vals) / len(vals), 6)
+                for sym, vals in buckets.items()
+                if vals
+            }
+        except Exception as exc:
+            logger.warning("Qdrant symbol expectancy query failed: %s", exc)
+            return {}
 
     def count_points(self) -> dict[str, int]:
         self.ensure_collections()

@@ -104,8 +104,9 @@ def test_roi_and_price_helpers():
     assert compute_roi_pct(1.0, 1.0144, "SHORT", 5) == pytest.approx(-7.2)
     assert compute_roi_pct(1.0, 1.02, "LONG", 5) == pytest.approx(10.0)
     assert price_at_roi_pct(1.0, "SHORT", -10.0, 5) == pytest.approx(1.02)
+    assert price_at_roi_pct(1.0, "SHORT", -12.0, 5) == pytest.approx(1.024)
     assert price_at_roi_pct(1.0, "LONG", -10.0, 5) == pytest.approx(0.98)
-    # Adverse stops are hard-capped at 7.5% ROI.
+    # Adverse stops are hard-capped at 12.0% ROI (ATR 8%-12% band).
     capped = safe_sl_price(
         entry_price=1.0,
         side="SHORT",
@@ -114,8 +115,8 @@ def test_roi_and_price_helpers():
         mark_price=1.01,
         tick_size=0.0001,
     )
-    assert capped == pytest.approx(1.02, abs=0.0002)
-    assert MAX_DYNAMIC_SL_ROI == 0.10
+    assert capped == pytest.approx(1.024, abs=0.0002)
+    assert MAX_DYNAMIC_SL_ROI == 0.12
 
 
 def test_short_stop_hunt_widens_from_6_5_to_7_5_roi():
@@ -326,5 +327,5 @@ def test_guardian_tick_widens_stop_hunt_position(tmp_path):
 
     assert gateway.actions
     assert gateway.actions[0]["action"] == "WIDEN_SL"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-10.0)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-12.0)
     assert gateway.telegram  # SL adjustment alerts Telegram

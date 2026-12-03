@@ -1,6 +1,7 @@
 """LangGraph nodes for the breakout trading workflow."""
 import asyncio
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -601,9 +602,60 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
         market_data = market_data_dict.get(symbol)
         if not market_data:
             return symbol, None
+
+        # ---- Deterministic pre-LLM gate (zero token spend on blocked sides) ----
+        side = str(signal.direction).upper()
+        exchange_name = str(state.get("exchange", "") or "")
+        try:
+            from services.strategy_policy import load_policy
+
+            allowed_sides = set(load_policy().get("allowed_sides") or ["LONG", "SHORT"])
+        except Exception:
+            allowed_sides = {"LONG", "SHORT"}
+        if side not in allowed_sides:
+            record_candidate(
+                symbol=symbol, exchange=exchange_name, stage="ai",
+                direction=signal.direction, reason="policy_side_blocked",
+                action="reject",
+            )
+            return symbol, AIGatekeeperDecision(
+                symbol=symbol, action="reject", confidence=1.0,
+                reasoning=f"policy_side_blocked: {side} not in {sorted(allowed_sides)}",
+                risk_factors=["allowed_sides"],
+            )
+        try:
+            from services.position_monitor_service import get_position_monitor
+
+            monitor = get_position_monitor()
+            if monitor.is_symbol_in_cooldown(symbol):
+                mins = max(1, int(monitor.remaining_cooldown(symbol) / 60.0))
+                record_candidate(
+                    symbol=symbol, exchange=exchange_name, stage="ai",
+                    direction=signal.direction, reason="symbol_post_close_cooldown",
+                    action="reject",
+                )
+                return symbol, AIGatekeeperDecision(
+                    symbol=symbol, action="reject", confidence=1.0,
+                    reasoning=f"symbol_post_close_cooldown: {mins}m remaining",
+                    risk_factors=["post_close_cooldown"],
+                )
+            if monitor.is_symbol_active_on_other_broker(symbol, exchange_name):
+                record_candidate(
+                    symbol=symbol, exchange=exchange_name, stage="ai",
+                    direction=signal.direction, reason="cross_broker_duplicate_symbol",
+                    action="reject",
+                )
+                return symbol, AIGatekeeperDecision(
+                    symbol=symbol, action="reject", confidence=1.0,
+                    reasoning="cross_broker_duplicate_symbol: already open on another broker",
+                    risk_factors=["cross_broker_symbol_lock"],
+                )
+        except Exception as gate_err:
+            logger.debug(f"pre-LLM position gate skipped for {symbol}: {gate_err}")
+
         record_candidate(
             symbol=symbol,
-            exchange=state.get("exchange", ""),
+            exchange=exchange_name,
             stage="ai",
             direction=signal.direction,
             reason="pending_deepseek_gatekeeper",
@@ -633,6 +685,22 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
                 get_qdrant_rag_memory().retrieve_similar_experiences, rag_candidate
             )
             rag_context = str(rag.get("context_block") or "")
+            if rag.get("rag_risk_veto"):
+                record_candidate(
+                    symbol=symbol, exchange=exchange_name, stage="ai",
+                    direction=signal.direction, reason="RAG_HISTORICAL_VETO",
+                    action="reject",
+                )
+                return symbol, AIGatekeeperDecision(
+                    symbol=symbol, action="reject", confidence=1.0,
+                    reasoning=(
+                        "RAG_HISTORICAL_VETO: "
+                        + "; ".join(rag.get("veto_reasons") or [])
+                        + " | loss_ids="
+                        + ",".join(rag.get("matching_historical_loss_ids") or [])
+                    ),
+                    risk_factors=["rag_historical_veto"],
+                )
         except Exception as rag_err:
             logger.debug(f"Qdrant RAG retrieval skipped for {symbol}: {rag_err}")
 
@@ -985,6 +1053,58 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             trade_decisions[symbol] = None
             continue
 
+        # Single-source policy + Qdrant RAG gate: no entry path (scanner,
+        # hunter, checkpoint replay) may bypass allowed_sides or a historical veto.
+        try:
+            from services.strategy_policy import load_policy
+            from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+            policy = load_policy()
+            side_policy = str(signal.direction).upper()
+            if side_policy not in set(policy.get("allowed_sides") or ["LONG", "SHORT"]):
+                gate_logger.bind(symbol=symbol, reason="policy_side_blocked").warning(
+                    "execution skip | {sym} reason=policy_side_blocked side={side}",
+                    sym=symbol, side=side_policy,
+                )
+                trade_decisions[symbol] = TradeDecision(
+                    symbol=symbol, direction=signal.direction,
+                    entry_price=signal.entry_price, stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit, risk_reward=signal.risk_reward,
+                    position_size_pct=0.0, quantity=0.0, signal=signal,
+                    ai_decision=ai_decision, status="rejected",
+                    error="policy_side_blocked",
+                    exchange=exchange_name, perp_ticker=symbol.replace("/USDT:USDT", "USDT").replace("/", ""),
+                )
+                continue
+            rag_candidate = {
+                "symbol": symbol,
+                "side": side_policy,
+                "strategy": getattr(signal, "setup_type", "mtf_regime_momentum"),
+                "change_1h_pct": float(getattr(market_data, "change_1h_pct", 0.0) or 0.0),
+                "atr_pct": float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
+                "market_regime_15m": getattr(market_data, "bias_15m_trend", "neutral"),
+            }
+            rag = await asyncio.to_thread(
+                get_qdrant_rag_memory().retrieve_similar_experiences, rag_candidate
+            ) if str(os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() not in {"0","false","no","off"} else {}
+            if rag.get("rag_risk_veto"):
+                gate_logger.bind(symbol=symbol, reason="RAG_HISTORICAL_VETO").warning(
+                    "execution skip | {sym} reason=RAG_HISTORICAL_VETO details={d}",
+                    sym=symbol, d=rag.get("veto_reasons"),
+                )
+                trade_decisions[symbol] = TradeDecision(
+                    symbol=symbol, direction=signal.direction,
+                    entry_price=signal.entry_price, stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit, risk_reward=signal.risk_reward,
+                    position_size_pct=0.0, quantity=0.0, signal=signal,
+                    ai_decision=ai_decision, status="rejected",
+                    error=f"RAG_HISTORICAL_VETO: {rag.get('veto_reasons')}",
+                    exchange=exchange_name, perp_ticker=symbol.replace("/USDT:USDT", "USDT").replace("/", ""),
+                )
+                continue
+        except Exception as policy_err:
+            logger.debug(f"Policy/RAG gate warning for {symbol}: {policy_err}")
+
         if not session_ok:
             gate_logger.bind(symbol=symbol, reason=session_reason).info(
                 "execution skip | {sym} reason={reason} session_guard",
@@ -1042,7 +1162,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 signal.risk_reward = atr_levels.tp1_roi_pct / atr_levels.sl_roi_pct
                 if atr_levels.sl_price_pct >= (0.90 / max(1.0, lev)):
                     raise ValueError("sl_distance_exceeds_liquidation_safety")
-                if float(signal.risk_reward) < float(getattr(settings, "min_risk_reward", 1.5)):
+                if float(signal.risk_reward) < float(getattr(settings, "min_risk_reward", 1.5)) - 1e-9:
                     raise ValueError(
                         f"risk_reward={signal.risk_reward:.2f} below minimum "
                         f"{float(getattr(settings, 'min_risk_reward', 1.5)):.2f}"

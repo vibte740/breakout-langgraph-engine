@@ -124,10 +124,11 @@ RECEIVER_ACTION: dict[str, str] = {
 INITIAL_SL_ROI_FRACTION = 0.08
 MAX_DYNAMIC_SL_ROI = 0.12          # ATR SL hard cap: 12.0% ROI on margin
 MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
-PROFIT_LOCK_TRIGGER_ROI = 6.0      # move to breakeven+0.5% at +6% ROI
+PROFIT_LOCK_TRIGGER_ROI = 8.0      # profit ratchet starts at +8% ROI
 DANGER_AI_ROI = -6.0               # percent ROI on margin
-REGIME_FLIP_MIN_HOLD_SECONDS = 300.0  # one closed 15m candle
-REGIME_FLIP_MIN_LOSS_ROI = -1.5       # do not fee-burn on tiny noise
+REGIME_FLIP_MIN_HOLD_SECONDS = 900.0  # 15 minutes before discretionary exits
+REGIME_FLIP_MIN_LOSS_ROI = -5.0       # mature flip exit threshold
+EARLY_FLIP_MIN_LOSS_ROI = -5.0        # <15m discretionary exit only beyond -5% ROI
 ANTI_HUNT_TARGET_ROI = -10.0       # percent ROI (hard cap)
 ANTI_HUNT_SECOND_TARGET_ROI = -10.0
 RESTORE_SL_ROI = -8.0
@@ -311,7 +312,7 @@ def _default_target_fraction(action: str, state: GuardianState) -> float | None:
     if action == ACTION_TIGHTEN_BREAKEVEN:
         return 0.005
     if action == ACTION_RATCHET_PROFIT:
-        return 0.005
+        return 0.05 if roi >= 10.0 else 0.03
     return None
 
 
@@ -339,7 +340,8 @@ def _badge_for(action: str, state: GuardianState) -> str:
     if action == ACTION_TIGHTEN_BREAKEVEN:
         return "⚠️ Regime Flip | Profit locked at breakeven+fees"
     if action == ACTION_RATCHET_PROFIT:
-        return "🔒 Breakeven Lock | SL +0.5% ROI"
+        target = _resolved_target(action, state) or 0.03
+        return f"🔒 Profit Ratchet | SL +{abs(target) * 100:.0f}% ROI"
     if action == ACTION_REGIME_FLIP_EXIT:
         return f"🚨 Regime Flip Hard Exit | Closing at {roi:+.2f}% ROI"
     if action == ACTION_PROFIT_TAKE_NO_TP:
@@ -776,6 +778,7 @@ def create_guardian_graph(
         roi = _f(state.get("unrealized_roi"))
         flip = bool(state.get("regime_flipped"))
         flip_15m = bool(state.get("regime_flipped_15m"))
+        hunt = bool(state.get("hunt_detected"))
         hunt_reason = str(state.get("hunt_reason") or "")
         flip_reason = str(state.get("flip_reason") or "")
         flip_15m_reason = str(state.get("flip_15m_reason") or flip_reason)
@@ -829,7 +832,11 @@ def create_guardian_graph(
             min_loss_roi = _f(
                 state.get("regime_flip_min_loss_roi"), REGIME_FLIP_MIN_LOSS_ROI
             )
-            age_ok = age_s < 0 or age_s >= min_hold_s
+            age_ok = (
+                age_s < 0
+                or age_s >= min_hold_s
+                or (roi <= EARLY_FLIP_MIN_LOSS_ROI and flip_15m)
+            )
             loss_ok = roi <= min_loss_roi
             reason_txt = flip_15m_reason if flip_15m else flip_reason
             if not (age_ok and loss_ok):
@@ -867,10 +874,20 @@ def create_guardian_graph(
 
         # 2b. Flip while still in profit: lock breakeven+fees immediately.
         if (flip or flip_15m) and roi >= 0:
-            action = ACTION_TIGHTEN_BREAKEVEN
-            target = 0.005
-            reason_txt = flip_15m_reason if flip_15m else flip_reason
-            return {
+            _age_s = _f(state.get("position_age_seconds"), -1.0)
+            _min_hold_s = _f(
+                state.get("regime_flip_min_hold_seconds"),
+                REGIME_FLIP_MIN_HOLD_SECONDS,
+            )
+            if _age_s >= 0 and _age_s < _min_hold_s:
+                # Let the initial noise/spread settle; profit-ratchet rules below
+                # still protect winners at +8%/+10%.
+                pass
+            else:
+                action = ACTION_TIGHTEN_BREAKEVEN
+                target = 0.005
+                reason_txt = flip_15m_reason if flip_15m else flip_reason
+                return {
                 "zone": "REGIME_FLIP_BREAKEVEN",
                 "route": "execute",
                 "needs_ai": False,
@@ -881,8 +898,47 @@ def create_guardian_graph(
                     f"{reason_txt or 'confirmed 5m/15m regime flip'}; locking the {roi:+.2f}% profit at "
                     "breakeven+fees before the reversal extends"
                 ),
-                "regime_flip_confirmed": True,
-                "badge": "⚠️ Regime Flip | Profit locked at +0.5% ROI",
+                    "regime_flip_confirmed": True,
+                    "badge": "⚠️ Regime Flip | Profit locked at +0.5% ROI",
+                }
+
+        # 2c. Pure stop-hunt wick with intact higher-timeframe structure:
+        #     let DeepSeek/deterministic fallback widen to the ATR hard cap,
+        #     but never during a confirmed regime flip (handled above).
+        if hunt and not (flip or flip_15m):
+            current_sl_roi_val = state.get("current_sl_roi")
+            if (
+                current_sl_roi_val is not None
+                and float(current_sl_roi_val) <= ANTI_HUNT_TARGET_ROI + 0.1
+            ):
+                return {
+                    "zone": "ANTI_HUNT_ACTIVE",
+                    "route": "end",
+                    "needs_ai": False,
+                    "action": ACTION_HOLD,
+                    "target_sl_roi": None,
+                    "confidence": 0.8,
+                    "reasoning": (
+                        f"{hunt_reason}; SL already at "
+                        f"{float(current_sl_roi_val):+.2f}% ROI (hard cap "
+                        f"{MAX_DYNAMIC_SL_ROI * 100:.1f}%)"
+                    ),
+                    "regime_flip_confirmed": False,
+                    "badge": "🛡️ Anti-Hunt Active | SL already widened",
+                }
+            return {
+                "zone": "ANTI_HUNT",
+                "route": "ai",
+                "needs_ai": True,
+                "action": ACTION_NONE,
+                "target_sl_roi": MAX_DYNAMIC_SL_ROI,
+                "confidence": 0.7,
+                "reasoning": (
+                    f"{hunt_reason}; pure intrabar wick sweep with intact "
+                    "5m/15m trend — widening within the ATR SL cap"
+                ),
+                "regime_flip_confirmed": False,
+                "badge": "🛡️ Anti-Hunt | Evaluating stop protection",
             }
 
         # 3. Naked / orphaned position always wins.
@@ -907,17 +963,17 @@ def create_guardian_graph(
         # premature anti-hunt widening or chase-ratcheting.
         if roi >= PROFIT_LOCK_TRIGGER_ROI:
             action = ACTION_RATCHET_PROFIT
-            target = 0.005
+            target = 0.05 if roi >= 10.0 else 0.03
             return {
-                "zone": "BREAKEVEN_LOCK",
+                "zone": "PROFIT_RATCHET",
                 "route": "execute",
                 "needs_ai": False,
                 "action": action,
                 "target_sl_roi": target,
                 "confidence": 0.95,
                 "reasoning": (
-                    f"ROI {roi:+.2f}% >= +{PROFIT_LOCK_TRIGGER_ROI:.0f}%; moving "
-                    "SL to breakeven +0.5% ROI (ATR stop otherwise fixed)"
+                    f"ROI {roi:+.2f}% >= +{PROFIT_LOCK_TRIGGER_ROI:.0f}%; "
+                    f"ratcheting SL into profit at +{target * 100:.0f}% ROI"
                 ),
                 "regime_flip_confirmed": flip,
                 "badge": _badge_for(action, {**state, "target_sl_roi": target}),
@@ -1092,9 +1148,14 @@ Respond with EXACT JSON only:
             min_loss_roi = _f(
                 state.get("regime_flip_min_loss_roi"), REGIME_FLIP_MIN_LOSS_ROI
             )
-            exit_ready = (age_s < 0 or age_s >= min_hold_s) and (
-                _f(state.get("unrealized_roi")) <= min_loss_roi
-            )
+            exit_ready = (
+                age_s < 0
+                or age_s >= min_hold_s
+                or (
+                    _f(state.get("unrealized_roi")) <= EARLY_FLIP_MIN_LOSS_ROI
+                    and bool(state.get("regime_flipped_15m"))
+                )
+            ) and (_f(state.get("unrealized_roi")) <= min_loss_roi)
             if exit_ready and action != ACTION_EXIT:
                 action = ACTION_EXIT
                 parsed = {

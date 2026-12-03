@@ -158,9 +158,9 @@ def test_stop_hunt_uses_deterministic_fallback_with_capped_widen():
     result = asyncio.run(_run())
     assert result["action"] == ACTION_WIDEN_SL
     assert result["ai_used"] is False
-    assert result["target_sl_roi"] <= MAX_DYNAMIC_SL_ROI == 0.10
+    assert result["target_sl_roi"] <= MAX_DYNAMIC_SL_ROI == 0.12
     assert gateway.actions[0]["action"] == "WIDEN_SL"
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-10.0)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-12.0)
     assert "Stop-Loss Update" in gateway.telegram[0]
     assert "WIDEN_SL_TO_10_ROI" in gateway.telegram[0]
     assert "Conf:" in gateway.telegram[0]
@@ -237,9 +237,9 @@ def test_deepseek_node_accepts_structured_json_and_caps_target():
     assert result["ai_used"] is True
     assert result["confidence"] == pytest.approx(0.88)
     assert "wick sweep" in result["reasoning"]
-    # Even when DeepSeek asks for 15% ROI, it is strictly clamped at 7.5% ROI MAX.
-    assert result["target_sl_roi"] == pytest.approx(0.10)
-    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-10.0)
+    # Even when DeepSeek asks for 15% ROI, it is strictly clamped at the 12% ROI MAX.
+    assert result["target_sl_roi"] == pytest.approx(0.12)
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-12.0)
 
 
 def test_timeout_falls_back_deterministically():
@@ -314,11 +314,11 @@ def test_guardian_telegram_message_has_every_required_field():
         assert expected in text
 
 
-def test_clamp_target_sl_roi_strictly_enforces_7_5_pct_cap():
-    assert MAX_DYNAMIC_SL_ROI == 0.10
-    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.10)
-    assert clamp_target_sl_roi(0.12) == pytest.approx(0.10)
-    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.10)
+def test_clamp_target_sl_roi_strictly_enforces_12_pct_cap():
+    assert MAX_DYNAMIC_SL_ROI == 0.12
+    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.12)
+    assert clamp_target_sl_roi(0.12) == pytest.approx(0.12)
+    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.12)
     assert clamp_target_sl_roi(-0.08) == pytest.approx(-0.08)
 
 
