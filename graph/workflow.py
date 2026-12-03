@@ -342,6 +342,7 @@ class BreakoutEngine:
         from services.coin_universe_service import CoinUniverseService
         from services.market_service import get_market_service
         from services.position_monitor_service import get_position_monitor
+        from services.replenishment import ReplenishTracker, fetch_live_broker_counts
 
         settings = get_settings()
         interval = (
@@ -354,6 +355,9 @@ class BreakoutEngine:
         semaphore = asyncio.Semaphore(settings.per_coin_max_concurrency)
         universe_service = CoinUniverseService(settings=settings)
         pos_monitor = get_position_monitor()
+        replenish = ReplenishTracker(
+            min_positions=int(getattr(settings, "min_positions_per_broker", 3) or 3)
+        )
         if hasattr(pos_monitor, "set_thread_purge_callback"):
             pos_monitor.set_thread_purge_callback(self.purge_thread_checkpoint)
         cycles = 0
@@ -382,6 +386,11 @@ class BreakoutEngine:
                 try:
                     ms = await get_market_service()
                     sync = await pos_monitor.sync_live_positions(ms)
+                    live_counts = await fetch_live_broker_counts(settings)
+                    replenish.observe(
+                        list(pos_monitor.active_positions.values()),
+                        live_counts=live_counts,
+                    )
                     await pos_monitor.monitor_profit_floor(
                         ms, live_positions=sync.get("positions")
                     )
@@ -400,24 +409,38 @@ class BreakoutEngine:
             while cycles < (max_cycles or float('inf')):
                 cycles += 1
                 cycle_started = time.monotonic()
+                short_brokers: list[str] = []
                 try:
                     market_service = await get_market_service()
                     # 1. Reconcile live positions on all brokers at cycle start.
                     #    Vanished positions are purged immediately (post-SL reset).
                     sync_info = await pos_monitor.sync_live_positions(market_service)
-                    open_now = len(pos_monitor.active_positions)
+                    live_counts = await fetch_live_broker_counts(settings)
+                    demo_counts, total_counts = replenish.observe(
+                        list(pos_monitor.active_positions.values()),
+                        live_counts=live_counts,
+                    )
+                    open_now = sum(total_counts.values())
                     max_pos = settings.max_concurrent_positions
-                    action = "SCANNING_FOR_ENTRY" if open_now < max_pos else "MANAGING_ACTIVE"
+                    short_brokers = replenish.short_brokers(total_counts)
+                    action = (
+                        "REPLENISHING"
+                        if short_brokers
+                        else ("SCANNING_FOR_ENTRY" if open_now < max_pos else "MANAGING_ACTIVE")
+                    )
                     loguru_logger.info(
-                        "TICK_CHECK | Live Open Positions: {count}/{max_pos} | Action: {action}",
+                        "TICK_CHECK | Live Open Positions: {count}/{max_pos} | "
+                        "per_broker={counts} | below_min={short} | Action: {action}",
                         count=open_now,
                         max_pos=max_pos,
+                        counts=total_counts,
+                        short=short_brokers or "none",
                         action=action,
                     )
                     if sync_info.get("purged") or open_now < prev_open:
-                        logger.info(
-                            f"Position state reset ({prev_open}->{open_now}, "
-                            f"purged={sync_info.get('purged', 0)}); rescanning universe immediately"
+                        logger.warning(
+                            f"POSITION_CLOSED_REPLENISH | state_reset {prev_open}->{open_now} "
+                            f"purged={sync_info.get('purged', 0)}; immediate rescan"
                         )
                         universe_ts = 0.0
                     prev_open = open_now
@@ -451,9 +474,22 @@ class BreakoutEngine:
                     else:
                         logger.debug(f"Cycle {cycles}: reusing {len(candidates)} cached candidates")
 
-                    # 3. Auto-scan & open when flat or below MAX_CONCURRENT_POSITIONS
-                    if open_now < max_pos and candidates:
-                        await asyncio.gather(*[_eval_bounded(c, cycles) for c in candidates])
+                    # 3. Auto-scan & open whenever any broker/mode is below the
+                    #    per-broker minimum (or the global max is not reached).
+                    if (open_now < max_pos or short_brokers) and candidates:
+                        scan_candidates = candidates
+                        if short_brokers:
+                            preferred = [
+                                c
+                                for c in candidates
+                                if str(getattr(c, "exchange", "")).lower()
+                                in set(short_brokers)
+                            ]
+                            if preferred:
+                                scan_candidates = preferred
+                        await asyncio.gather(
+                            *[_eval_bounded(c, cycles) for c in scan_candidates]
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -466,7 +502,7 @@ class BreakoutEngine:
                     universe_ts = 0.0  # force universe retry next loop
 
                 elapsed = time.monotonic() - cycle_started
-                open_count = len(pos_monitor.active_positions)
+                open_count = sum(int(v) for v in replenish.last_counts.values())
                 try:
                     write_heartbeat()
                 except Exception as hb_err:
@@ -482,11 +518,17 @@ class BreakoutEngine:
                 # Fast cadence until all slots are filled; normal cadence
                 # once the portfolio is at MAX_CONCURRENT_POSITIONS.
                 try:
-                    if open_count < settings.max_concurrent_positions:
+                    if open_count < settings.max_concurrent_positions or short_brokers:
                         sleep_for = flat_interval
                     else:
                         sleep_for = interval
-                    await asyncio.sleep(max(0.0, sleep_for - elapsed))
+                    woken = await replenish.wait_for_replenish(
+                        max(0.0, sleep_for - elapsed)
+                    )
+                    if woken:
+                        loguru_logger.warning(
+                            "POSITION_CLOSED_REPLENISH | immediate tick wake; scanning active tickers"
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as sleep_err:

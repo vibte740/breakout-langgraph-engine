@@ -83,7 +83,7 @@ def test_faster_cadence_defaults_keep_risk_guardrails():
     assert settings.use_closed_candles is True
 
     # Guardrails must stay strict
-    assert settings.max_concurrent_positions == 5
+    assert settings.max_concurrent_positions == 15
     assert settings.webhook_cooldown_seconds >= 300
     assert settings.default_leverage >= 1
 
@@ -197,7 +197,7 @@ async def test_max_concurrent_positions_still_enforced():
     tid = "perp_breakout:binance:ETH/USDT:USDT:5m"
     sym = "ETH/USDT:USDT"
     state = create_initial_state(symbols=[sym], thread_id=tid, exchange="binance")
-    state["active_positions"] = 5
+    state["active_positions"] = 15
     state["market_data"][sym] = _market_data(sym)
     state["breakout_signals"][sym] = _signal(sym)
     state["ai_decisions"][sym] = AIGatekeeperDecision(
@@ -206,7 +206,7 @@ async def test_max_concurrent_positions_still_enforced():
 
     webhook = AsyncMock()
     webhook.send_signal = AsyncMock(return_value={"success": True, "status_code": 200})
-    monitor = SimpleNamespace(active_positions={f"pos{i}": object() for i in range(5)})
+    monitor = SimpleNamespace(active_positions={f"pos{i}": object() for i in range(15)})
 
     with patch("graph.nodes.get_webhook_service", return_value=webhook), patch(
         "services.position_monitor_service.get_position_monitor", return_value=monitor

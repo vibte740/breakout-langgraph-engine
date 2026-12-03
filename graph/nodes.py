@@ -869,10 +869,10 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             stop_loss=signal.stop_loss,
         )
 
-        # Bound per-position notional so fast 5m scalp sizing stays in the
-        # fee-aware $250-$500 band instead of oversized risk-based fills.
+        # Optional per-position notional cap (disabled by default: the receiver's
+        # 25%-of-target-balance sizing is authoritative).
         try:
-            max_notional = float(getattr(settings, "max_position_notional_usd", 500.0) or 500.0)
+            max_notional = float(getattr(settings, "max_position_notional_usd", 0.0) or 0.0)
             if max_notional > 0 and signal.entry_price > 0:
                 raw_notional = quantity * signal.entry_price
                 if raw_notional > max_notional:
@@ -884,6 +884,27 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     risk_amount = quantity * abs(signal.entry_price - signal.stop_loss)
         except Exception as cap_err:
             logger.warning(f"Notional cap warning for {symbol}: {cap_err}")
+
+        # Minimum meaningful position floor: 15 USDT margin at 5x => 75 USDT notional.
+        try:
+            target_lev = max(1, int(getattr(settings, "target_leverage", 5)))
+            min_margin = float(getattr(settings, "min_position_margin_usdt", 15.0) or 0.0)
+            min_notional = max(
+                float(getattr(settings, "min_position_notional_usd", 75.0) or 0.0),
+                min_margin * target_lev,
+            )
+            if min_notional > 0 and signal.entry_price > 0:
+                current_notional = quantity * signal.entry_price
+                if current_notional < min_notional:
+                    quantity = min_notional / signal.entry_price
+                    risk_amount = quantity * abs(signal.entry_price - signal.stop_loss)
+                    logger.info(
+                        f"Minimum position floor applied {symbol}: "
+                        f"notional {current_notional:.2f} -> {min_notional:.2f} USDT "
+                        f"(margin floor {min_margin:.2f} @ {target_lev}x)"
+                    )
+        except Exception as floor_err:
+            logger.warning(f"Minimum position floor warning for {symbol}: {floor_err}")
 
         # 5x isolated liquidation safety: SL must trigger well before the
         # liquidation buffer of 5x leverage.
