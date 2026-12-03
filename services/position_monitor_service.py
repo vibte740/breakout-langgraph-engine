@@ -76,6 +76,9 @@ class TrackedPosition:
     live_confirmed: bool = False
     last_seen_ts: float = 0.0
     last_pnl_usdt: float = 0.0
+    # Latest exchange mark from sync_live_positions. Used instead of a stale
+    # closed 5m candle close for SL/TP3/profit-floor evaluation.
+    last_mark_price: float = 0.0
 
 
 class PositionMonitorService:
@@ -304,8 +307,23 @@ class PositionMonitorService:
                 if df_5m.empty:
                     continue
 
-                mark = float(df_5m["close"].iloc[-1])
+                candle_close = float(df_5m["close"].iloc[-1])
+                live_mark = float(getattr(pos, "last_mark_price", 0.0) or 0.0)
+                # Prefer a fresh live mark from sync_live_positions: the last
+                # closed 5m close can be minutes stale and falsely beyond TP3/SL.
+                mark_is_fresh = (
+                    live_mark > 0
+                    and (now - float(pos.last_seen_ts or 0.0)) <= 120.0
+                )
+                mark = live_mark if mark_is_fresh else candle_close
                 is_long = pos.direction == "long"
+                age_sec = now - pos.opened_at_ts
+                # Never market-close a position during the entry grace window:
+                # exchange-side reduceOnly SL/TP already owns the risk and the
+                # 5m candle close can be stale/wide right after entry.
+                close_grace_sec = float(
+                    getattr(self.settings, "position_close_grace_seconds", 90) or 0
+                )
 
                 # 0. High-water-mark profit floor ($0.80): let winners run above
                 # the floor, but once armed, close immediately if PnL dips below it.
@@ -324,9 +342,15 @@ class PositionMonitorService:
                     pos.profit_floor_armed = True
                 self._persist_peak(pos)
                 pos.last_pnl_usdt = current_pnl
-                if current_pnl < 0:
-                    # Negative unrealized PnL: arm the 1-hour standby and leave
-                    # the losing position to the exchange-side SL.
+                # Ignore entry-spread/fee noise: require a loss beyond both the
+                # fixed floor and 0.1% of notional before arming standby.
+                standby_min_loss = max(
+                    float(getattr(self.settings, "negative_pnl_standby_min_usdt", 1.0) or 0.0),
+                    0.001 * abs(pos.entry_price * qty_for_pnl),
+                )
+                if current_pnl <= -standby_min_loss:
+                    # Negative unrealized PnL beyond entry spread: arm the
+                    # 1-hour standby and leave the loser to the exchange SL.
                     self.set_symbol_standby(
                         pos.perp_ticker or pos.symbol,
                         reason="negative_unrealized_pnl",
@@ -372,9 +396,18 @@ class PositionMonitorService:
                 if not pos.profit_floor_armed and current_pnl < 0:
                     continue
 
-                # 1. Check full SL or TP3 completion
-                sl_triggered = (mark <= pos.stop_loss) if is_long else (mark >= pos.stop_loss)
-                tp3_triggered = (mark >= pos.tp3) if is_long else (mark <= pos.tp3)
+                # 1. Check full SL or TP3 completion. Guarded by the entry grace
+                # window and valid levels: a zero/missing TP must never read as
+                # "already hit" (mark >= 0 is always true for a long).
+                if (
+                    age_sec >= close_grace_sec
+                    and float(pos.stop_loss or 0.0) > 0
+                    and float(pos.tp3 or 0.0) > 0
+                ):
+                    sl_triggered = (mark <= pos.stop_loss) if is_long else (mark >= pos.stop_loss)
+                    tp3_triggered = (mark >= pos.tp3) if is_long else (mark <= pos.tp3)
+                else:
+                    sl_triggered = tp3_triggered = False
                 if sl_triggered or tp3_triggered:
                     reason = "TP3_HIT" if tp3_triggered else ("BREAKEVEN_STOP" if pos.breakeven_set else "SL_HIT")
                     await market_service.close_position_reduce_only(
@@ -514,11 +547,33 @@ class PositionMonitorService:
         if fetch is None:
             return {"live": 0, "registered": 0, "purged": 0, "protected": 0}
 
+        # Track brokers whose position read failed. An auth/network error must
+        # never be interpreted as "flat" – otherwise every locally tracked
+        # position for that broker is purged as vanished and re-entered.
+        failed_brokers: set[str] = set()
         try:
-            live = await fetch()
+            try:
+                live = await fetch(failures=failed_brokers)
+            except TypeError:
+                # Backwards-compatible with fetch implementations that do not
+                # accept the optional failures out-param.
+                live = await fetch()
         except Exception as exc:
             logger.warning(f"sync_live_positions fetch failed: {exc}")
-            return {"live": 0, "registered": 0, "purged": 0, "protected": 0, "error": str(exc)}
+            return {
+                "live": 0,
+                "registered": 0,
+                "purged": 0,
+                "protected": 0,
+                "error": str(exc),
+                "failed_brokers": sorted(failed_brokers),
+            }
+        if failed_brokers:
+            logger.warning(
+                "POSITION_SYNC_DEGRADED | broker position read failed for %s; "
+                "purge suppressed for those brokers",
+                ",".join(sorted(failed_brokers)),
+            )
 
         protect = (
             bool(getattr(self.settings, "protect_missing_tp_sl", True))
@@ -546,10 +601,28 @@ class PositionMonitorService:
             pos = self._positions.get(key)
             if pos is None:
                 is_long = side == "long"
-                default_sl = entry * (1 - DEFAULT_SL_PCT) if is_long else entry * (1 + DEFAULT_SL_PCT)
-                default_tp = entry * (1 + DEFAULT_TP_PCT) if is_long else entry * (1 - DEFAULT_TP_PCT)
+                lev_live = float(lp.get("leverage") or getattr(self.settings, "target_leverage", 8) or 8)
+                try:
+                    levels = compute_roi_levels(
+                        entry,
+                        side or "long",
+                        lev_live,
+                        sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", SL_ROI_PCT)),
+                        tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", TP1_ROI_PCT)),
+                        tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", TP2_ROI_PCT)),
+                    )
+                    default_sl, level_tp1, level_tp2, level_tp3 = (
+                        levels.sl, levels.tp1, levels.tp2, levels.tp2,
+                    )
+                except Exception:
+                    default_sl = entry * (1 - DEFAULT_SL_PCT) if is_long else entry * (1 + DEFAULT_SL_PCT)
+                    level_tp = entry * (1 + DEFAULT_TP_PCT) if is_long else entry * (1 - DEFAULT_TP_PCT)
+                    level_tp1 = level_tp2 = level_tp3 = level_tp
                 sl = float(lp.get("stop_loss") or 0.0) or default_sl
-                tp = float(lp.get("take_profit") or 0.0) or default_tp
+                live_tp = float(lp.get("take_profit") or 0.0)
+                tp = live_tp if live_tp > 0 else level_tp1
+                tp2 = level_tp2
+                tp3 = level_tp3
                 pos = TrackedPosition(
                     thread_id=f"live:{broker}:{symbol}",
                     exchange=broker,
@@ -563,9 +636,9 @@ class PositionMonitorService:
                     initial_sl=sl,
                     breakeven_price=entry,
                     tp1=tp,
-                    tp2=tp,
-                    tp3=tp,
-                    leverage=float(lp.get("leverage") or 1.0),
+                    tp2=tp2,
+                    tp3=tp3,
+                    leverage=lev_live,
                     live_confirmed=True,
                     last_seen_ts=now,
                 )
@@ -592,12 +665,17 @@ class PositionMonitorService:
 
             # Track live unrealized PnL for the negative-PnL standby rule.
             mark = float(lp.get("mark_price") or entry or 0.0)
+            pos.last_mark_price = mark
             if "unrealized_pnl" in lp and lp.get("unrealized_pnl") is not None:
                 live_pnl = float(lp.get("unrealized_pnl") or 0.0)
             else:
                 live_pnl = (mark - entry) * qty if side == "long" else (entry - mark) * qty
             pos.last_pnl_usdt = live_pnl
-            if live_pnl < 0:
+            standby_min_loss = max(
+                float(getattr(self.settings, "negative_pnl_standby_min_usdt", 1.0) or 0.0),
+                0.001 * abs(entry * qty),
+            )
+            if live_pnl <= -standby_min_loss:
                 self.set_symbol_standby(
                     pos.perp_ticker or symbol,
                     reason="negative_unrealized_pnl",
@@ -631,6 +709,9 @@ class PositionMonitorService:
         for key, pos in list(self._positions.items()):
             if key in live_keys:
                 continue
+            # A broker we could not read is NOT evidence the position closed.
+            if str(pos.exchange).lower() in failed_brokers:
+                continue
             # Grace period for positions just registered after dispatch but not
             # yet visible in the exchange snapshot.
             if now - float(pos.opened_at_ts) < sync_grace_seconds:
@@ -649,6 +730,7 @@ class PositionMonitorService:
             "purged": purged,
             "protected": protected,
             "positions": live,
+            "failed_brokers": sorted(failed_brokers),
         }
 
     async def reconcile_roi_levels(
@@ -875,9 +957,14 @@ class PositionMonitorService:
                 pos.profit_floor_armed = armed
                 pos.last_seen_ts = now
                 pos.last_pnl_usdt = current_pnl
-            if current_pnl < 0:
-                # Negative unrealized PnL: arm the 1-hour standby. Never close
-                # an unarmed loser here — the exchange SL owns the risk.
+            standby_min_loss = max(
+                float(getattr(self.settings, "negative_pnl_standby_min_usdt", 1.0) or 0.0),
+                0.001 * abs(entry * qty),
+            )
+            if current_pnl <= -standby_min_loss:
+                # Negative unrealized PnL beyond entry spread: arm the 1-hour
+                # standby. Never close an unarmed loser here — the exchange SL
+                # owns the risk.
                 self.set_symbol_standby(
                     lp.get("perp_ticker") or symbol,
                     reason="negative_unrealized_pnl",

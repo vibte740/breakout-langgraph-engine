@@ -114,6 +114,9 @@ def _fast_settings() -> Settings:
         min_position_notional_usd=250.0,
         risk_per_trade_pct=1.0,
         max_concurrent_positions=5,
+        # Pin the window: _env_file=None still reads os.environ, and the
+        # production .env now sets 120s.
+        impulse_window_seconds=30.0,
         webhook_cooldown_seconds=0,
         cross_broker_symbol_lock_enabled=False,
         enforce_negative_pnl_standby=False,

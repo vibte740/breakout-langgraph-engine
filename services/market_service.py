@@ -434,6 +434,7 @@ class MarketService:
     async def fetch_open_positions(
         self,
         exchange_ids: list[str] | None = None,
+        failures: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch and normalize every open linear perpetual position across brokers.
 
@@ -442,17 +443,25 @@ class MarketService:
         (long/short), ``qty``, ``entry_price``, ``mark_price``,
         ``unrealized_pnl``, ``initial_margin``, ``leverage``, ``stop_loss``,
         ``take_profit`` and ``tp_count``.
+
+        When ``failures`` is supplied, brokers whose position query raised are
+        added to it. Callers MUST use that set to distinguish "flat" from
+        "could not read this broker" before purging local position state.
         """
         ex_ids = exchange_ids or list(self._exchanges.keys())
 
         async def _one(ex_id: str) -> list[dict[str, Any]]:
             client = self._exchanges.get(ex_id)
             if client is None:
+                if failures is not None:
+                    failures.add(str(ex_id).lower())
                 return []
             async with self._rate_limited():
                 try:
                     raw_positions = await client.fetch_positions()
                 except Exception as e:
+                    if failures is not None:
+                        failures.add(str(ex_id).lower())
                     logger.warning(f"[{ex_id}] fetch_open_positions failed: {e}")
                     return []
             out: list[dict[str, Any]] = []

@@ -171,6 +171,34 @@ async def test_post_sl_sync_purges_local_state_and_cools_only_symbol():
     assert not monitor.is_symbol_in_cooldown("SOLUSDT")
 
 
+class FailingLiveMarket(FakeLiveMarket):
+    """Market adapter that reports a broker read failure (e.g. bad API key)."""
+
+    async def fetch_open_positions(self, failures=None):
+        if failures is not None:
+            failures.add("binance")
+        return []
+
+
+@pytest.mark.asyncio
+async def test_broker_read_failure_does_not_purge_tracked_positions():
+    """An auth/network failure must not be mistaken for 'position closed'."""
+    settings = _settings()
+    store = ProfitFloorStore(":memory:")
+    monitor = PositionMonitorService(settings=settings, store=store)
+    market = FakeLiveMarket([_live_pos(broker="binance", symbol="BTC/USDT:USDT")])
+
+    await monitor.sync_live_positions(market, sync_grace_seconds=0)
+    assert monitor.is_symbol_active_across_brokers("BTCUSDT")
+
+    # Broker position read fails (401). The local position must survive.
+    result = await monitor.sync_live_positions(FailingLiveMarket(), sync_grace_seconds=0)
+
+    assert result["failed_brokers"] == ["binance"]
+    assert result["purged"] == 0
+    assert monitor.is_symbol_active_across_brokers("BTCUSDT")
+
+
 @pytest.mark.asyncio
 async def test_missing_tp_is_attached_on_sync():
     settings = _settings(protect_missing_tp_sl=True)

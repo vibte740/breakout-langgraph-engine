@@ -309,7 +309,10 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             # Drop stale/chased signals before the AI gatekeeper so we never
             # spend an LLM call on an entry that cannot be executed.
             gate_ok, gate_reason, gate_details = evaluate_5m_impulse_gate(
-                signal, market_data
+                signal,
+                market_data,
+                max_age_s=float(getattr(settings, "impulse_window_seconds", 30.0)),
+                chase_atr_mult=float(getattr(settings, "max_entry_chase_atr_mult", 0.25)),
             )
             if not gate_ok:
                 gate_logger.bind(symbol=symbol, reason=gate_reason).info(

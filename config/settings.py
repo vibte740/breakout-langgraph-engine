@@ -141,6 +141,8 @@ class Settings(BaseSettings):
     # Negative-PnL volatility standby (leave losers to the exchange SL)
     enforce_negative_pnl_standby: bool = Field(default=True, description="Block new entries on negative-PnL / stopped-out symbols")
     negative_pnl_standby_seconds: int = Field(default=3600, description="Per-symbol standby lockout after negative PnL/SL (1 hour)")
+    negative_pnl_standby_min_usdt: float = Field(default=1.0, description="Only arm negative-PnL standby after this unrealized loss (USDT); ignores entry spread")
+    position_close_grace_seconds: int = Field(default=90, description="Grace after entry before the engine may market-close on a stale 5m SL/TP3 reading")
     symbol_standby_db: str = Field(default="", description="SQLite path for persistent symbol standby (defaults next to trade.db)")
 
     # Full-market live discovery (every universe_refresh_seconds)

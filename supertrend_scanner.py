@@ -10,6 +10,8 @@ import sqlite3
 import logging
 import os
 import sys
+import time
+from pathlib import Path
 
 # Add parent to path for config import
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +51,17 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("supertrend")
+
+HEARTBEAT_PATH = Path(os.getenv("SUPERTREND_HEARTBEAT_PATH", "/app/logs/supertrend_heartbeat.txt"))
+
+
+def _write_heartbeat() -> None:
+    """Touch a liveness file so the container healthcheck can detect a hung scan loop."""
+    try:
+        HEARTBEAT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        HEARTBEAT_PATH.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+    except Exception:
+        pass
 
 
 @dataclass
@@ -299,7 +312,9 @@ async def main():
 
     while True:
         try:
+            _write_heartbeat()
             await run_scan(send_startup_msg=first_run)
+            _write_heartbeat()
             first_run = False
         except Exception as e:
             log.exception(f"Scan loop error: {e}")

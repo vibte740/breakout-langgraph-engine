@@ -428,15 +428,27 @@ class BreakoutEngine:
                         if short_brokers
                         else ("SCANNING_FOR_ENTRY" if open_now < max_pos else "MANAGING_ACTIVE")
                     )
+                    failed_brokers = list(sync_info.get("failed_brokers") or [])
                     loguru_logger.info(
                         "TICK_CHECK | Live Open Positions: {count}/{max_pos} | "
-                        "per_broker={counts} | below_min={short} | Action: {action}",
+                        "per_broker={counts} | below_min={short} | "
+                        "broker_read_errors={failed} | Action: {action}",
                         count=open_now,
                         max_pos=max_pos,
                         counts=total_counts,
                         short=short_brokers or "none",
+                        failed=failed_brokers or "none",
                         action=action,
                     )
+                    if open_now == 0 and failed_brokers:
+                        # Police alert: flat is not the same as healthy. Without
+                        # readable broker state no entry can be verified/placed.
+                        loguru_logger.warning(
+                            "POLICE_ALERT | flat_state_with_broker_read_errors | "
+                            "brokers={failed} | positions=0 | entries will fail until "
+                            "credentials/connectivity are restored",
+                            failed=",".join(failed_brokers),
+                        )
                     if sync_info.get("purged") or open_now < prev_open:
                         logger.warning(
                             f"POSITION_CLOSED_REPLENISH | state_reset {prev_open}->{open_now} "

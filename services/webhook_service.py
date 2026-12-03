@@ -60,7 +60,7 @@ class WebhookService:
         base = str(self.settings.webhook_url or "").strip()
         mode = str(getattr(self.settings, "live_webhook_mode", "all") or "all").lower()
         broker = str(payload.get("exchange") or "").strip().lower()
-        if mode == "broker" and broker in {"bybit", "okx"} and base:
+        if mode == "broker" and broker in {"binance", "bybit", "okx"} and base:
             try:
                 parts = urllib.parse.urlsplit(base)
                 if parts.scheme and parts.netloc:
@@ -98,6 +98,13 @@ class WebhookService:
 
         # Determine broker-specific sizing
         broker = str(payload.get("exchange") or "").strip().lower()
+        
+        # Task 2: Block Demo Webhook Dispatch
+        origin = str(payload.get("origin") or "lg").strip().lower()
+        if origin == "demo" or payload.get("mode") == "DEMO":
+            logger.warning(f"Blocked unauthorized Demo webhook dispatch to {broker}")
+            return {"success": False, "error": "demo_webhook_dispatch_disabled"}
+
         if broker == "binance":
             balance_pct = float(getattr(self.settings, "binance_balance_pct", 0.20) or 0.20)
             leverage = int(getattr(self.settings, "binance_leverage", 8) or 8)
