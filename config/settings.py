@@ -133,11 +133,11 @@ class Settings(BaseSettings):
     min_position_margin_usdt: float = Field(default=5.0, description="Minimum initial margin per position in USDT")
     max_position_margin_usdt: float = Field(default=6.0, description="Maximum initial margin per position in USDT")
     okx_min_margin_usdt: float = Field(
-        default=3.8,
+        default=3.5,
         description="OKX-specific minimum live margin floor (small-balance venue)",
     )
     okx_max_margin_usdt: float = Field(
-        default=4.6,
+        default=3.8,
         description="OKX-specific maximum live margin per position",
     )
     okx_max_open_positions: int = Field(
@@ -236,7 +236,7 @@ class Settings(BaseSettings):
     top_trending_limit: int = Field(default=20, description="Number of trending coins to monitor")
     min_24h_volume_usd: float = Field(default=50_000_000, description="Minimum 24h quote volume in USD ($50M)")
     min_market_cap_usd: float = Field(default=500_000_000.0, description="Minimum coin market cap in USD ($500M)")
-    max_concurrent_positions: int = Field(default=15, description="Max concurrent open positions across all broker/mode slots")
+    max_concurrent_positions: int = Field(default=10, description="Max concurrent open positions across all broker/mode slots")
 
     # Session / funding guard: block late-NY chop and funding-window entries.
     trading_hours_enabled: bool = Field(default=True, description="Enable the UTC trading-hours guard")
@@ -278,7 +278,7 @@ class Settings(BaseSettings):
     hunter_min_rr: float = Field(default=0.90, description="Minimum blended risk:reward ratio for autonomous supervisor execution")
     hunter_scan_concurrency: int = Field(default=10, description="Concurrent candidate evaluations per hunter tick")
     hunter_symbol_cooldown_seconds: float = Field(default=600.0, description="Do not re-enter the same hunter symbol within this window")
-    target_positions_per_broker: int = Field(default=2, description="Hunter target open positions per broker")
+    target_positions_per_broker: int = Field(default=4, description="Hunter target open positions per broker (Binance/Bybit fallback)")
 
     # Persistence
     checkpoint_db: str = Field(default="data/breakout_checkpoints.sqlite", description="SQLite checkpoint database")
@@ -319,11 +319,11 @@ class Settings(BaseSettings):
         description="Simulated micro-account equity cap on DEMO (USDT, mirrors live account)",
     )
     demo_max_total_open_positions: int = Field(
-        default=15,
+        default=6,
         description="Max concurrent open DEMO practice positions total across all brokers",
     )
     demo_max_open_positions_per_broker: int = Field(
-        default=5,
+        default=2,
         description="Max concurrent open DEMO practice positions per broker",
     )
     demo_training_tick_seconds: float = Field(
@@ -410,7 +410,7 @@ class Settings(BaseSettings):
             6.0, max(1.0, float(self.okx_min_margin_usdt or 3.5))
         )
         self.okx_max_margin_usdt = min(
-            6.0, max(self.okx_min_margin_usdt, float(self.okx_max_margin_usdt or 4.6))
+            6.0, max(self.okx_min_margin_usdt, float(self.okx_max_margin_usdt or 3.8))
         )
         self.okx_max_open_positions = max(1, int(self.okx_max_open_positions or 1))
         self.okx_balance_allocation_pct = min(

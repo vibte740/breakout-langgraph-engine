@@ -83,7 +83,7 @@ def test_faster_cadence_defaults_keep_risk_guardrails():
     assert settings.use_closed_candles is True
 
     # Guardrails must stay strict
-    assert settings.max_concurrent_positions == 15
+    assert settings.max_concurrent_positions == 10
     assert settings.webhook_cooldown_seconds >= 300
     assert settings.default_leverage >= 1
 

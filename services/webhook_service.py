@@ -215,19 +215,22 @@ class WebhookService:
         # OKX is a small-balance live lane: $3.50-$4.60 isolated so a ~$5.85
         # wallet can fund one position. Binance/Bybit keep the $5-$6 floor.
         if is_demo_trainer:
-            # DEMO practice keeps the strict 1:1 $5-$6 envelope on every broker.
-            broker_min_margin = float(MIN_MARGIN_USDT)
-            broker_max_margin = float(MAX_MARGIN_USDT)
+            # DEMO practice mirrors the live 1:1 $3.80-$4.20 envelope.
+            broker_min_margin = 3.80
+            broker_max_margin = 4.20
         elif broker == "okx":
             broker_min_margin = float(
-                getattr(self.settings, "okx_min_margin_usdt", 3.8) or 3.8
+                getattr(self.settings, "okx_min_margin_usdt", 3.5) or 3.5
             )
             broker_max_margin = float(
-                getattr(self.settings, "okx_max_margin_usdt", 4.6) or 4.6
+                getattr(self.settings, "okx_max_margin_usdt", 3.8) or 3.8
             )
-        else:
-            broker_min_margin = float(MIN_MARGIN_USDT)
-            broker_max_margin = float(MAX_MARGIN_USDT)
+        elif broker == "binance":
+            broker_min_margin = 3.80
+            broker_max_margin = 4.20
+        else:  # bybit
+            broker_min_margin = 3.50
+            broker_max_margin = 4.00
         margin_usdt = float(
             payload.get("margin_usdt")
             if is_demo_trainer and payload.get("margin_usdt") is not None

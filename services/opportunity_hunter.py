@@ -589,14 +589,13 @@ class OpportunityHunter:
         cap = float(getattr(self.settings, "max_total_margin_pct", 0.85) or 0.85)
         if equity <= 0:
             return True
-        if str(broker).strip().lower() == "okx":
-            min_margin = float(getattr(self.settings, "okx_min_margin_usdt", 3.5) or 3.5)
-        else:
-            min_margin = float(
-                getattr(self.settings, "min_position_margin_usdt", 5.0) or 5.0
-            )
+        from services.capacity import BROKER_MARGIN_PROFILE
+
+        minimum = BROKER_MARGIN_PROFILE.get(
+            str(broker).strip().lower(), (3.50, 4.00)
+        )[0]
         headroom = cap * equity - used
-        return headroom >= min_margin
+        return headroom >= minimum
 
     async def _list_live_positions(self) -> list[dict[str, Any]]:
         if self.gateway is None:

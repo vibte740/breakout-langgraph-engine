@@ -104,8 +104,8 @@ def test_1to1_demo_bracket_enforces_exact_live_parameters():
         margin_usdt=25.0,
     )
     assert DEMO_MIN_MARGIN_USDT <= b["margin_usdt"] <= DEMO_MAX_MARGIN_USDT
-    assert b["margin_usdt"] == 6.0
-    assert b["max_notional_usdt"] == 30.0
+    assert b["margin_usdt"] == 4.2
+    assert b["max_notional_usdt"] == 21.0
     assert b["leverage"] == DEMO_LEVERAGE == 5
     assert b["margin_mode"] == DEMO_MARGIN_MODE == "isolated"
     assert b["size_mode"] == "fixed_margin"
@@ -129,7 +129,7 @@ async def test_demo_lab_opens_1to1_bidirectional_demo_trades_during_live_standby
         {
             "strategy_mode": "CAPITAL_PROTECTION_STANDBY",
             "allowed_sides": ["LONG"],
-            "max_margin_usdt": 6.0,
+            "max_margin_usdt": 4.2,
             "single_tp_only": True,
             "tp1_roi": 0.12,
             "post_close_symbol_cooldown_minutes": 30,
@@ -211,8 +211,8 @@ async def test_demo_lab_opens_1to1_bidirectional_demo_trades_during_live_standby
         assert payload["mode"] == "DEMO"
         assert payload["origin"] == DEMO_ORIGIN
         assert payload["side"] == "SHORT"  # bidirectional practice even while LIVE blocks SHORT
-        assert 5.0 <= payload["margin_usdt"] <= 6.0
-        assert payload["max_notional_usdt"] <= 30.0
+        assert 3.8 <= payload["margin_usdt"] <= 4.2
+        assert payload["max_notional_usdt"] <= 21.0
         assert payload["size_mode"] == "fixed_margin"
         assert payload["leverage"] == 5
         assert payload["margin_mode"] == "isolated"
@@ -304,7 +304,7 @@ async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(
         {
             "strategy_mode": "CAPITAL_PROTECTION_STANDBY",
             "allowed_sides": ["LONG"],
-            "max_margin_usdt": 6.0,
+            "max_margin_usdt": 4.2,
             "single_tp_only": True,
             "tp1_roi": 0.12,
             "post_close_symbol_cooldown_minutes": 30,
@@ -330,7 +330,7 @@ async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(
             "roi_pct": 10.0,
             "atr_pct": 1.2,
             "change_1h_pct": 0.5,
-            "margin_usdt": 6.0,
+            "margin_usdt": 4.2,
             "exit_reason": "TP",
         }
     )
@@ -346,7 +346,7 @@ async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(
             "roi_pct": -8.0,
             "atr_pct": 1.2,
             "change_1h_pct": 0.5,
-            "margin_usdt": 6.0,
+            "margin_usdt": 4.2,
             "exit_reason": "SL",
         }
     )
@@ -392,7 +392,7 @@ async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(
             "roi_pct": 12.0,
             "atr_pct": 1.2,
             "change_1h_pct": 0.6,
-            "margin_usdt": 6.0,
+            "margin_usdt": 4.2,
             "supertrend_1d": "bullish",
             "market_regime_15m": "bull_trend_15m",
             "exit_reason": "TP",
@@ -441,7 +441,7 @@ async def test_master_position_controller_wakes_scanner_and_emits_heartbeat(tmp_
         {
             "strategy_mode": "CAPITAL_PROTECTION_STANDBY",
             "allowed_sides": ["LONG"],
-            "max_margin_usdt": 6.0,
+            "max_margin_usdt": 4.2,
             "single_tp_only": True,
             "tp1_roi": 0.12,
             "post_close_symbol_cooldown_minutes": 30,
@@ -502,7 +502,7 @@ def test_standby_long_multisetup_unblocks_valid_long_without_simultaneous_htf_an
         {
             "strategy_mode": "CAPITAL_PROTECTION_STANDBY",
             "allowed_sides": ["LONG"],
-            "max_margin_usdt": 6.0,
+            "max_margin_usdt": 4.2,
             "single_tp_only": True,
             "tp1_roi": 0.12,
             "post_close_symbol_cooldown_minutes": 30,

@@ -537,8 +537,8 @@ class BreakoutEngine:
                 demo_lab=demo_lab,
                 replenish=replenish,
                 tick_seconds=15.0,
-                target_live_slots=15,
-                target_demo_slots=int(getattr(settings, "demo_max_total_open_positions", 15) or 15),
+                target_live_slots=10,
+                target_demo_slots=int(getattr(settings, "demo_max_total_open_positions", 6) or 6),
             )
             await master_controller.start()
         except Exception as ctrl_err:

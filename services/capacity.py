@@ -1,21 +1,30 @@
 """Dynamic per-broker position capacity from free USDT headroom.
 
-The old hard-coded 3-slot cap is replaced with a balance-derived capacity:
-``max_slots = floor(available_usdt * MAX_TOTAL_MARGIN_PCT / min_margin)``.
-The 15% remainder is the fee/funding safety buffer.
+Calibrated for small live balances so 5-6 concurrent isolated positions fit:
+``max_slots = floor(available_usdt * MAX_TOTAL_MARGIN_PCT / min_margin)``,
+capped by a per-broker safety maximum. The 15% remainder is the fee/funding
+buffer.
 """
 from __future__ import annotations
 
 from typing import Any, Mapping
 
-GLOBAL_MAX_POSITIONS = 15
+GLOBAL_MAX_POSITIONS = 10
 MAX_TOTAL_MARGIN_PCT = 0.85
+TARGET_MIN_OPEN_POSITIONS = 6
 
 # (min_margin_usdt, target_margin_usdt) per broker, 5x isolated.
 BROKER_MARGIN_PROFILE: dict[str, tuple[float, float]] = {
-    "binance": (5.00, 5.20),
-    "bybit": (5.00, 5.20),
-    "okx": (3.50, 4.00),
+    "binance": (3.80, 4.20),
+    "bybit": (3.50, 4.00),
+    "okx": (3.50, 3.80),
+}
+
+# Hard per-broker safety ceilings (balance-derived capacity can only lower).
+MAX_POSITIONS_PER_BROKER: dict[str, int] = {
+    "binance": 4,
+    "bybit": 4,
+    "okx": 1,
 }
 
 
@@ -27,7 +36,7 @@ def broker_max_slots(
 ) -> int:
     """Maximum concurrent slots a broker can fund at its minimum margin."""
     key = str(broker or "").strip().lower()
-    minimum, _target = BROKER_MARGIN_PROFILE.get(key, (5.0, 5.2))
+    minimum, _target = BROKER_MARGIN_PROFILE.get(key, (3.50, 4.00))
     try:
         available = float(available_usdt or 0.0)
     except (TypeError, ValueError):
@@ -35,7 +44,13 @@ def broker_max_slots(
     headroom = max(0.0, available * float(max_total_margin_pct))
     if headroom < minimum:
         return 0
-    return min(GLOBAL_MAX_POSITIONS, int(headroom // minimum))
+    slots = int(headroom // minimum)
+    slots = min(
+        slots,
+        MAX_POSITIONS_PER_BROKER.get(key, 4),
+        GLOBAL_MAX_POSITIONS,
+    )
+    return slots
 
 
 def _balance_available(balance: Any) -> float:
@@ -91,7 +106,9 @@ def total_max_slots(capacity: Mapping[str, Mapping[str, Any]]) -> int:
 __all__ = [
     "BROKER_MARGIN_PROFILE",
     "GLOBAL_MAX_POSITIONS",
+    "MAX_POSITIONS_PER_BROKER",
     "MAX_TOTAL_MARGIN_PCT",
+    "TARGET_MIN_OPEN_POSITIONS",
     "broker_max_slots",
     "dynamic_capacity",
     "total_max_slots",

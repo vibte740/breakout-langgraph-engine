@@ -1541,17 +1541,17 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         target_lev_cap = max(1, int(getattr(settings, "target_leverage", 5)))
         broker_key = str(exchange_name or "").strip().lower()
         if broker_key == "okx":
-            broker_min_margin = float(getattr(settings, "okx_min_margin_usdt", 3.8) or 3.8)
-            broker_max_margin = float(getattr(settings, "okx_max_margin_usdt", 4.6) or 4.6)
-            broker_min_notional = broker_min_margin * target_lev_cap  # $19 @ 5x
-        else:
-            broker_min_margin = float(getattr(settings, "min_position_margin_usdt", 5.0) or 5.0)
-            broker_max_margin = float(getattr(settings, "max_position_margin_usdt", 6.0) or 6.0)
-            # Hard $24 notional floor (= $4.80 margin) and $30 ceiling.
-            broker_min_notional = max(
-                24.0,
-                float(getattr(settings, "min_position_notional_usd", 24.0) or 24.0),
-            )
+            broker_min_margin = float(getattr(settings, "okx_min_margin_usdt", 3.5) or 3.5)
+            broker_max_margin = float(getattr(settings, "okx_max_margin_usdt", 3.8) or 3.8)
+            broker_min_notional = broker_min_margin * target_lev_cap  # $17.50 @ 5x
+        elif broker_key == "binance":
+            broker_min_margin = 3.80
+            broker_max_margin = 4.20
+            broker_min_notional = 19.0  # $19 notional @ 5x
+        else:  # bybit
+            broker_min_margin = 3.50
+            broker_max_margin = 4.00
+            broker_min_notional = 17.5  # $17.50 notional @ 5x
 
         # Optional per-position notional cap (disabled by default: the receiver's
         # 25%-of-target-balance sizing is authoritative).
