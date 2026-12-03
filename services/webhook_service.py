@@ -1,8 +1,10 @@
 """Async webhook service for sending trade signals to external trading bot."""
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
+import os
 import time
 from typing import Any
 import urllib.parse
@@ -130,6 +132,35 @@ class WebhookService:
         """
         if not self.settings.webhook_url:
             return {"success": False, "error": "Webhook URL not configured"}
+
+        # Final policy + Qdrant veto guard for every direct webhook dispatch.
+        side_raw = str(payload.get("side") or "").strip().upper()
+        side_policy = "LONG" if side_raw in {"LONG", "BUY"} else "SHORT" if side_raw in {"SHORT", "SELL"} else ""
+        if side_policy and side_policy not in set(policy_get("allowed_sides", ["LONG", "SHORT"]) or []):
+            return {"success": False, "error": "policy_side_blocked"}
+        if side_policy and str(os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() not in {"0","false","no","off"}:
+            try:
+                from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+                rag = await asyncio.to_thread(
+                    get_qdrant_rag_memory().retrieve_similar_experiences,
+                    {
+                        "symbol": payload.get("symbol") or payload.get("perp_ticker") or "",
+                        "side": side_policy,
+                        "strategy": payload.get("strategy") or payload.get("source") or "LANGGRAPH",
+                        "change_1h_pct": float(payload.get("change_1h_pct") or 0.0),
+                        "atr_pct": float(payload.get("atr_pct_15m") or payload.get("atr_pct") or 0.0),
+                        "market_regime_15m": payload.get("market_regime_15m") or payload.get("bias_15m") or "neutral",
+                    },
+                )
+                if rag.get("rag_risk_veto"):
+                    return {
+                        "success": False,
+                        "error": f"RAG_HISTORICAL_VETO: {rag.get('veto_reasons')}",
+                        "historical_loss_ids": rag.get("matching_historical_loss_ids"),
+                    }
+            except Exception as rag_err:
+                logger.debug("webhook RAG veto check skipped: %s", rag_err)
 
         # Determine broker-specific sizing
         broker = str(payload.get("exchange") or "").strip().lower()
