@@ -14,7 +14,13 @@ from pathlib import Path
 from loguru import logger as loguru_logger
 
 from config.settings import get_settings, Settings
-from graph.workflow import create_engine, BreakoutEngine
+from graph.workflow import (
+    create_engine,
+    BreakoutEngine,
+    resolve_heartbeat_path,
+    write_heartbeat,
+    is_heartbeat_fresh,
+)
 
 # Configure logging
 def setup_logging(level: str = "INFO") -> None:
@@ -74,6 +80,24 @@ class EngineRunner:
                      f"market={get_settings().exchange_market_type}, "
                      f"model={get_settings().openrouter_model}, "
                      f"tick_interval={get_settings().tick_trigger_interval_seconds}s")
+
+        # Liveness heartbeat & recovery notification on restart
+        hb_path = resolve_heartbeat_path()
+        had_prior_heartbeat = hb_path.exists()
+        try:
+            write_heartbeat(hb_path)
+        except Exception as hb_err:
+            loguru_logger.warning("Startup heartbeat write failed: {err}", err=str(hb_err))
+
+        if had_prior_heartbeat:
+            try:
+                from services.telegram_service import get_telegram_service
+                tg_svc = await get_telegram_service()
+                await tg_svc.send_html_messages(
+                    ["🔄 Auto-Heal: breakout-langgraph-engine restarted and resumed scanning"]
+                )
+            except Exception as tg_err:
+                loguru_logger.warning("Startup recovery Telegram alert failed: {err}", err=str(tg_err))
         
         try:
             while not self._shutdown:

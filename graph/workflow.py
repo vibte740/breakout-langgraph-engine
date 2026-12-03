@@ -1,6 +1,7 @@
 """LangGraph workflow builder for breakout trading engine."""
 import asyncio
 import logging
+import os
 import time
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -23,6 +24,38 @@ from graph.nodes import (
 from models.state import CoinMonitorState, create_initial_state
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_heartbeat_path(path: Path | str | None = None) -> Path:
+    """Resolve the liveness heartbeat file path."""
+    if path is not None:
+        return Path(path)
+    env_path = os.getenv("ENGINE_HEARTBEAT_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    container_dir = Path("/app/data")
+    if container_dir.exists() and os.access(container_dir, os.W_OK):
+        return container_dir / "engine_heartbeat.txt"
+    return Path("data/engine_heartbeat.txt")
+
+
+def write_heartbeat(path: Path | str | None = None) -> Path:
+    """Write current UTC epoch timestamp to the liveness heartbeat file."""
+    target = resolve_heartbeat_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+    return target
+
+
+def is_heartbeat_fresh(path: Path | str | None = None, max_age_seconds: float = 120.0) -> bool:
+    """Return True iff the heartbeat file exists and was updated within max_age_seconds."""
+    target = resolve_heartbeat_path(path)
+    try:
+        if not target.exists():
+            return False
+        return (time.time() - os.path.getmtime(target)) < float(max_age_seconds)
+    except OSError:
+        return False
 
 
 def build_coin_thread_id(exchange: str, perp_symbol: str, timeframe: str) -> str:
@@ -434,6 +467,10 @@ class BreakoutEngine:
 
                 elapsed = time.monotonic() - cycle_started
                 open_count = len(pos_monitor.active_positions)
+                try:
+                    write_heartbeat()
+                except Exception as hb_err:
+                    loguru_logger.warning("Heartbeat write error: {err}", err=str(hb_err))
                 logger.info(
                     f"Cycle {cycles} done in {elapsed:.1f}s "
                     f"({len(candidates)} coins, {open_count} open)"

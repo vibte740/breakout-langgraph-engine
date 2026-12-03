@@ -10,6 +10,14 @@ services:
       - trade_database:/data
       - /root/crypto-market-scanner/data:/scanner_data:ro
     restart: unless-stopped
+    labels:
+      - "autoheal=true"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os, time, sys; p='/app/data/engine_heartbeat.txt'; sys.exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 120 else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
     logging:
       driver: "json-file"
       options:
@@ -27,12 +35,27 @@ services:
       - trade_database:/data
       - /root/crypto-market-scanner/data:/scanner_data:ro
     restart: unless-stopped
+    labels:
+      - "autoheal=true"
     logging:
       driver: "json-file"
       options:
         max-size: "10m"
         max-file: "3"
     command: ["python", "supertrend_scanner.py"]
+
+  # Autoheal sidecar watchdog
+  autoheal:
+    image: willfarrell/autoheal:latest
+    container_name: autoheal
+    restart: always
+    environment:
+      - AUTOHEAL_CONTAINER_LABEL=autoheal
+      - AUTOHEAL_INTERVAL=15
+      - AUTOHEAL_START_PERIOD=45
+      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=10
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
   trade_database:
