@@ -106,7 +106,7 @@ class Settings(BaseSettings):
     max_breakout_wick_ratio: float = Field(default=0.35, description="Max rejection wick as fraction of closed 1m candle range")
     exhaustion_atr_mult: float = Field(default=1.8, description="Reject 1m trigger candles whose range exceeds this ATR(1m) multiple")
     max_single_bar_spike_pct: float = Field(default=0.01, description="Reject 1m trigger candles with a single-bar range > 1.0%")
-    impulse_window_seconds: float = Field(default=15.0, description="Max seconds after the 1m close to enter the impulse")
+    impulse_window_seconds: float = Field(default=90.0, description="Max seconds after the 1m close to enter the impulse")
     max_entry_chase_atr_mult: float = Field(default=0.25, description="Max ATR(1m) chase from the 1m breakout candle close")
     enable_macd_fallback: bool = Field(default=False, description="Allow MACD fallback signals (still must pass the closed-candle impulse gate)")
     max_concurrent_positions: int = Field(default=5, description="Max concurrent open positions")

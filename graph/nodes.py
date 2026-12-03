@@ -184,7 +184,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
         
         # --- Step 2: Optional MACD fallback (off by default). Any fallback
         # signal still has to carry the same closed-1m candle metadata and pass
-        # the downstream 15s impulse gate. ---
+        # the downstream 90s impulse gate. ---
         if not signal and getattr(settings, "enable_macd_fallback", False):
             macd_diags: dict[str, Any] = {}
             macd_signal = strategy_service.detect_macd_breakout(market_data, diagnostics=macd_diags)
@@ -486,7 +486,7 @@ def evaluate_1m_impulse_gate(
     market_data: MarketData | None,
     *,
     now_ts: float | None = None,
-    max_age_s: float = 15.0,
+    max_age_s: float = 90.0,
     chase_atr_mult: float = 0.25,
 ) -> tuple[bool, str, dict[str, float]]:
     """Enforce the closed-1m-candle + immediate next-bar impulse window.
@@ -754,12 +754,12 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         except Exception:
             pass
 
-        # --- Hard closed-1m-candle + 15s impulse-window gate (no late entries) ---
+        # --- Hard closed-1m-candle + 90s impulse-window gate (no late entries) ---
         impulse_ok, impulse_reason, impulse_details = evaluate_1m_impulse_gate(
             signal,
             market_data,
             now_ts=now_ts,
-            max_age_s=float(getattr(settings, "impulse_window_seconds", 15.0)),
+            max_age_s=float(getattr(settings, "impulse_window_seconds", 90.0)),
             chase_atr_mult=float(getattr(settings, "max_entry_chase_atr_mult", 0.25)),
         )
         if not impulse_ok:

@@ -221,15 +221,15 @@ def test_htf_bias_misalignment_is_rejected():
     assert diag["bias_15m"] == "bearish"
 
 
-def test_late_entry_after_15s_is_rejected():
+def test_late_entry_after_90s_is_rejected():
     md = _market_data(direction="long", age_s=5.0)
     signal = _strategy().detect_breakout(md)
     assert signal is not None
     close_ts_s = signal.breakout_candle_close_ts / 1000.0
-    ok, reason, details = evaluate_1m_impulse_gate(signal, md, now_ts=close_ts_s + 16.0)
+    ok, reason, details = evaluate_1m_impulse_gate(signal, md, now_ts=close_ts_s + 91.0)
     assert ok is False
     assert reason == "late_1m_window_elapsed"
-    assert details["age_s"] > 15
+    assert details["age_s"] > 90
 
 
 def test_exhausted_1m_spike_is_rejected():
@@ -299,7 +299,7 @@ def test_chase_beyond_025_atr_is_rejected():
 
 @pytest.mark.asyncio
 async def test_execute_node_rejects_late_signal_without_dispatch():
-    md = _market_data(direction="long", age_s=20.0)
+    md = _market_data(direction="long", age_s=95.0)
     signal = _strategy().detect_breakout(md)
     assert signal is not None
     signal.confirmed = True

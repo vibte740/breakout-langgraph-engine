@@ -80,7 +80,7 @@ class BreakoutSignal(BaseModel):
     breakout_detected_at: float = Field(default_factory=time.time)
     breakout_1m_open_ms: int = 0
     # Closed 1m trigger candle metadata. The entry must occur in the first
-    # 15 seconds of the bar immediately after this candle closes, and price must
+    # 90 seconds of the bar immediately after this candle closes, and price must
     # not have chased more than 0.25 * ATR(1m) away from breakout_candle_close.
     breakout_candle_open: float = 0.0
     breakout_candle_close: float = 0.0
