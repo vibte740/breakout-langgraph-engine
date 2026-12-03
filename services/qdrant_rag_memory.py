@@ -249,6 +249,23 @@ class QdrantRAGMemory:
             logger.warning("Qdrant trade backfill failed: %s", exc)
         return count
 
+    def backfill_from_trade_journal(self, db_path: str | Path | None = None) -> int:
+        """Incremental sync from the live trade journal (idempotent UUIDs)."""
+        candidates = []
+        if db_path:
+            candidates.append(Path(db_path))
+        candidates.extend(
+            [
+                Path(os.getenv("TRADE_JOURNAL_DB", "") or "/app/logs/trading.db"),
+                Path("/root/tv-webhook-receiver/logs/trading.db"),
+                Path("logs/trading.db"),
+            ]
+        )
+        for path in candidates:
+            if path and path.is_file():
+                return self.backfill_trades(path)
+        return 0
+
     def record_lesson(self, lesson: dict[str, Any]) -> str:
         self.ensure_collections()
         text = str(
