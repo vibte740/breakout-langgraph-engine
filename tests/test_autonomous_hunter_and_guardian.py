@@ -248,6 +248,10 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
     result, hunter = asyncio.run(_run())
     assert result["action"] == "OPENED_3"
     assert result["regimes"] == {"Breakout": 1, "Pullback": 1, "Range": 1}
+    assert "- Current State: ACTIVE_POSITIONS: 3" in result["supervisor_log"]
+    assert "- Action Taken: ORDER_EXECUTED" in result["supervisor_log"]
+    assert "- Execution Details:" in result["supervisor_log"]
+    assert "- Next Loop Trigger:" in result["supervisor_log"]
     assert {item["setup"] for item in captured} == {
         "hunter_breakout",
         "hunter_pullback",
@@ -261,6 +265,112 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
     assert "Breakout:1" in hunter.heartbeat_line()
     assert "Pullback:1" in hunter.heartbeat_line()
     assert "Range:1" in hunter.heartbeat_line()
+
+
+def test_flat_aggressive_5m_fallback_deploys_when_15m_has_no_setup():
+    # Choppy 15m (no Breakout/Pullback/Range) but clean 5m micro-trend breakout.
+    flat_15m = [100.0 + (0.05 if i % 2 else -0.05) for i in range(40)]
+    uptrend_5m = [100.0 + i * 0.08 for i in range(40)]
+    data = {
+        "A/USDT:USDT": {
+            "5m": _candles(uptrend_5m, "5m", last_volume=180, bullish_last=True),
+            "15m": _candles(flat_15m, "15m", last_volume=90),
+            "1h": _candles(flat_15m, "1h", last_volume=90),
+        }
+    }
+    executed = []
+
+    async def _executor(candidate, signal, market_data):
+        executed.append((candidate.perp_ticker, signal.setup_type, signal.direction))
+        return {"ok": True, "order_id": "ord-5m-1"}
+
+    class _SingleUniverse:
+        async def get_eligible_perpetual_coins(self, **kwargs):
+            return [
+                SimpleNamespace(
+                    exchange="binance",
+                    perp_ccxt="A/USDT:USDT",
+                    perp_ticker="AUSDT",
+                    market_cap_usd=1_000_000_000.0,
+                )
+            ]
+
+    async def _run():
+        hunter = OpportunityHunter(
+            settings=Settings(
+                _env_file=None,
+                target_positions_per_broker=1,
+                hunter_tick_seconds=15.0,
+            ),
+            gateway=_HunterGateway(),
+            market_service=_HunterMarket(data),
+            universe_service=_SingleUniverse(),
+            executor=_executor,
+            state_path=None,
+        )
+        try:
+            return await hunter.tick()
+        finally:
+            await hunter.stop()
+
+    result = asyncio.run(_run())
+    assert result["action"] == "OPENED_1"
+    assert executed and executed[0][1] == "hunter_microtrend5m"
+    assert "ORDER_EXECUTED" in result["supervisor_log"]
+
+
+def test_margin_mode_failure_aborts_symbol_and_moves_to_next_asset():
+    data = _hunter_market_data()
+    # Both A and B on binance: A fails with ISOLATED_MARGIN_REQUIRED, B succeeds.
+    calls = []
+
+    async def _executor(candidate, signal, market_data):
+        calls.append(candidate.perp_ticker)
+        if candidate.perp_ticker == "AUSDT":
+            return {"ok": False, "error": "ISOLATED_MARGIN_REQUIRED: cross margin forbidden"}
+        return {"ok": True, "order_id": "ord-b-ok"}
+
+    class _TwoBinanceUniverse:
+        async def get_eligible_perpetual_coins(self, **kwargs):
+            return [
+                SimpleNamespace(
+                    exchange="binance",
+                    perp_ccxt="A/USDT:USDT",
+                    perp_ticker="AUSDT",
+                    market_cap_usd=1_000_000_000.0,
+                ),
+                SimpleNamespace(
+                    exchange="binance",
+                    perp_ccxt="B/USDT:USDT",
+                    perp_ticker="BUSDT",
+                    market_cap_usd=1_000_000_000.0,
+                ),
+            ]
+
+    async def _run():
+        hunter = OpportunityHunter(
+            settings=Settings(
+                _env_file=None,
+                target_positions_per_broker=1,
+                hunter_tick_seconds=15.0,
+            ),
+            gateway=_HunterGateway(),
+            market_service=_HunterMarket(data),
+            universe_service=_TwoBinanceUniverse(),
+            executor=_executor,
+            state_path=None,
+        )
+        try:
+            return await hunter.tick()
+        finally:
+            await hunter.stop()
+
+    result = asyncio.run(_run())
+    # AUSDT must NOT be retried after ISOLATED_MARGIN_REQUIRED; BUSDT must be executed next.
+    assert calls.count("AUSDT") == 1
+    assert "BUSDT" in calls
+    assert result["action"] == "OPENED_1"
+    assert result["opened"][0]["symbol"] == "BUSDT"
 
 
 def test_watchdog_restarts_a_hung_scan_tick():

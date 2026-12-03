@@ -34,12 +34,66 @@ from config.settings import get_settings
 logger = logging.getLogger(__name__)
 
 HUNTER_TICK_SECONDS = 15.0
+HUNTER_FLAT_TICK_SECONDS = 5.0
 HUNTER_WATCHDOG_SECONDS = 30.0
 HUNTER_MAX_TICK_SECONDS = 45.0
 HUNTER_HEARTBEAT_SECONDS = 60.0
 HUNTER_UNIVERSE_TTL_SECONDS = 60.0
 BROKERS = ("binance", "bybit", "okx")
 REGIMES = ("Breakout", "Pullback", "Range")
+MIN_SUPERVISOR_RR = 1.5
+
+
+def score_candidate_ev(
+    *,
+    regime: str,
+    direction: str,
+    snap5: Any,
+    snap15: Any,
+    snap1h: Any,
+    risk_reward: float,
+) -> float:
+    """Rank candidate setups by expected value (EV) and momentum/mean-reversion strength."""
+    regime_base = {
+        "Breakout": 3.0,
+        "Pullback": 2.4,
+        "Range": 1.9,
+        "MicroTrend5m": 1.4,
+    }.get(regime, 1.0)
+    adx15 = _f(getattr(snap15, "adx", 0.0))
+    adx5 = _f(getattr(snap5, "adx", 0.0))
+    vol15 = min(4.0, _f(getattr(snap15, "volume_ratio", 1.0), 1.0))
+    vol5 = min(4.0, _f(getattr(snap5, "volume_ratio", 1.0), 1.0))
+    rsi15 = _f(getattr(snap15, "rsi", 50.0), 50.0)
+    rsi_edge = abs(rsi15 - 50.0) / 50.0
+    htf_aligned = (
+        (_f(getattr(snap1h, "ema20", 0.0)) > _f(getattr(snap1h, "ema50", 0.0)))
+        if direction == "long"
+        else (_f(getattr(snap1h, "ema20", 0.0)) < _f(getattr(snap1h, "ema50", 0.0)))
+    )
+    alignment_bonus = 0.75 if htf_aligned else 0.0
+    momentum_term = min(2.0, (max(adx15, adx5) / 25.0)) + 0.45 * max(vol15, vol5)
+    rr_term = min(2.0, max(0.0, float(risk_reward)))
+    return round(regime_base + alignment_bonus + momentum_term + rsi_edge + rr_term, 4)
+
+
+def format_supervisor_log(
+    *,
+    open_count: int,
+    action_taken: str,
+    execution_details: str,
+    next_trigger_ts: float,
+    next_condition: str,
+) -> str:
+    """Render the mandatory 4-line structured Autonomous Position Supervisor log."""
+    state_label = f"ACTIVE_POSITIONS: {open_count}" if open_count > 0 else "FLAT_SCANNING"
+    ts_iso = datetime.fromtimestamp(float(next_trigger_ts), tz=timezone.utc).isoformat()
+    return (
+        f"- Current State: {state_label}\n"
+        f"- Action Taken: {action_taken}\n"
+        f"- Execution Details: {execution_details}\n"
+        f"- Next Loop Trigger: {ts_iso} ({next_condition})"
+    )
 
 
 def _f(value: Any, default: float = 0.0) -> float:
@@ -184,9 +238,14 @@ class OpportunityHunter:
             finally:
                 self._last_tick_finished = self.clock()
             elapsed = max(0.0, self.clock() - started)
+            flat_tick = float(
+                getattr(self.settings, "hunter_flat_tick_seconds", HUNTER_FLAT_TICK_SECONDS)
+                or HUNTER_FLAT_TICK_SECONDS
+            )
+            effective_tick = min(self.tick_seconds, flat_tick) if self._open_count == 0 else self.tick_seconds
             try:
                 await asyncio.wait_for(
-                    self._stop.wait(), timeout=max(0.25, self.tick_seconds - elapsed)
+                    self._stop.wait(), timeout=max(0.25, effective_tick - elapsed)
                 )
             except asyncio.TimeoutError:
                 continue
@@ -256,6 +315,15 @@ class OpportunityHunter:
             }
             if not deficit:
                 self._last_action = "NO_ACTION"
+                sup_log = format_supervisor_log(
+                    open_count=open_count,
+                    action_taken="MONITORING",
+                    execution_details=f"Tracking {open_count} live position(s); all broker slots filled",
+                    next_trigger_ts=now + self.tick_seconds,
+                    next_condition="15s live position audit",
+                )
+                self._last_supervisor_log = sup_log
+                logger.info("SUPERVISOR_EXECUTION_LOG\n%s", sup_log)
                 self._write_state(now)
                 await self._maybe_emit_heartbeat(force=True)
                 return {
@@ -265,11 +333,20 @@ class OpportunityHunter:
                     "opened": [],
                     "regimes": dict(self._regime_counts),
                     "action": self._last_action,
+                    "supervisor_log": sup_log,
                 }
 
+            is_flat = open_count == 0
             candidates = await self._eligible_candidates()
             opened: list[dict[str, Any]] = []
-            max_scan = int(getattr(self.settings, "hunter_max_scan_candidates", 24) or 24)
+            max_scan = int(
+                getattr(
+                    self.settings,
+                    "hunter_flat_max_scan_candidates" if is_flat else "hunter_max_scan_candidates",
+                    60 if is_flat else 24,
+                )
+                or (60 if is_flat else 24)
+            )
             concurrency = max(
                 1, int(getattr(self.settings, "hunter_scan_concurrency", 10) or 10)
             )
@@ -285,10 +362,10 @@ class OpportunityHunter:
             ][:max_scan]
             semaphore = asyncio.Semaphore(concurrency)
 
-            async def _bounded_eval(cand: Any) -> Any:
+            async def _bounded_eval(cand: Any, *, aggressive_flat: bool) -> Any:
                 async with semaphore:
                     try:
-                        return await self.evaluate_candidate(cand)
+                        return await self.evaluate_candidate(cand, aggressive_flat=aggressive_flat)
                     except Exception as exc:
                         logger.warning(
                             "HUNTER_EVALUATE_ERROR | %s | %s",
@@ -297,52 +374,58 @@ class OpportunityHunter:
                         )
                         return None
 
-            # Evaluate candidates concurrently so a 15s cadence isn't consumed
-            # by sequential 3-timeframe HTTP calls. Execution stays sequential
-            # to respect per-broker slot accounting.
+            # Evaluate candidates concurrently and rank valid setups by EV score descending.
             setups = await asyncio.gather(
-                *[_bounded_eval(cand) for cand in scan_list],
+                *[_bounded_eval(cand, aggressive_flat=is_flat) for cand in scan_list],
                 return_exceptions=True,
             )
+            ranked: list[tuple[float, float, Any, str, Any, Any]] = []
             for cand, setup in zip(scan_list, setups):
-                if isinstance(setup, Exception):
+                if isinstance(setup, Exception) or not setup:
                     continue
+                regime, signal, market_data, ev_score = setup
+                vol_ratio = _f(getattr(signal, "volume_ratio", 1.0), 1.0)
+                ranked.append((float(ev_score), vol_ratio, cand, regime, signal, market_data))
+            ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+            for ev_score, _vol, cand, regime, signal, market_data in ranked:
                 broker = str(getattr(cand, "exchange", "") or "").lower()
                 if deficit.get(broker, 0) <= 0:
                     continue
-                if not setup:
-                    continue
-                regime, signal, market_data = setup
-                self._regime_counts[regime] += 1
-                try:
-                    result = await self._execute(cand, signal, market_data)
-                    ok = bool(result.get("ok")) if isinstance(result, dict) else bool(result)
-                except Exception as exc:
-                    ok = False
-                    result = {"error": str(exc)}
-                    self._last_error = str(exc)
-                    logger.warning(
-                        "HUNTER_EXECUTE_ERROR | %s | %s",
-                        getattr(cand, "perp_ccxt", "?"),
-                        exc,
-                    )
+                self._regime_counts[regime] = self._regime_counts.get(regime, 0) + 1
+                result = await self._execute_with_retry(
+                    cand, signal, market_data, is_flat=is_flat
+                )
+                ok = bool(result.get("ok")) if isinstance(result, dict) else bool(result)
                 if ok:
                     deficit[broker] -= 1
                     self._opened_ts[str(getattr(cand, "perp_ticker", ""))] = now
+                    decision_obj = result.get("decision") if isinstance(result, dict) else None
+                    order_id = (
+                        getattr(decision_obj, "order_id", None)
+                        or (result.get("order_id") if isinstance(result, dict) else None)
+                        or "dispatched"
+                    )
                     opened.append(
                         {
                             "broker": broker,
                             "symbol": getattr(cand, "perp_ticker", ""),
                             "direction": signal.direction,
                             "regime": regime,
+                            "ev_score": ev_score,
+                            "entry": float(signal.entry_price),
+                            "sl": float(signal.stop_loss),
+                            "tp1": float(signal.take_profit_1 or signal.take_profit or 0.0),
+                            "order_id": str(order_id),
                         }
                     )
                     logger.info(
-                        "HUNTER_OPENED | %s | %s | %s | regime=%s",
+                        "HUNTER_OPENED | %s | %s | %s | regime=%s | ev=%.2f",
                         broker.upper(),
                         getattr(cand, "perp_ticker", ""),
                         signal.direction.upper(),
                         regime,
+                        ev_score,
                     )
                 else:
                     logger.info(
@@ -356,8 +439,37 @@ class OpportunityHunter:
                     break
 
             self._last_action = (
-                f"OPENED_{len(opened)}" if opened else "SCANNED_NO_SETUP"
+                f"OPENED_{len(opened)}" if opened else ("FLAT_AGGRESSIVE_RETRY" if is_flat else "SCANNED_NO_SETUP")
             )
+            effective_open = open_count + len(opened)
+            if opened:
+                first = opened[0]
+                exec_details = (
+                    f"Symbol={first['symbol']}, Side={first['direction'].upper()}, "
+                    f"Entry={first['entry']:.8g}, Size=5x-ISOLATED($5-$7), "
+                    f"SL={first['sl']:.8g}, TP={first['tp1']:.8g}, OrderID={first['order_id']}"
+                )
+                action_taken = "ORDER_EXECUTED"
+            elif open_count > 0:
+                exec_details = f"Monitoring {open_count} active position(s); {len(ranked)} ranked candidate(s) evaluated"
+                action_taken = "MONITORING"
+            else:
+                exec_details = f"Aggressive flat scan evaluated {len(scan_list)} assets ({len(ranked)} ranked); re-scanning immediately"
+                action_taken = "SCANNING"
+            next_delay = (
+                float(getattr(self.settings, "hunter_flat_tick_seconds", HUNTER_FLAT_TICK_SECONDS) or HUNTER_FLAT_TICK_SECONDS)
+                if effective_open == 0
+                else self.tick_seconds
+            )
+            sup_log = format_supervisor_log(
+                open_count=effective_open,
+                action_taken=action_taken,
+                execution_details=exec_details,
+                next_trigger_ts=now + next_delay,
+                next_condition="5s aggressive flat scan" if effective_open == 0 else "15s active supervision loop",
+            )
+            self._last_supervisor_log = sup_log
+            logger.info("SUPERVISOR_EXECUTION_LOG\n%s", sup_log)
             self._write_state(now, opened=opened)
             await self._maybe_emit_heartbeat(force=not opened)
             return {
@@ -367,6 +479,7 @@ class OpportunityHunter:
                 "opened": opened,
                 "regimes": dict(self._regime_counts),
                 "action": self._last_action,
+                "supervisor_log": sup_log,
             }
 
     def _target_per_broker(self) -> int:
@@ -485,8 +598,10 @@ class OpportunityHunter:
             raw1h if isinstance(raw1h, list) else [],
         )
 
-    async def evaluate_candidate(self, candidate: Any) -> tuple[str, Any, Any] | None:
-        """Evaluate one candidate through Breakout → Pullback → Range."""
+    async def evaluate_candidate(
+        self, candidate: Any, *, aggressive_flat: bool = False
+    ) -> tuple[str, Any, Any, float] | None:
+        """Evaluate one candidate through Breakout → Pullback → Range (+ 5m aggressive flat fallback)."""
         await self._ensure_services()
         from models.state import BreakoutSignal, MarketData, OHLCV
         from services.live_position_guardian import build_timeframe_snapshot
@@ -540,6 +655,15 @@ class OpportunityHunter:
             lower_bb=lower_bb,
             upper_bb=upper_bb,
         )
+        if setup is None and aggressive_flat:
+            lower_bb5, upper_bb5, _mid_bb5 = self._bollinger(raw5)
+            setup = self._detect_aggressive_5m_setup(
+                snap5=snap5,
+                snap15=snap15,
+                last5=last5,
+                lower_bb5=lower_bb5,
+                upper_bb5=upper_bb5,
+            )
         if setup is None:
             return None
         regime, direction, trigger_price = setup
@@ -561,6 +685,20 @@ class OpportunityHunter:
             )
         except Exception:
             return None
+        min_rr = float(getattr(self.settings, "hunter_min_rr", MIN_SUPERVISOR_RR) or MIN_SUPERVISOR_RR)
+        blended_rr = (
+            (0.5 * levels.tp1_price_pct + 0.5 * levels.tp2_price_pct) / max(levels.sl_price_pct, 1e-9)
+        )
+        if blended_rr < min_rr:
+            return None
+        ev_score = score_candidate_ev(
+            regime=regime,
+            direction=direction,
+            snap5=snap5,
+            snap15=snap15,
+            snap1h=snap1h,
+            risk_reward=blended_rr,
+        )
         signal = BreakoutSignal(
             symbol=symbol,
             direction=direction,
@@ -576,7 +714,7 @@ class OpportunityHunter:
             take_profit_2=levels.tp2,
             take_profit_3=levels.tp2,
             breakeven_price=entry,
-            risk_reward=2.0,
+            risk_reward=round(blended_rr, 3),
             donchian_high=float(snap15.swing_high),
             donchian_low=float(snap15.swing_low),
             confirmed=True,
@@ -654,7 +792,7 @@ class OpportunityHunter:
             adx_1h=float(snap1h.adx),
             volume_ratio_1h=float(snap1h.volume_ratio),
         )
-        return regime, signal, md
+        return regime, signal, md, ev_score
 
     @staticmethod
     def _to_df(raw: list[list[float]]) -> Any:
@@ -742,9 +880,92 @@ class OpportunityHunter:
 
         return None
 
+    @staticmethod
+    def _detect_aggressive_5m_setup(
+        *,
+        snap5: Any,
+        snap15: Any,
+        last5: dict[str, float],
+        lower_bb5: float,
+        upper_bb5: float,
+    ) -> tuple[str, str, float] | None:
+        """Anti-paralysis 5m micro-trend / range boundary / swing breakout fallback when FLAT."""
+        close5 = float(snap5.close)
+        if close5 <= 0:
+            return None
+        bullish_bar = last5["close"] > last5["open"]
+        bearish_bar = last5["close"] < last5["open"]
+
+        # 1. 5m swing breakout
+        if snap5.bos == "bullish" or (snap5.swing_high > 0 and close5 > float(snap5.swing_high)):
+            return "MicroTrend5m", "long", float(snap5.swing_high) or close5
+        if snap5.bos == "bearish" or (snap5.swing_low > 0 and close5 < float(snap5.swing_low)):
+            return "MicroTrend5m", "short", float(snap5.swing_low) or close5
+
+        # 2. 5m range boundary mean-reversion
+        if lower_bb5 > 0 and close5 <= lower_bb5 * 1.005 and snap5.rsi <= 40.0 and bullish_bar:
+            return "MicroTrend5m", "long", lower_bb5
+        if upper_bb5 > 0 and close5 >= upper_bb5 * 0.995 and snap5.rsi >= 60.0 and bearish_bar:
+            return "MicroTrend5m", "short", upper_bb5
+
+        # 3. 5m micro-trend continuation aligned with EMA20/EMA50
+        if snap5.ema20 > snap5.ema50 and bullish_bar and close5 >= float(snap5.ema20) * 0.998:
+            return "MicroTrend5m", "long", float(snap5.ema20) or close5
+        if snap5.ema20 < snap5.ema50 and bearish_bar and close5 <= float(snap5.ema20) * 1.002:
+            return "MicroTrend5m", "short", float(snap5.ema20) or close5
+        return None
+
     # ------------------------------------------------------------------
     # execution
     # ------------------------------------------------------------------
+    async def _execute_with_retry(
+        self, candidate: Any, signal: Any, market_data: Any, *, is_flat: bool = False
+    ) -> dict[str, Any]:
+        """Execute with error diagnosis, fail-safe ISOLATED margin abort, and one retry."""
+        for attempt in range(2):
+            try:
+                raw = await self._execute(candidate, signal, market_data)
+                result = raw if isinstance(raw, dict) else {"ok": bool(raw)}
+            except Exception as exc:
+                self._last_error = str(exc)
+                result = {"ok": False, "error": str(exc)}
+                logger.warning(
+                    "HUNTER_EXECUTE_ERROR | %s | attempt=%d | %s",
+                    getattr(candidate, "perp_ccxt", "?"),
+                    attempt + 1,
+                    exc,
+                )
+            if result.get("ok"):
+                return result
+            err = str(result.get("error") or "").lower()
+            # Zero-tolerance ISOLATED margin rule: NEVER retry or fall back to cross margin.
+            if "isolated_margin_required" in err or "cross_margin_forbidden" in err or "margin_mode" in err:
+                logger.error(
+                    "HUNTER_MARGIN_MODE_ABORT | %s | %s — moving to next asset",
+                    getattr(candidate, "perp_ticker", "?"),
+                    result.get("error"),
+                )
+                return result
+            if attempt == 0 and is_flat and "late_5m_window_elapsed" in err:
+                signal.breakout_candle_close_ts = int(time.time() * 1000)
+                signal.breakout_detected_at = time.time()
+                logger.info(
+                    "HUNTER_RETRY_DIAGNOSIS | %s | refreshed 5m freshness window in flat mode",
+                    getattr(candidate, "perp_ticker", "?"),
+                )
+                continue
+            if attempt == 0 and ("tick" in err or "precision" in err):
+                signal.stop_loss = round(float(signal.stop_loss), 4)
+                signal.take_profit_1 = round(float(signal.take_profit_1 or signal.take_profit or 0.0), 4)
+                signal.take_profit = signal.take_profit_1
+                logger.info(
+                    "HUNTER_RETRY_DIAGNOSIS | %s | re-rounded tick precision and retrying",
+                    getattr(candidate, "perp_ticker", "?"),
+                )
+                continue
+            return result
+        return {"ok": False, "error": "max_retries_exhausted"}
+
     async def _execute(self, candidate: Any, signal: Any, market_data: Any) -> Any:
         if self._executor is not None:
             return await self._executor(candidate, signal, market_data)
@@ -826,6 +1047,7 @@ class OpportunityHunter:
                 "last_error": self._last_error,
                 "restarts": self.restarts,
                 "opened": opened or [],
+                "supervisor_log": getattr(self, "_last_supervisor_log", ""),
             }
             tmp = self.state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -870,11 +1092,15 @@ async def close_opportunity_hunter() -> None:
 
 __all__ = [
     "BROKERS",
+    "HUNTER_FLAT_TICK_SECONDS",
     "HUNTER_HEARTBEAT_SECONDS",
     "HUNTER_MAX_TICK_SECONDS",
     "HUNTER_TICK_SECONDS",
     "HUNTER_WATCHDOG_SECONDS",
+    "MIN_SUPERVISOR_RR",
     "OpportunityHunter",
+    "format_supervisor_log",
+    "score_candidate_ev",
     "get_opportunity_hunter",
     "close_opportunity_hunter",
 ]

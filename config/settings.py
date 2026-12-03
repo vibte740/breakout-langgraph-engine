@@ -238,6 +238,9 @@ class Settings(BaseSettings):
     hunter_heartbeat_seconds: float = Field(default=60.0, description="SUBAGENT_HEARTBEAT log interval")
     hunter_universe_ttl_seconds: float = Field(default=60.0, description="Candidate universe cache TTL for the hunter")
     hunter_max_scan_candidates: int = Field(default=24, description="Max candidates evaluated per 15s hunter tick")
+    hunter_flat_tick_seconds: float = Field(default=5.0, description="Fast aggressive scan tick interval while flat (0 open positions)")
+    hunter_flat_max_scan_candidates: int = Field(default=60, description="Expanded scan breadth while flat (0 open positions)")
+    hunter_min_rr: float = Field(default=1.5, description="Minimum blended risk:reward ratio for autonomous supervisor execution")
     hunter_scan_concurrency: int = Field(default=10, description="Concurrent candidate evaluations per hunter tick")
     hunter_symbol_cooldown_seconds: float = Field(default=600.0, description="Do not re-enter the same hunter symbol within this window")
     target_positions_per_broker: int = Field(default=2, description="Hunter target open positions per broker")
@@ -348,6 +351,8 @@ class Settings(BaseSettings):
             )
         if self.min_position_notional_usd > self.max_position_notional_usd:
             self.min_position_notional_usd = self.max_position_notional_usd
+        # Zero-tolerance ISOLATED margin only — never allow cross margin.
+        self.margin_mode = "isolated"
         # Hard-cap base and dynamic SL ROI at 7.5% (0.075) regardless of env overrides.
         self.sl_roi_pct = min(HARD_MAX_SL_ROI, max(0.01, float(self.sl_roi_pct)))
         self.max_dynamic_sl_roi = min(

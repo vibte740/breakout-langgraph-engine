@@ -913,6 +913,18 @@ class ReceiverGateway:
             "reason": reason,
             "sl_roi_pct": sl_roi_pct,
         }
+        if str(action).upper() == "CLOSE":
+            # Per-position proof-of-intent: prevents stale loops / accidental
+            # flatten-all scripts from batch-closing unrelated positions.
+            payload.update(
+                {
+                    "confirm_close": (
+                        f"CLOSE:{position.broker}:{position.symbol}:{position.side}"
+                    ),
+                    "expected_entry_price": float(position.entry_price or 0.0),
+                    "close_reason": reason,
+                }
+            )
         return await self._post("/internal/guardian/apply", payload)
 
     async def publish_state(self, state: dict[str, Any]) -> None:
