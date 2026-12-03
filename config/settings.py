@@ -7,6 +7,10 @@ import os
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Hard execution ceiling: automated signals may never request more than 5x,
+# regardless of env overrides or inherited/legacy payload values.
+HARD_MAX_LEVERAGE = 5
+
 
 def _resolve_env_files() -> tuple[Path, ...]:
     """Resolve readable env files in priority order (later overrides earlier)."""
@@ -71,7 +75,7 @@ class Settings(BaseSettings):
 
     # Broker-specific position sizing
     binance_balance_pct: float = Field(default=0.20, description="Fraction of Binance account balance used as initial margin per trade (20%)")
-    binance_leverage: int = Field(default=8, description="Isolated leverage for Binance perpetual scalps")
+    binance_leverage: int = Field(default=5, description="Isolated leverage for Binance perpetual scalps (hard capped at 5x)")
 
     # Risk Parameters (1m trigger / 5m-15m structure)
     risk_per_trade_pct: float = Field(default=1.0, description="Risk per trade as % of equity")
@@ -113,13 +117,21 @@ class Settings(BaseSettings):
     impulse_window_seconds: float = Field(default=30.0, description="Max seconds after the 5m close to enter the impulse")
     max_entry_chase_atr_mult: float = Field(default=0.25, description="Max ATR(5m) chase from the 5m breakout candle close")
     enable_macd_fallback: bool = Field(default=False, description="Allow MACD fallback signals (still must pass the closed-candle impulse gate)")
-    # Position Sizing: 50% balance margin, 8x isolated leverage, no hard caps
-    max_position_notional_usd: float = Field(default=0.0, description="Hard cap per-position notional in USD (0 = disabled, balance_pct sizing is authoritative)")
-    min_position_notional_usd: float = Field(default=75.0, description="Minimum per-position notional in USD (15 USDT margin at 5x)")
-    min_position_margin_usdt: float = Field(default=15.0, description="Minimum initial margin per position in USDT")
-    max_position_margin_usdt: float = Field(default=0.0, description="Maximum initial margin per position in USDT (0 = disabled, 90% balance cap applies)")
+    # Position Sizing: uniform $10-$15 margin ($50-$75 notional) at 5x isolated.
+    # Balance-pct sizing is bounded by these hard limits so a winner and a loser
+    # always carry the same dollar weight.
+    max_position_notional_usd: float = Field(default=75.0, description="Hard cap per-position notional in USD ($75 at 5x = $15 margin)")
+    min_position_notional_usd: float = Field(default=50.0, description="Minimum per-position notional in USD ($50 at 5x = $10 margin)")
+    min_position_margin_usdt: float = Field(default=10.0, description="Minimum initial margin per position in USDT")
+    max_position_margin_usdt: float = Field(default=15.0, description="Maximum initial margin per position in USDT")
     min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
-    blocked_symbols: str = Field(default="LIGHTUSDT,BARDUSDT,HANAUSDT,AGTUSDT,AKEUSDT", description="Comma-separated perpetual tickers blocked from entries")
+    blocked_symbols: str = Field(
+        default=(
+            "LIGHTUSDT,BARDUSDT,HANAUSDT,AGTUSDT,AKEUSDT,"
+            "PIEVERSEUSDT,INITUSDT,XAUUSDT,XAUTUSDT,BLURUSDT"
+        ),
+        description="Comma-separated perpetual tickers blocked from entries (low-cap / thin liquidity)",
+    )
 
     # Fresh 1m breakout pulse gate (no late entries)
     stale_pulse_max_age_seconds: int = Field(default=55, description="Max age of breakout pulse before entry is stale")
@@ -134,13 +146,13 @@ class Settings(BaseSettings):
     post_profit_floor_cooldown_seconds: int = Field(default=900, description="Per-symbol cooldown after a profit-floor close (15 min)")
     profit_floor_db: str = Field(default="", description="SQLite path for persistent peak-PnL state (defaults next to checkpoint DB)")
     profit_floor_check_seconds: float = Field(default=1.0, description="Fast profit-floor monitor tick interval (seconds)")
-    post_sl_cooldown_seconds: int = Field(default=900, description="Per-symbol cooldown after an exchange SL/close (15 min)")
+    post_sl_cooldown_seconds: int = Field(default=43200, description="Per-symbol cooldown after an exchange SL/close (12 hours)")
     protect_missing_tp_sl: bool = Field(default=True, description="Attach missing exchange-side TP/SL legs to live positions")
     cross_broker_symbol_lock_enabled: bool = Field(default=True, description="Never hold the same symbol on two brokers at once")
 
     # Negative-PnL volatility standby (leave losers to the exchange SL)
     enforce_negative_pnl_standby: bool = Field(default=True, description="Block new entries on negative-PnL / stopped-out symbols")
-    negative_pnl_standby_seconds: int = Field(default=3600, description="Per-symbol standby lockout after negative PnL/SL (1 hour)")
+    negative_pnl_standby_seconds: int = Field(default=43200, description="Per-symbol standby lockout after negative PnL/SL (12 hours)")
     negative_pnl_standby_min_usdt: float = Field(default=1.0, description="Only arm negative-PnL standby after this unrealized loss (USDT); ignores entry spread")
     position_close_grace_seconds: int = Field(default=90, description="Grace after entry before the engine may market-close on a stale 5m SL/TP3 reading")
     symbol_standby_db: str = Field(default="", description="SQLite path for persistent symbol standby (defaults next to trade.db)")
@@ -153,10 +165,10 @@ class Settings(BaseSettings):
     live_discovery_max_depth_checks: int = Field(default=20, description="Max orderbook depth checks per discovery refresh")
     live_discovery_max_candidates: int = Field(default=120, description="Cap on live-discovered candidates per refresh")
 
-    # 50% balance margin cap + 8x isolated leverage guard
-    target_leverage: int = Field(default=8, description="Target isolated leverage for perpetual scalps")
+    # 5x isolated leverage guard + uniform margin envelope
+    target_leverage: int = Field(default=5, description="Target isolated leverage for perpetual scalps (hard capped at 5x)")
     max_total_margin_pct: float = Field(default=0.50, description="Max total used margin as fraction of account balance")
-    max_sl_distance_pct: float = Field(default=0.045, description="Max SL distance from entry for 8x safety (4.5%)")
+    max_sl_distance_pct: float = Field(default=0.045, description="Max SL distance from entry for 5x safety (4.5%)")
 
     # Scanner Configuration
     scan_interval_minutes: int = Field(default=60, description="Hourly trending scan interval")
@@ -169,12 +181,19 @@ class Settings(BaseSettings):
     ai_gatekeeper_max_concurrency: int = Field(default=3, description="Max concurrent AI gatekeeper calls")
     webhook_cooldown_seconds: int = Field(default=900, description="Per-symbol cooldown between webhook dispatches (any direction)")
     use_closed_candles: bool = Field(default=True, description="Evaluate only fully closed candles (excludes forming candle)")
-    default_leverage: int = Field(default=8, description="Default perpetual leverage (8x isolated target)")
+    default_leverage: int = Field(default=5, description="Default perpetual leverage (5x isolated, hard capped)")
     margin_mode: str = Field(default="isolated", description="Perpetual margin mode (isolated/cross)")
     top_trending_limit: int = Field(default=20, description="Number of trending coins to monitor")
-    min_24h_volume_usd: float = Field(default=5_000_000, description="Minimum 24h volume in USD")
+    min_24h_volume_usd: float = Field(default=50_000_000, description="Minimum 24h quote volume in USD ($50M)")
     min_market_cap_usd: float = Field(default=500_000_000.0, description="Minimum coin market cap in USD ($500M)")
     max_concurrent_positions: int = Field(default=15, description="Max concurrent open positions across all broker/mode slots")
+
+    # Session / funding guard: block late-NY chop and funding-window entries.
+    trading_hours_enabled: bool = Field(default=True, description="Enable the UTC trading-hours guard")
+    blocked_hours_utc: str = Field(default="19:00-23:30", description="UTC window with no new automated entries")
+    funding_guard_enabled: bool = Field(default=True, description="Block entries near 8h funding timestamps")
+    funding_hours_utc: str = Field(default="0,8,16", description="UTC funding hours (comma-separated)")
+    funding_guard_minutes: int = Field(default=5, description="No-entry buffer before/after each funding timestamp")
 
     # Timeframes: 5m closed-candle confirmation + 15m bias
     primary_timeframe: str = Field(default="5m", description="Closed-candle confirmation timeframe")
@@ -255,6 +274,18 @@ class Settings(BaseSettings):
                 if value and value != "***":
                     self.openrouter_api_key = value
                     break
+        return self
+
+    @model_validator(mode="after")
+    def clamp_execution_leverage(self) -> "Settings":
+        """Never allow automated leverage above 5x, even via env/legacy values."""
+        self.default_leverage = max(1, min(HARD_MAX_LEVERAGE, int(self.default_leverage)))
+        self.target_leverage = max(1, min(HARD_MAX_LEVERAGE, int(self.target_leverage)))
+        self.binance_leverage = max(1, min(HARD_MAX_LEVERAGE, int(self.binance_leverage)))
+        if self.max_position_margin_usdt > 0:
+            self.max_position_margin_usdt = min(
+                15.0, max(self.min_position_margin_usdt, self.max_position_margin_usdt)
+            )
         return self
 
     @field_validator("risk_per_trade_pct", "atr_multiplier_sl", "atr_multiplier_tp", "min_risk_reward")

@@ -1,7 +1,18 @@
-"""Shared eligibility and exposure guards for entries and manual exits."""
+"""Shared eligibility, sizing and session guards for automated entries.
+
+All live routes are constrained to:
+  * 5x isolated leverage (hard ceiling),
+  * uniform $10-$15 initial margin ($50-$75 notional at 5x),
+  * >$500M market cap / >= $50M 24h quote volume / <= 0.04% spread,
+  * no new entries during the 19:00-23:30 UTC late-NY chop window,
+  * no new entries within +/-5 minutes of the 00:00 / 08:00 / 16:00 UTC funding stamps.
+"""
 from __future__ import annotations
 
-from typing import Any, Iterable
+from datetime import datetime, timezone
+from typing import Iterable
+
+HARD_MAX_LEVERAGE = 5
 
 DEFAULT_BLOCKED_SYMBOLS = {
     "LIGHTUSDT",
@@ -9,14 +20,25 @@ DEFAULT_BLOCKED_SYMBOLS = {
     "HANAUSDT",
     "AGTUSDT",
     "AKEUSDT",
+    # Low-cap / thin-liquidity names from the live audit.
+    "PIEVERSEUSDT",
+    "INITUSDT",
+    "XAUUSDT",
+    "XAUTUSDT",
+    "BLURUSDT",
 }
 MIN_MARKET_CAP_USD = 500_000_000.0
+MIN_24H_VOLUME_USD = 50_000_000.0
 MAX_SPREAD_PCT = 0.0004
-MIN_MARGIN_USDT = 15.0
-# MAX_MARGIN_USDT = 50.0  # REMOVED: no hard cap, 50% balance sizing with 90% max_total_margin_pct guard
-# MAX_NOTIONAL_USDT = 250.0  # REMOVED: no hard cap, 50% balance * 8x leverage sizing
-MIN_NOTIONAL_USDT = 75.0
+MIN_MARGIN_USDT = 10.0
+MAX_MARGIN_USDT = 15.0
+MIN_NOTIONAL_USDT = 50.0
+MAX_NOTIONAL_USDT = 75.0
 MANUAL_CLOSE_MIN_NET_PNL = 0.80
+
+DEFAULT_BLOCKED_HOURS_UTC = "19:00-23:30"
+DEFAULT_FUNDING_HOURS_UTC = "0,8,16"
+DEFAULT_FUNDING_GUARD_MINUTES = 5
 
 
 def normalize_ticker(symbol: str) -> str:
@@ -25,8 +47,11 @@ def normalize_ticker(symbol: str) -> str:
         .strip()
         .upper()
         .replace("/USDT:USDT", "USDT")
+        .replace("-USDT-SWAP", "USDT")
+        .replace("-USDT", "USDT")
         .replace("/", "")
         .replace("-", "")
+        .replace(":USDT", "")
     )
 
 
@@ -35,11 +60,13 @@ def is_symbol_eligible(
     market_cap_usd: float | None,
     spread_pct: float | None = None,
     *,
+    volume_24h_usd: float | None = None,
     blocked: Iterable[str] | None = None,
     min_market_cap_usd: float = MIN_MARKET_CAP_USD,
+    min_volume_24h_usd: float = MIN_24H_VOLUME_USD,
     max_spread_pct: float = MAX_SPREAD_PCT,
 ) -> tuple[bool, str]:
-    """Return ``(ok, reason)`` for the >$500M / spread / blocklist gate."""
+    """Return ``(ok, reason)`` for the liquidity / blocklist gate."""
     ticker = normalize_ticker(symbol)
     blocked_set = {
         normalize_ticker(s) for s in (blocked or DEFAULT_BLOCKED_SYMBOLS)
@@ -52,6 +79,13 @@ def is_symbol_eligible(
         mc = 0.0
     if mc <= float(min_market_cap_usd):
         return False, "market_cap_below_500m"
+    if volume_24h_usd is not None:
+        try:
+            vol = float(volume_24h_usd or 0.0)
+        except (TypeError, ValueError):
+            vol = 0.0
+        if vol < float(min_volume_24h_usd):
+            return False, "24h_volume_below_50m"
     if spread_pct is not None:
         try:
             if float(spread_pct) > float(max_spread_pct):
@@ -61,26 +95,149 @@ def is_symbol_eligible(
     return True, "ok"
 
 
+def clamp_leverage(leverage: float | int | None) -> int:
+    """Clamp any requested leverage into the hard 1x-5x execution band."""
+    try:
+        lev = int(float(leverage or HARD_MAX_LEVERAGE))
+    except (TypeError, ValueError):
+        lev = HARD_MAX_LEVERAGE
+    return max(1, min(HARD_MAX_LEVERAGE, lev))
+
+
 def clamp_trade_margin(
     margin_usdt: float,
     *,
     min_margin_usdt: float = MIN_MARGIN_USDT,
-    # max_margin_usdt removed: 50% balance sizing with 90% max_total_margin_pct guard handles cap
+    max_margin_usdt: float = MAX_MARGIN_USDT,
 ) -> float:
-    """Clamp initial margin floor at $15 (caller verifies free balance and 90% cap)."""
-    return max(float(margin_usdt), float(min_margin_usdt))
+    """Clamp initial margin into the uniform ``$10-$15`` envelope."""
+    floor = max(0.0, float(min_margin_usdt))
+    ceiling = max(floor, float(max_margin_usdt))
+    return max(floor, min(ceiling, float(margin_usdt)))
 
 
 def clamp_trade_notional(
     notional_usdt: float,
     *,
     min_notional_usdt: float = MIN_NOTIONAL_USDT,
-    # max_notional_usdt removed: 50% balance * 8x leverage sizing handles cap
+    max_notional_usdt: float = MAX_NOTIONAL_USDT,
 ) -> float:
-    notional = float(notional_usdt)
-    if notional < min_notional_usdt:
-        raise ValueError("notional_below_minimum")
-    return notional
+    """Clamp notional into the uniform ``$50-$75`` envelope."""
+    floor = max(0.0, float(min_notional_usdt))
+    ceiling = max(floor, float(max_notional_usdt))
+    return max(floor, min(ceiling, float(notional_usdt)))
+
+
+def _minutes_since_midnight(value: datetime) -> int:
+    return int(value.hour) * 60 + int(value.minute)
+
+
+def parse_utc_hour_range(spec: str) -> tuple[int, int] | None:
+    """Parse ``"19:00-23:30"`` into inclusive-start / exclusive-end minutes.
+
+    Returns ``None`` for empty/invalid specs (guard disabled). Windows that
+    wrap past midnight (e.g. ``"23:00-02:00"``) are supported.
+    """
+    raw = str(spec or "").strip()
+    if not raw or "-" not in raw:
+        return None
+    start_raw, end_raw = raw.split("-", 1)
+
+    def _parse(token: str) -> int | None:
+        parts = token.strip().split(":")
+        if len(parts) != 2:
+            return None
+        try:
+            hour = int(parts[0])
+            minute = int(parts[1])
+        except ValueError:
+            return None
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        return hour * 60 + minute
+
+    start = _parse(start_raw)
+    end = _parse(end_raw)
+    if start is None or end is None or start == end:
+        return None
+    return start, end
+
+
+def is_blocked_hour(
+    now: datetime | None = None,
+    spec: str = DEFAULT_BLOCKED_HOURS_UTC,
+) -> bool:
+    """True when ``now`` falls inside the configured no-entry UTC window."""
+    window = parse_utc_hour_range(spec)
+    if window is None:
+        return False
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    current = current.astimezone(timezone.utc)
+    minute = _minutes_since_midnight(current)
+    start, end = window
+    if start < end:
+        return start <= minute < end
+    return minute >= start or minute < end
+
+
+def parse_funding_hours(spec: str = DEFAULT_FUNDING_HOURS_UTC) -> tuple[int, ...]:
+    hours: list[int] = []
+    for token in str(spec or "").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            hour = int(token)
+        except ValueError:
+            continue
+        if 0 <= hour <= 23:
+            hours.append(hour)
+    return tuple(sorted(set(hours)))
+
+
+def is_funding_window(
+    now: datetime | None = None,
+    *,
+    hours: str = DEFAULT_FUNDING_HOURS_UTC,
+    minutes: int = DEFAULT_FUNDING_GUARD_MINUTES,
+) -> bool:
+    """True within +/- ``minutes`` of any configured 8h funding stamp."""
+    buffer_min = max(0, int(minutes))
+    if buffer_min <= 0:
+        return False
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    current = current.astimezone(timezone.utc)
+    minute = _minutes_since_midnight(current)
+    for hour in parse_funding_hours(hours):
+        centre = hour * 60
+        distance = min(abs(minute - centre), 1440 - abs(minute - centre))
+        if distance <= buffer_min:
+            return True
+    return False
+
+
+def entry_time_allowed(
+    now: datetime | None = None,
+    *,
+    blocked_hours: str = DEFAULT_BLOCKED_HOURS_UTC,
+    funding_hours: str = DEFAULT_FUNDING_HOURS_UTC,
+    funding_minutes: int = DEFAULT_FUNDING_GUARD_MINUTES,
+    trading_hours_enabled: bool = True,
+    funding_guard_enabled: bool = True,
+) -> tuple[bool, str]:
+    """Return ``(allowed, reason)`` for the UTC session / funding guard."""
+    current = now or datetime.now(timezone.utc)
+    if trading_hours_enabled and is_blocked_hour(current, blocked_hours):
+        return False, "blocked_hours_utc"
+    if funding_guard_enabled and is_funding_window(
+        current, hours=funding_hours, minutes=funding_minutes
+    ):
+        return False, "funding_window"
+    return True, "ok"
 
 
 def manual_close_allowed(

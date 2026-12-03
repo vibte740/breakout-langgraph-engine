@@ -16,6 +16,13 @@ from tenacity import (
 )
 
 from config.settings import get_settings
+from services.risk_guards import (
+    HARD_MAX_LEVERAGE,
+    MAX_MARGIN_USDT,
+    MAX_NOTIONAL_USDT,
+    MIN_MARGIN_USDT,
+    MIN_NOTIONAL_USDT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,10 +114,19 @@ class WebhookService:
 
         if broker == "binance":
             balance_pct = float(getattr(self.settings, "binance_balance_pct", 0.20) or 0.20)
-            leverage = int(getattr(self.settings, "binance_leverage", 8) or 8)
         else:
             balance_pct = float(getattr(self.settings, "position_balance_pct", 0.50) or 0.50)
-            leverage = int(getattr(self.settings, "target_leverage", 8) or 8)
+
+        # Hard execution policy: automated signals are always 5x isolated with
+        # a uniform $10-$15 margin ($50-$75 notional). Never inherit an 8x/10x
+        # value from env or an upstream payload.
+        leverage = HARD_MAX_LEVERAGE
+        margin_usdt = float(
+            getattr(self.settings, "max_position_margin_usdt", MAX_MARGIN_USDT)
+            or MAX_MARGIN_USDT
+        )
+        margin_usdt = max(MIN_MARGIN_USDT, min(MAX_MARGIN_USDT, margin_usdt))
+        max_notional = max(MIN_NOTIONAL_USDT, min(MAX_NOTIONAL_USDT, margin_usdt * leverage))
 
         # Inject the shared webhook secret into the JSON body — the execution
         # receiver validates payload["secret"] (not just the HMAC header).
@@ -122,6 +138,10 @@ class WebhookService:
                 "size_mode": "balance_pct",
                 "balance_pct": balance_pct,
                 "leverage": leverage,
+                "margin_usdt": margin_usdt,
+                "min_margin_usdt": MIN_MARGIN_USDT,
+                "max_margin_usdt": MAX_MARGIN_USDT,
+                "max_notional_usdt": max_notional,
                 "margin_mode": "isolated",
                 "market_type": "PERPETUAL",
             }

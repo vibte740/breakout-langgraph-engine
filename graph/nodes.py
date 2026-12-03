@@ -3,7 +3,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
@@ -26,6 +26,7 @@ from models.state import (
 from services.market_service import MarketService, get_market_service
 from services.roi_levels import compute_roi_levels, validate_roi_levels
 from services.strategy_service import StrategyService, create_strategy_service
+from services.risk_guards import entry_time_allowed
 from services.webhook_service import WebhookService, get_webhook_service
 
 logger = logging.getLogger(__name__)
@@ -159,7 +160,18 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
     market_data_dict = state["market_data"]
     
     strategy_service = create_strategy_service(settings)
-    
+
+    # Session guard: no new automated entries during the 19:00-23:30 UTC
+    # late-NY chop window or within +/-5 minutes of an 8h funding stamp.
+    session_ok, session_reason = entry_time_allowed(
+        datetime.now(timezone.utc),
+        blocked_hours=getattr(settings, "blocked_hours_utc", "19:00-23:30"),
+        funding_hours=getattr(settings, "funding_hours_utc", "0,8,16"),
+        funding_minutes=int(getattr(settings, "funding_guard_minutes", 5) or 0),
+        trading_hours_enabled=bool(getattr(settings, "trading_hours_enabled", True)),
+        funding_guard_enabled=bool(getattr(settings, "funding_guard_enabled", True)),
+    )
+
     breakout_signals = {}
     errors = dict(state.get("errors", {}))
     
@@ -207,6 +219,15 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                 sym=symbol, reason=skip_reason, vol=diagnostics.get("volume_ratio", 0.0),
             )
         
+        # Session/funding guard runs before any LLM call or execution.
+        if signal and not session_ok:
+            gate_logger.bind(symbol=symbol, reason=session_reason).info(
+                "entry skip | {sym} reason={reason} session_guard",
+                sym=symbol,
+                reason=session_reason,
+            )
+            signal = None
+
         # Hard eligibility gate: >$500M market cap, spread <= 0.04%, blocklist.
         if signal:
             ticker = (
@@ -588,6 +609,17 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
     thread_id = state.get("thread_id", "")
     exchange_name = state.get("exchange", settings.exchange_id)
     now_ts = time.time()
+
+    # Execution backstop for the UTC chop / funding guard (the evaluate node
+    # already drops signals, but a persisted checkpoint could replay one).
+    session_ok, session_reason = entry_time_allowed(
+        datetime.now(timezone.utc),
+        blocked_hours=getattr(settings, "blocked_hours_utc", "19:00-23:30"),
+        funding_hours=getattr(settings, "funding_hours_utc", "0,8,16"),
+        funding_minutes=int(getattr(settings, "funding_guard_minutes", 5) or 0),
+        trading_hours_enabled=bool(getattr(settings, "trading_hours_enabled", True)),
+        funding_guard_enabled=bool(getattr(settings, "funding_guard_enabled", True)),
+    )
     
     for symbol in symbols:
         signal = breakout_signals.get(symbol)
@@ -596,6 +628,34 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         
         if not signal or not signal.confirmed:
             trade_decisions[symbol] = None
+            continue
+
+        if not session_ok:
+            gate_logger.bind(symbol=symbol, reason=session_reason).info(
+                "execution skip | {sym} reason={reason} session_guard",
+                sym=symbol,
+                reason=session_reason,
+            )
+            trade_decisions[symbol] = TradeDecision(
+                symbol=symbol,
+                direction=signal.direction,
+                entry_price=signal.entry_price,
+                stop_loss=signal.stop_loss,
+                take_profit=signal.take_profit,
+                risk_reward=signal.risk_reward,
+                position_size_pct=0.0,
+                quantity=0.0,
+                signal=signal,
+                ai_decision=ai_decision,
+                status="rejected",
+                error=session_reason,
+                thread_id=thread_id,
+                exchange=exchange_name,
+                market_type="PERPETUAL",
+                perp_ticker=symbol.replace("/USDT:USDT", "USDT").replace("/", ""),
+                leverage=int(getattr(settings, "target_leverage", 5)),
+                margin_mode=settings.margin_mode,
+            )
             continue
 
         # Deterministic ROI guard: normalize/replace any ATR or payload-derived

@@ -25,16 +25,15 @@ def _regime(mode: str, *, ema50: float = 101.0, ema200: float = 100.0, atr_pct: 
     return GridRegime(mode=mode, adx=20.0 if mode == "range" else 30.0, atr_pct=atr_pct, ema50=ema50, ema200=ema200)
 
 
-def test_notional_and_margin_floor_only():
-    # clamp_trade_notional now only enforces floor (MIN_NOTIONAL_USDT=75), no ceiling
-    assert clamp_trade_notional(18_960.0) == 18_960.0
+def test_notional_and_margin_uniform_band():
+    # Uniform automated envelope: $50-$75 notional / $10-$15 margin at 5x.
+    assert clamp_trade_notional(18_960.0) == 75.0
     assert clamp_trade_notional(75.0) == 75.0
-    with pytest.raises(ValueError):
-        clamp_trade_notional(25.0)
-    # clamp_trade_margin now only enforces floor (MIN_MARGIN_USDT=15), no ceiling
-    assert clamp_trade_margin(2.5) == 15.0
-    assert clamp_trade_margin(3_792.0) == 3_792.0
-    assert clamp_trade_margin(1.0) == 15.0
+    assert clamp_trade_notional(25.0) == 50.0
+    assert clamp_trade_notional(60.0) == 60.0
+    assert clamp_trade_margin(2.5) == 10.0
+    assert clamp_trade_margin(3_792.0) == 15.0
+    assert clamp_trade_margin(12.0) == 12.0
 
 
 def test_range_grid_uses_atr_step_no_notional_cap():
