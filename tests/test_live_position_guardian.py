@@ -105,7 +105,7 @@ def test_roi_and_price_helpers():
     assert compute_roi_pct(1.0, 1.02, "LONG", 5) == pytest.approx(10.0)
     assert price_at_roi_pct(1.0, "SHORT", -10.0, 5) == pytest.approx(1.02)
     assert price_at_roi_pct(1.0, "LONG", -10.0, 5) == pytest.approx(0.98)
-    # Adverse stops are hard-capped at 12% ROI.
+    # Adverse stops are hard-capped at 7.5% ROI.
     capped = safe_sl_price(
         entry_price=1.0,
         side="SHORT",

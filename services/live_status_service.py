@@ -157,9 +157,9 @@ def write_live_status(
     lines.append("  Strategy        : mtf_regime_momentum_15m (BIDIRECTIONAL)")
     lines.append("  Side focus      : LONG + SHORT, only with 15m & 1h EMA/VWAP alignment")
     lines.append("  Leverage        : 5x isolated")
-    lines.append("  SL              : 6.5% ROI = 1.30% price move (Guardian max 7.5%)")
-    lines.append("  TP1             : 10.0% ROI = 2.00% price move (close 50%, SL -> +0.5% ROI)")
-    lines.append("  TP2             : 16.0% ROI = 3.20% price move (close remaining 50%)")
+    lines.append("  SL              : 6.5% ROI = 1.30% price move (Hard SL Cap: 7.5% ROI MAX)")
+    lines.append("  TP1             : 9.0% ROI = 1.80% price move (close 50%, SL -> +0.5% ROI)")
+    lines.append("  TP2             : 15.0% ROI = 3.00% price move (close remaining 50%)")
     lines.append("  Margin          : uniform 5.00-7.00 USDT / 25.00-35.00 USDT notional per position")
     lines.append("  Max broker slots: 3 minimum per broker; 15 global")
     if engine_mode:

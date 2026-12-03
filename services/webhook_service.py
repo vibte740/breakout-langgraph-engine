@@ -101,8 +101,8 @@ class WebhookService:
             tp1,
             tp2,
             sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.065)),
-            tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", 0.10)),
-            tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.16)),
+            tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", 0.09)),
+            tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.15)),
         )
 
     @retry(
@@ -171,9 +171,9 @@ class WebhookService:
                 "max_notional_usdt": max_notional,
                 "margin_mode": "isolated",
                 "market_type": "PERPETUAL",
-                "sl_roi_pct": round(float(getattr(self.settings, "sl_roi_pct", 0.065)) * 100.0, 4),
-                "tp1_roi_pct": round(float(getattr(self.settings, "tp1_roi_pct", 0.10)) * 100.0, 4),
-                "tp2_roi_pct": round(float(getattr(self.settings, "tp2_roi_pct", 0.16)) * 100.0, 4),
+                "sl_roi_pct": round(min(0.075, float(getattr(self.settings, "sl_roi_pct", 0.065))) * 100.0, 4),
+                "tp1_roi_pct": round(float(getattr(self.settings, "tp1_roi_pct", 0.09)) * 100.0, 4),
+                "tp2_roi_pct": round(float(getattr(self.settings, "tp2_roi_pct", 0.15)) * 100.0, 4),
                 "tp1_close_pct": float(getattr(self.settings, "tp1_close_pct", 0.50)),
                 "tp2_close_pct": float(getattr(self.settings, "tp2_close_pct", 0.50)),
             }

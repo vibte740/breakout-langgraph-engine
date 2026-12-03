@@ -12,9 +12,12 @@ from graph.guardian_graph import (
     ACTION_ATTACH_MISSING_SL,
     ACTION_HOLD,
     ACTION_RATCHET_PROFIT,
+    ACTION_REGIME_FLIP_EXIT,
+    ACTION_RESTORE_SL,
     ACTION_WIDEN_SL,
     GuardianGraphRunner,
     MAX_DYNAMIC_SL_ROI,
+    clamp_target_sl_roi,
     create_guardian_graph,
     deterministic_ai_fallback,
 )
@@ -206,7 +209,7 @@ def test_deepseek_node_accepts_structured_json_and_caps_target():
                     "content": json.dumps(
                         {
                             "action": "WIDEN_SL_TO_10_ROI",
-                            "target_sl_roi": 0.10,
+                            "target_sl_roi": 0.15,
                             "confidence": 0.88,
                             "reasoning": "5m wick sweep; 15m trend still bearish",
                             "regime_flipped": False,
@@ -233,6 +236,8 @@ def test_deepseek_node_accepts_structured_json_and_caps_target():
     assert result["ai_used"] is True
     assert result["confidence"] == pytest.approx(0.88)
     assert "wick sweep" in result["reasoning"]
+    # Even when DeepSeek asks for 15% ROI, it is strictly clamped at 7.5% ROI MAX.
+    assert result["target_sl_roi"] == pytest.approx(0.075)
     assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-7.5)
 
 
@@ -306,3 +311,64 @@ def test_guardian_telegram_message_has_every_required_field():
         "Timestamp (UTC):",
     ):
         assert expected in text
+
+
+def test_clamp_target_sl_roi_strictly_enforces_7_5_pct_cap():
+    assert MAX_DYNAMIC_SL_ROI == 0.075
+    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.075)
+    assert clamp_target_sl_roi(0.12) == pytest.approx(0.075)
+    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.075)
+    assert clamp_target_sl_roi(-0.08) == pytest.approx(-0.075)
+
+
+def test_regime_flip_in_drawdown_triggers_immediate_hard_exit_never_widens():
+    # Bullish 5m & 15m trend breakout against a losing SHORT (-6.5% ROI).
+    closes_5m = [0.995 + (0.025 * i / 99.0) for i in range(100)]
+    closes_5m[-1] = 1.025
+    closes_5m.append(1.025)
+    c5 = _candles(closes_5m, volume_last=2.0)
+
+    closes_15m = [0.90 + (0.10 * i / 79.0) for i in range(80)]
+    closes_15m.append(closes_15m[-1])
+    c15 = _candles(closes_15m, volume_last=2.0)
+
+    gateway = _FakeGateway(c5, c15)
+    pos = _position(mark_price=1.013, current_sl=1.016)  # -6.5% ROI
+
+    async def _run():
+        runner = GuardianGraphRunner(
+            gateway=gateway, ai_enabled=False, use_memory=True, state_path=None
+        )
+        try:
+            return await runner.ainvoke({"position": pos})
+        finally:
+            await runner.close()
+
+    result = asyncio.run(_run())
+    assert result["action"] == ACTION_REGIME_FLIP_EXIT
+    assert result["executed"] is True
+    assert gateway.actions[0]["action"] == "CLOSE"
+    assert gateway.actions[0]["sl_roi_pct"] is None
+    assert "CLOSED (reduce-only)" in gateway.telegram[0]
+
+
+def test_overwide_exchange_sl_is_immediately_tightened_to_7_5_pct_cap():
+    gateway = _FakeGateway()
+    # Live position with legacy 15% ROI exchange SL (1.03 at 5x) while at -2% ROI.
+    pos = _position(mark_price=1.004, current_sl=1.03)
+
+    async def _run():
+        runner = GuardianGraphRunner(
+            gateway=gateway, ai_enabled=False, use_memory=True, state_path=None
+        )
+        try:
+            return await runner.ainvoke({"position": pos})
+        finally:
+            await runner.close()
+
+    result = asyncio.run(_run())
+    assert result["action"] == ACTION_RESTORE_SL
+    assert result["executed"] is True
+    assert gateway.actions[0]["action"] == "RESTORE_SL"
+    assert abs(gateway.actions[0]["sl_roi_pct"]) <= 7.5
+    assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-6.5)

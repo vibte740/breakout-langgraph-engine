@@ -14,8 +14,8 @@ Production-ready, low-latency hybrid cryptocurrency breakout trading engine usin
 | Regime filter | 5m/15m EMA/BOS | **15m + 1h** `close > EMA20 > EMA50` and `close > VWAP` (mirror for SHORT) |
 | Momentum gates | Donchian + 5m volume | **15m BOS/CHOCH**, ADX(14) ≥ 22, volume ≥ 1.60x |
 | Stop loss | 15% ROI (3.00% price at 5x) | **6.5% ROI** (1.30% price at 5x), Guardian hard cap **7.5%** |
-| Take profits | TP1 10% / TP2 15% ROI | **TP1 10% / TP2 16% ROI** (TP1 closes 50%, SL → +0.5% breakeven) |
-| Reward:risk | ~0.67:1 to TP1 | **~1.54:1 to TP1 / ~2.46:1 to TP2** |
+| Take profits | TP1 10% / TP2 15% ROI | **TP1 9% / TP2 15% ROI** (TP1 closes 50%, SL → +0.5% breakeven) |
+| Reward:risk | ~0.67:1 to TP1 | **~1.38:1 to TP1 / ~2.31:1 to TP2** |
 | Same-side losses | No direction lock | **2 same-side SLs in 2h → block direction 2h + 15m BOS/CHOCH before opposite** |
 | Sizing | Binance up to $15 vs $5 Bybit/OKX | **Uniform $5–$7 margin ($25–$35 notional) on all 3 brokers** |
 | AI gatekeeper | 5m/15m momentum approval | Requires 15m+1h EMA/VWAP polarity and **R:R ≥ 1.60**, rejects counter-trend |
@@ -73,8 +73,10 @@ Production-ready, low-latency hybrid cryptocurrency breakout trading engine usin
 - **Hourly Trending Scanner**: Auto-discovers top 20 liquid USDT perpetual pairs
 - **Bidirectional Multi-Timeframe Analysis**: 15m setup + 1h EMA/VWAP regime
 - **Regime Momentum Entries**: 15m BOS/CHOCH, ADX(14) ≥ 22, volume ≥ 1.60x
-- **Risk-capped ROI brackets**: 6.5% ROI SL, 10%/16% ROI TPs
+- **Risk-capped ROI brackets**: 6.5% ROI SL, 9%/15% ROI TPs
 - **Same-side SL Circuit Breaker**: 2 same-direction SLs in 2h blocks that side for 2h
+- **Always-on Opportunity Hunter**: 15s slot-aware loop across Breakout, Pullback and low-ADX Range setups
+- **Active Regime-Flip Cutter**: closes losing LIVE positions when 15m structure reverses or ROI breaches −7.5%
 - **Minimum R:R Filter**: Enforces ≥1.60 blended risk/reward
 - **AI Fakeout Filter**: LLM evaluates market structure, RSI, ADX, trend alignment
 - **Position Sizing**: Risk-per-trade % of equity with contract rounding
@@ -147,7 +149,7 @@ All settings via `.env` (see `.env.example`):
 | `MONITOR_INTERVAL_SECONDS` | `30` | Monitor loop interval |
 | `CHECKPOINT_DB` | `breakout_checkpoints.sqlite` | Persistence file |
 | `SL_ROI_PCT` | `0.065` | 6.5% ROI hard stop |
-| `TP1_ROI_PCT` / `TP2_ROI_PCT` | `0.10` / `0.16` | 10% / 16% ROI take profits |
+| `TP1_ROI_PCT` / `TP2_ROI_PCT` | `0.09` / `0.15` | 9% / 15% ROI take profits |
 | `MAX_POSITION_MARGIN_USDT` | `7.0` | Uniform cap on all 3 brokers |
 
 ## Webhook Payload

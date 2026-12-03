@@ -11,7 +11,7 @@ Responsibilities
 ----------------
 1. **Zero orphaned positions** - any live position with a missing/zero SL or
    missing TP legs is immediately protected with native reduce-only orders
-   (6.5% ROI SL, 10%/16% ROI TP1/TP2).
+   (6.5% ROI SL, 9%/15% ROI TP1/TP2).
 2. **Anti stop-hunt** - when price is being wicked toward the 6.5% ROI SL by a
    low-conviction liquidity sweep while the 15m HTF trend still agrees with
    the position, widen the exchange-side SL to 7.5% ROI (hard cap 7.5% ROI)
@@ -66,8 +66,8 @@ logger = logging.getLogger(__name__)
 
 GUARDIAN_TICK_SECONDS = 3.0
 INITIAL_SL_ROI = 0.065         # 6.5% ROI = 1.30% price at 5x
-TP1_ROI = 0.10                 # 10% ROI = 2.00% price at 5x
-TP2_ROI = 0.16                 # 16% ROI = 3.20% price at 5x
+TP1_ROI = 0.09                 # 9% ROI = 1.80% price at 5x
+TP2_ROI = 0.15                 # 15% ROI = 3.00% price at 5x
 ANTI_HUNT_TRIGGER_ROI = -6.0   # enter stop-hunt defence zone
 ANTI_HUNT_TARGET_ROI = -7.5    # widen from 6.5% -> 7.5% ROI
 ANTI_HUNT_SECOND_TARGET_ROI = -7.5
@@ -838,6 +838,8 @@ class ReceiverGateway:
         self.telegram_service = telegram_service
         self._client = client
         self._owns_client = client is None
+        self.last_snapshot: dict[str, Any] = {}
+        self.last_balances: dict[str, Any] = {}
 
     def _base_url(self) -> str:
         url = str(getattr(self.settings, "webhook_url", "") or "").strip()
@@ -878,6 +880,10 @@ class ReceiverGateway:
 
     async def list_live_positions(self) -> list[dict[str, Any]]:
         data = await self._post("/internal/live-positions", {})
+        self.last_snapshot = dict(data or {})
+        balances = data.get("balances")
+        if isinstance(balances, dict):
+            self.last_balances = dict(balances)
         out: list[dict[str, Any]] = []
         positions = data.get("positions") or {}
         if isinstance(positions, dict):
@@ -1347,7 +1353,7 @@ def _status_for_result(result: dict[str, Any], state: PositionGuardianState) -> 
         return "ANTI_HUNT"
     if action == "RATCHET_PROFIT_SL":
         return "PROFIT_LOCK"
-    if action in {"TIGHTEN_TO_BREAKEVEN", "EXIT_ON_BOUNCE"}:
+    if action in {"TIGHTEN_TO_BREAKEVEN", "EXIT_ON_BOUNCE", "REGIME_FLIP_HARD_EXIT"}:
         return "REGIME_FLIP"
     if action == "RESTORE_SL_TO_8_ROI":
         return "ACTIVE_TRACKING"

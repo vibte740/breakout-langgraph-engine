@@ -351,6 +351,7 @@ class BreakoutEngine:
         from services.position_monitor_service import get_position_monitor
         from services.live_status_service import reset_cycle, write_live_status
         from services.live_position_guardian import get_live_position_guardian
+        from services.opportunity_hunter import get_opportunity_hunter
         from services.replenishment import (
             ACTIVE_BROKERS,
             ReplenishTracker,
@@ -424,6 +425,7 @@ class BreakoutEngine:
         # executes native reduce-only SL/TP updates there, so it takes effect
         # without restarting either container.
         guardian = None
+        hunter = None
         if str(os.getenv("LIVE_GUARDIAN_ENABLED", "true")).strip().lower() in {
             "1",
             "true",
@@ -448,6 +450,33 @@ class BreakoutEngine:
             except Exception as guardian_err:
                 guardian = None
                 logger.warning(f"LIVE_GUARDIAN_START_FAILED: {guardian_err}")
+
+        # Always-on multi-regime opportunity hunter. It owns its own 15s loop
+        # and 30s watchdog, so a stalled scan can never freeze entry discovery.
+        if str(os.getenv("HUNTER_ENABLED", "true")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            try:
+                hunter_market = await get_market_service()
+                hunter_tg = None
+                try:
+                    from services.telegram_service import get_telegram_service
+
+                    hunter_tg = await get_telegram_service()
+                except Exception:
+                    hunter_tg = None
+                hunter = await get_opportunity_hunter(
+                    settings=settings,
+                    market_service=hunter_market,
+                    telegram_service=hunter_tg,
+                )
+                await hunter.start()
+            except Exception as hunter_err:
+                hunter = None
+                logger.warning(f"OPPORTUNITY_HUNTER_START_FAILED: {hunter_err}")
 
         async def _write_status(
             cycle_num: int,
@@ -753,6 +782,11 @@ class BreakoutEngine:
                     await guardian.stop()
                 except Exception as guardian_stop_err:
                     logger.warning(f"LIVE_GUARDIAN_STOP_FAILED: {guardian_stop_err}")
+            if hunter is not None:
+                try:
+                    await hunter.stop()
+                except Exception as hunter_stop_err:
+                    logger.warning(f"OPPORTUNITY_HUNTER_STOP_FAILED: {hunter_stop_err}")
 
         logger.info(f"Continuous monitoring stopped after {cycles} cycles")
     

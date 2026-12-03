@@ -148,8 +148,8 @@ def test_live_status_file_contains_strategy_positions_and_reasons(tmp_path, monk
 
     text = status_path.read_text(encoding="utf-8")
     assert "SL              : 6.5% ROI" in text
-    assert "TP1             : 10.0% ROI" in text
-    assert "TP2             : 16.0% ROI" in text
+    assert "TP1             : 9.0% ROI" in text
+    assert "TP2             : 15.0% ROI" in text
     assert "ETHUSDT SHORT" in text
     assert "TOP SCANNED SHORT CANDIDATES" in text
     assert "bearish 5m continuation" in text

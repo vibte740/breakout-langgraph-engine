@@ -106,11 +106,11 @@ State is persisted in SQLite (`regime_circuit_breaker.sqlite`) on the shared dat
 | Parameter | New value | 5x price move |
 |---|---:|---:|
 | `SL_ROI_PCT` | **0.065** (6.5% ROI) | 1.30% |
-| `TP1_ROI_PCT` | **0.10** (10% ROI) | 2.00% |
-| `TP2_ROI_PCT` | **0.16** (16% ROI) | 3.20% |
+| `TP1_ROI_PCT` | **0.09** (9% ROI) | 1.80% |
+| `TP2_ROI_PCT` | **0.15** (15% ROI) | 3.00% |
 | Guardian hard cap | **`MAX_DYNAMIC_SL_ROI = 0.075`** | 1.50% |
-| Reward:risk to TP1 | **1.54 : 1** | |
-| Reward:risk to TP2 | **2.46 : 1** | |
+| Reward:risk to TP1 | **1.38 : 1** | |
+| Reward:risk to TP2 | **2.31 : 1** | |
 | TP1 handling | Close 50%, move SL to **+0.5% ROI** breakeven+fees | |
 | TP2 handling | Close remaining 50% | |
 
@@ -151,7 +151,7 @@ The `deepseek-chat` prompt in `graph/nodes.py` now explicitly:
 | `services/live_position_guardian.py` | 3s LIVE position loop and guardian state |
 | `services/regime_circuit_breaker.py` | persistent 2-strike same-side SL breaker |
 | `services/risk_guards.py` | `$5–$7` margin / `$25–$35` notional clamps |
-| `services/roi_levels.py` | 6.5% / 10% / 16% ROI bracket calculator |
+| `services/roi_levels.py` | 6.5% / 9% / 15% ROI bracket calculator |
 | `config/settings.py` | strategy, timeframe, risk, sizing and breaker settings |
 
 ---
@@ -184,6 +184,6 @@ New coverage lives in `tests/test_mtf_regime_momentum.py`:
 - counter-trend SHORT rejection when 1h is bullish,
 - ADX(14) ≥ 22 and volume ≥ 1.6x hard gates,
 - two same-side SLs ⇒ 2h direction block + opposite BOS/CHOCH requirement,
-- exact 6.5% ROI SL / 10% ROI TP1 / 16% ROI TP2 bracket,
+- exact 6.5% ROI SL / 9% ROI TP1 / 15% ROI TP2 bracket,
 - 7.5% Guardian cap,
 - uniform $5–$7 margin / $25–$35 notional across brokers.

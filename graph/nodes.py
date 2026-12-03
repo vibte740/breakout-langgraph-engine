@@ -399,8 +399,8 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             # Confirm on higher timeframe
             signal = strategy_service.confirm_breakout(signal, market_data)
 
-            # Deterministic ROI brackets: 6.5% ROI SL, 10% ROI TP1 and
-            # 16% ROI TP2 at 5x isolated leverage (1.30% / 2.00% / 3.20% price).
+            # Deterministic ROI brackets: 6.5% ROI SL (7.5% hard cap), 9% ROI TP1 and
+            # 15% ROI TP2 at 5x isolated leverage (1.60% / 1.80% / 3.00% price).
             if getattr(settings, "use_roi_sl_tp", True):
                 try:
                     levels = compute_roi_levels(
@@ -408,8 +408,8 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                         signal.direction,
                         getattr(settings, "target_leverage", settings.default_leverage),
                         sl_roi_pct=getattr(settings, "sl_roi_pct", 0.065),
-                        tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
-                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.16),
+                        tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.09),
+                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
                     )
                     signal.stop_loss = levels.sl
                     signal.take_profit = levels.tp1
@@ -612,7 +612,7 @@ HARD REJECTION RULES:
 4. Reject if 15m ADX < 22, volume < 1.60x, or no fresh 15m BOS/CHOCH in the trade direction.
 5. Reject obvious exhaustion (RSI > 80 long / < 20 short) or illiquid wick traps.
 
-Approve only a clean bidirectional regime continuation with immediate TP1 10% ROI / TP2 16% ROI room.
+Approve only a clean bidirectional regime continuation with immediate TP1 9% ROI / TP2 15% ROI room.
 
 RESPOND WITH EXACT JSON (no markdown, no prose):
 {{"action": "APPROVE" | "REJECT", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
@@ -954,7 +954,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             continue
 
         # Deterministic ROI guard: normalize/replace any ATR or payload-derived
-        # SL/TP with the exact 6.5% / 10% / 16% ROI levels before sizing/order.
+        # SL/TP with the exact 6.5% / 9% / 15% ROI levels before sizing/order.
         if getattr(settings, "use_roi_sl_tp", True):
             try:
                 roi_levels = compute_roi_levels(
@@ -962,8 +962,8 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     signal.direction,
                     getattr(settings, "target_leverage", settings.default_leverage),
                     sl_roi_pct=getattr(settings, "sl_roi_pct", 0.065),
-                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.16),
+                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.09),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
                 )
                 changed = (
                     abs(float(signal.stop_loss) - roi_levels.sl) > 1e-9
@@ -992,8 +992,8 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     signal.take_profit_1,
                     signal.take_profit_2,
                     sl_roi_pct=getattr(settings, "sl_roi_pct", 0.065),
-                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.16),
+                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.09),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
                 )
                 if not valid_roi:
                     raise ValueError(roi_reason)

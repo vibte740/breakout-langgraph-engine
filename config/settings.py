@@ -10,6 +10,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Hard execution ceiling: automated signals may never request more than 5x,
 # regardless of env overrides or inherited/legacy payload values.
 HARD_MAX_LEVERAGE = 5
+# Hard Stop-Loss ROI ceiling: never allow base or dynamic SL above 7.5% ROI.
+HARD_MAX_SL_ROI = 0.075
+MAX_SL_ROI = HARD_MAX_SL_ROI
 
 
 def _resolve_env_files() -> tuple[Path, ...]:
@@ -88,8 +91,9 @@ class Settings(BaseSettings):
     min_risk_reward: float = Field(default=1.6, description="Minimum blended risk:reward ratio for mtf regime momentum")
     # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
     sl_roi_pct: float = Field(default=0.065, description="Stop-loss ROI fraction (6.5% of margin -> 1.30% price at 5x)")
-    tp1_roi_pct: float = Field(default=0.10, description="TP1 ROI fraction (10% of margin -> 2.00% price at 5x, close 50%)")
-    tp2_roi_pct: float = Field(default=0.16, description="TP2 ROI fraction (16% of margin -> 3.20% price at 5x, close remaining 50%)")
+    max_dynamic_sl_roi: float = Field(default=0.075, description="Absolute hard ceiling for dynamic SL ROI (7.5% of margin max)")
+    tp1_roi_pct: float = Field(default=0.09, description="TP1 ROI fraction (9% of margin -> 1.80% price at 5x, close 50%)")
+    tp2_roi_pct: float = Field(default=0.15, description="TP2 ROI fraction (15% of margin -> 3.00% price at 5x, close remaining 50%)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
@@ -226,6 +230,18 @@ class Settings(BaseSettings):
     circuit_breaker_same_side_hits: int = Field(default=2, description="Same-side SL hits required to arm the breaker")
     circuit_breaker_enabled: bool = Field(default=True, description="Enable the same-side SL circuit breaker")
 
+    # Always-on opportunity hunter (slot-aware, 3 regimes, 15s loop).
+    hunter_enabled: bool = Field(default=True, description="Run the always-on multi-regime opportunity hunter")
+    hunter_tick_seconds: float = Field(default=15.0, description="Autonomous opportunity hunter tick interval")
+    hunter_watchdog_seconds: float = Field(default=30.0, description="Internal hunter watchdog check interval")
+    hunter_max_tick_seconds: float = Field(default=45.0, description="Restart the hunter if one tick hangs beyond this")
+    hunter_heartbeat_seconds: float = Field(default=60.0, description="SUBAGENT_HEARTBEAT log interval")
+    hunter_universe_ttl_seconds: float = Field(default=60.0, description="Candidate universe cache TTL for the hunter")
+    hunter_max_scan_candidates: int = Field(default=24, description="Max candidates evaluated per 15s hunter tick")
+    hunter_scan_concurrency: int = Field(default=10, description="Concurrent candidate evaluations per hunter tick")
+    hunter_symbol_cooldown_seconds: float = Field(default=600.0, description="Do not re-enter the same hunter symbol within this window")
+    target_positions_per_broker: int = Field(default=2, description="Hunter target open positions per broker")
+
     # Persistence
     checkpoint_db: str = Field(default="data/breakout_checkpoints.sqlite", description="SQLite checkpoint database")
     guardian_checkpoint_db: str = Field(
@@ -332,6 +348,11 @@ class Settings(BaseSettings):
             )
         if self.min_position_notional_usd > self.max_position_notional_usd:
             self.min_position_notional_usd = self.max_position_notional_usd
+        # Hard-cap base and dynamic SL ROI at 7.5% (0.075) regardless of env overrides.
+        self.sl_roi_pct = min(HARD_MAX_SL_ROI, max(0.01, float(self.sl_roi_pct)))
+        self.max_dynamic_sl_roi = min(
+            HARD_MAX_SL_ROI, max(self.sl_roi_pct, float(self.max_dynamic_sl_roi))
+        )
         return self
 
     @field_validator("risk_per_trade_pct", "atr_multiplier_sl", "atr_multiplier_tp", "min_risk_reward")

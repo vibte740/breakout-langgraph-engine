@@ -102,7 +102,7 @@ def _fast_settings() -> Settings:
         min_risk_reward=1.0,
         trading_hours_enabled=False,
         funding_guard_enabled=False,
-        sl_roi_pct=0.08,
+        sl_roi_pct=0.065,
         tp1_roi_pct=0.08,
         tp2_roi_pct=0.12,
         tp1_close_pct=0.50,
@@ -203,11 +203,11 @@ async def test_valid_long_and_short_5m_breakouts_dispatch_exact_5x_roi_levels():
         payload = webhook.send_signal.call_args[0][0]
         entry = float(signal.entry_price)
         if direction == "long":
-            assert payload["stop_loss"] == pytest.approx(entry * (1 - 0.08 / lev))
+            assert payload["stop_loss"] == pytest.approx(entry * (1 - 0.065 / lev))
             assert payload["tp1"] == pytest.approx(entry * (1 + 0.08 / lev))
             assert payload["tp2"] == pytest.approx(entry * (1 + 0.12 / lev))
         else:
-            assert payload["stop_loss"] == pytest.approx(entry * (1 + 0.08 / lev))
+            assert payload["stop_loss"] == pytest.approx(entry * (1 + 0.065 / lev))
             assert payload["tp1"] == pytest.approx(entry * (1 - 0.08 / lev))
             assert payload["tp2"] == pytest.approx(entry * (1 - 0.12 / lev))
         assert payload["leverage"] == 5

@@ -4,19 +4,19 @@ Formula (ROI is measured on margin, 5x isolated default):
     price_move_pct = roi_pct / leverage
 
 Current live profile (5x isolated):
-    SL  = 6.5% ROI -> 1.30% price move
-    TP1 = 10% ROI -> 2.00% price move (close 50%)
-    TP2 = 16% ROI -> 3.20% price move (close remaining 50%)
+    SL  = 6.5% ROI -> 1.30% price move (hard cap 7.5% ROI)
+    TP1 = 9% ROI -> 1.80% price move (close 50%)
+    TP2 = 15% ROI -> 3.00% price move (close remaining 50%)
 
 LONG:
     sl  = entry * (1 - 0.065 / L)
-    tp1 = entry * (1 + 0.10 / L)
-    tp2 = entry * (1 + 0.16 / L)
+    tp1 = entry * (1 + 0.09 / L)
+    tp2 = entry * (1 + 0.15 / L)
 
 SHORT:
     sl  = entry * (1 + 0.065 / L)
-    tp1 = entry * (1 - 0.10 / L)
-    tp2 = entry * (1 - 0.16 / L)
+    tp1 = entry * (1 - 0.09 / L)
+    tp2 = entry * (1 - 0.15 / L)
 """
 from __future__ import annotations
 
@@ -25,8 +25,9 @@ from decimal import Decimal, ROUND_HALF_UP
 import math
 
 SL_ROI_PCT = 0.065
-TP1_ROI_PCT = 0.10
-TP2_ROI_PCT = 0.16
+MAX_SL_ROI = 0.075
+TP1_ROI_PCT = 0.09
+TP2_ROI_PCT = 0.15
 
 
 @dataclass(frozen=True)
