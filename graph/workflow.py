@@ -344,6 +344,7 @@ class BreakoutEngine:
         from services.market_service import get_market_service
         from services.position_monitor_service import get_position_monitor
         from services.live_status_service import reset_cycle, write_live_status
+        from services.live_position_guardian import get_live_position_guardian
         from services.replenishment import (
             ACTIVE_BROKERS,
             ReplenishTracker,
@@ -411,6 +412,36 @@ class BreakoutEngine:
                     continue
 
         fast_task = asyncio.create_task(_fast_profit_floor_loop(), name="profit-floor-1s")
+
+        # Always-on live position guardian (3s anti-stop-hunt / regime-flip /
+        # profit-lock sub-agent). It reads live positions from the receiver and
+        # executes native reduce-only SL/TP updates there, so it takes effect
+        # without restarting either container.
+        guardian = None
+        if str(os.getenv("LIVE_GUARDIAN_ENABLED", "true")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            try:
+                guardian_market = await get_market_service()
+                guardian_tg = None
+                try:
+                    from services.telegram_service import get_telegram_service
+
+                    guardian_tg = await get_telegram_service()
+                except Exception:
+                    guardian_tg = None
+                guardian = await get_live_position_guardian(
+                    settings=settings,
+                    market_service=guardian_market,
+                    telegram_service=guardian_tg,
+                )
+                await guardian.start()
+            except Exception as guardian_err:
+                guardian = None
+                logger.warning(f"LIVE_GUARDIAN_START_FAILED: {guardian_err}")
 
         async def _write_status(
             cycle_num: int,
@@ -711,6 +742,11 @@ class BreakoutEngine:
             stop_event.set()
             fast_task.cancel()
             await asyncio.gather(fast_task, return_exceptions=True)
+            if guardian is not None:
+                try:
+                    await guardian.stop()
+                except Exception as guardian_stop_err:
+                    logger.warning(f"LIVE_GUARDIAN_STOP_FAILED: {guardian_stop_err}")
 
         logger.info(f"Continuous monitoring stopped after {cycles} cycles")
     
