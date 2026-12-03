@@ -26,16 +26,16 @@ def _regime(mode: str, *, ema50: float = 101.0, ema200: float = 100.0, atr_pct: 
 
 
 def test_notional_and_margin_uniform_band():
-    # Uniform automated envelope: $75 notional / $15 margin at 5x.
-    assert MIN_NOTIONAL_USDT == 75.0
-    assert MIN_MARGIN_USDT == 15.0
+    # Live-calibrated envelope: $25 min notional / $5 min margin at 5x.
+    assert MIN_NOTIONAL_USDT == 25.0
+    assert MIN_MARGIN_USDT == 5.0
     assert clamp_trade_notional(18_960.0) == 75.0
     assert clamp_trade_notional(75.0) == 75.0
-    assert clamp_trade_notional(25.0) == 75.0
-    assert clamp_trade_notional(60.0) == 75.0
-    assert clamp_trade_margin(2.5) == 15.0
+    assert clamp_trade_notional(10.0) == 25.0
+    assert clamp_trade_notional(60.0) == 60.0
+    assert clamp_trade_margin(0.50) == 5.0
     assert clamp_trade_margin(3_792.0) == 15.0
-    assert clamp_trade_margin(12.0) == 15.0
+    assert clamp_trade_margin(12.0) == 12.0
 
 
 def test_range_grid_uses_atr_step_no_notional_cap():

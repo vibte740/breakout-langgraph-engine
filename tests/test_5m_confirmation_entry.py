@@ -302,7 +302,7 @@ def test_chase_beyond_025_atr_is_rejected():
 
 @pytest.mark.asyncio
 async def test_execute_node_rejects_late_signal_without_dispatch():
-    md = _market_data(direction="long", age_s=35.0)
+    md = _market_data(direction="long", age_s=100.0)
     signal = _strategy().detect_breakout(md)
     assert signal is not None
     signal.confirmed = True

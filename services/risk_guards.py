@@ -2,7 +2,7 @@
 
 All live routes are constrained to:
   * 5x isolated leverage (hard ceiling),
-  * uniform $15 initial margin ($75 notional at 5x),
+  * minimum $5 initial margin ($25 notional at 5x), dynamically sized at 28% balance,
   * >$500M market cap / >= $50M 24h quote volume / <= 0.10% spread,
   * no new entries during the 19:00-23:30 UTC late-NY chop window,
   * no new entries within +/-5 minutes of the 00:00 / 08:00 / 16:00 UTC funding stamps.
@@ -30,9 +30,9 @@ DEFAULT_BLOCKED_SYMBOLS = {
 MIN_MARKET_CAP_USD = 500_000_000.0
 MIN_24H_VOLUME_USD = 50_000_000.0
 MAX_SPREAD_PCT = 0.001
-MIN_MARGIN_USDT = 15.0
+MIN_MARGIN_USDT = 5.0
 MAX_MARGIN_USDT = 15.0
-MIN_NOTIONAL_USDT = 75.0
+MIN_NOTIONAL_USDT = 25.0
 MAX_NOTIONAL_USDT = 75.0
 MANUAL_CLOSE_MIN_NET_PNL = 0.80
 

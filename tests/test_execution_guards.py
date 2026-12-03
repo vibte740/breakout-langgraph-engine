@@ -157,8 +157,8 @@ async def test_50pct_margin_cap_rejects_when_headroom_too_small():
     signal = _signal(detected_at=time.time())
     state = _state(signal)
     webhook = SimpleNamespace(send_signal=AsyncMock(return_value={"success": True}))
-    # Balance 1000 => 80% cap 800; used 795 leaves 5 margin => 25 notional < $75 min.
-    fake_market = _FakeMarket(balance=1_000.0, used_margin=795.0)
+    # Balance 1000 => 85% cap 850; used 848 leaves 2 margin => 10 notional < $25 min.
+    fake_market = _FakeMarket(balance=1_000.0, used_margin=848.0)
 
     with patch("graph.nodes.get_webhook_service", AsyncMock(return_value=webhook)), \
          patch("graph.nodes.get_market_service", AsyncMock(return_value=fake_market)), \

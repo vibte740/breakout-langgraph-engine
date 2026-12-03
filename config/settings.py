@@ -73,11 +73,11 @@ class Settings(BaseSettings):
     webhook_max_retries: int = Field(default=3, description="Max webhook retry attempts")
     webhook_retry_delay: float = Field(default=0.5, description="Base retry delay (seconds)")
     webhook_margin_usdt: float = Field(default=0.0, description="Deprecated fixed margin; receiver now sizes from balance_pct")
-    position_balance_pct: float = Field(default=0.50, description="Fraction of target account balance used as initial margin per trade")
+    position_balance_pct: float = Field(default=0.28, description="Fraction of target account balance used as initial margin per trade (28%)")
     live_webhook_mode: Literal["all", "broker"] = Field(default="all", description="Dispatch LIVE signals to /webhook/all (dual-mode) or /webhook/{broker}")
 
     # Broker-specific position sizing
-    binance_balance_pct: float = Field(default=0.20, description="Fraction of Binance account balance used as initial margin per trade (20%)")
+    binance_balance_pct: float = Field(default=0.28, description="Fraction of Binance account balance used as initial margin per trade (28%)")
     binance_leverage: int = Field(default=5, description="Isolated leverage for Binance perpetual scalps (hard capped at 5x)")
 
     # Risk Parameters (1m trigger / 5m-15m structure)
@@ -117,15 +117,16 @@ class Settings(BaseSettings):
     max_breakout_wick_ratio: float = Field(default=0.35, description="Max rejection wick as fraction of closed 5m candle range")
     exhaustion_atr_mult: float = Field(default=1.8, description="Reject 5m confirmation candles whose range exceeds this ATR(5m) multiple")
     max_single_bar_spike_pct: float = Field(default=0.01, description="Reject 5m confirmation candles with a single-bar range > 1.0%")
-    impulse_window_seconds: float = Field(default=45.0, description="Max seconds after the 5m close to enter the impulse")
+    impulse_window_seconds: float = Field(default=90.0, description="Max seconds after the 5m close to enter the impulse")
     max_entry_chase_atr_mult: float = Field(default=0.25, description="Max ATR(5m) chase from the 5m breakout candle close")
+    entry_window_seconds: float = Field(default=90.0, description="Candle-close execution freshness window (seconds)")
     enable_macd_fallback: bool = Field(default=False, description="Allow MACD fallback signals (still must pass the closed-candle impulse gate)")
     # Position Sizing: uniform $10-$15 margin ($50-$75 notional) at 5x isolated.
     # Balance-pct sizing is bounded by these hard limits so a winner and a loser
     # always carry the same dollar weight.
     max_position_notional_usd: float = Field(default=75.0, description="Hard cap per-position notional in USD ($75 at 5x = $15 margin)")
-    min_position_notional_usd: float = Field(default=75.0, description="Minimum per-position notional in USD ($75 at 5x = $15 margin)")
-    min_position_margin_usdt: float = Field(default=15.0, description="Minimum initial margin per position in USDT")
+    min_position_notional_usd: float = Field(default=25.0, description="Minimum per-position notional in USD ($25 at 5x = $5 margin)")
+    min_position_margin_usdt: float = Field(default=5.0, description="Minimum initial margin per position in USDT")
     max_position_margin_usdt: float = Field(default=15.0, description="Maximum initial margin per position in USDT")
     min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
     blocked_symbols: str = Field(
@@ -148,7 +149,7 @@ class Settings(BaseSettings):
     # 5m/15m downtrend is enough, with a wider 0.60 ATR anti-chase envelope and
     # a 45s post-close execution window.
     enable_short_continuation: bool = Field(default=True, description="Enable bearish trend-continuation/pullback SHORT entries")
-    short_impulse_window_seconds: float = Field(default=45.0, description="Max seconds after the closed 5m candle for a SHORT entry")
+    short_impulse_window_seconds: float = Field(default=90.0, description="Max seconds after the closed 5m candle for a SHORT entry")
     short_max_entry_chase_atr_mult: float = Field(default=0.60, description="Max ATR(5m) chase above the SHORT trigger candle close")
     short_continuation_min_volume_ratio: float = Field(default=0.75, description="Minimum volume ratio for trend-continuation SHORTs")
     short_continuation_min_rsi: float = Field(default=20.0, description="Reject SHORT continuation only at extreme RSI capitulation below this level")
@@ -180,7 +181,7 @@ class Settings(BaseSettings):
 
     # 5x isolated leverage guard + uniform margin envelope
     target_leverage: int = Field(default=5, description="Target isolated leverage for perpetual scalps (hard capped at 5x)")
-    max_total_margin_pct: float = Field(default=0.80, description="Max total used margin as fraction of account balance")
+    max_total_margin_pct: float = Field(default=0.85, description="Max total used margin as fraction of account balance")
     max_sl_distance_pct: float = Field(default=0.045, description="Max SL distance from entry for 5x safety (4.5%)")
 
     # Scanner Configuration
@@ -306,6 +307,8 @@ class Settings(BaseSettings):
             self.max_position_margin_usdt = min(
                 15.0, max(self.min_position_margin_usdt, self.max_position_margin_usdt)
             )
+        if self.min_position_margin_usdt > self.max_position_margin_usdt:
+            self.min_position_margin_usdt = self.max_position_margin_usdt
         return self
 
     @field_validator("risk_per_trade_pct", "atr_multiplier_sl", "atr_multiplier_tp", "min_risk_reward")

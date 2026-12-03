@@ -44,12 +44,12 @@ def test_settings_hard_cap_five_x_and_uniform_margin():
     assert s.binance_leverage == 5
     assert clamp_leverage(25) == 5
     assert clamp_leverage(1) == 1
-    assert clamp_trade_margin(0.50) == 15.0
-    assert clamp_trade_margin(7.0) == 15.0
-    assert clamp_trade_margin(12.5) == 15.0
+    assert clamp_trade_margin(0.50) == 5.0
+    assert clamp_trade_margin(3.0) == 5.0
+    assert clamp_trade_margin(12.5) == 12.5
     assert clamp_trade_margin(999.0) == 15.0
-    assert clamp_trade_notional(10.0) == 75.0
-    assert clamp_trade_notional(60.0) == 75.0
+    assert clamp_trade_notional(10.0) == 25.0
+    assert clamp_trade_notional(60.0) == 60.0
     assert clamp_trade_notional(5_000.0) == 75.0
 
 
@@ -110,6 +110,18 @@ async def test_webhook_blocks_mismatched_roi_bracket():
     assert result["success"] is False
     assert "invalid_roi_sl_tp" in result["error"]
     assert called is False
+
+
+def test_live_margin_and_window_defaults():
+    s = Settings(_env_file=None)
+    assert s.target_leverage == 5
+    assert s.min_position_margin_usdt == 5.0
+    assert s.min_position_notional_usd == 25.0
+    assert s.max_total_margin_pct == 0.85
+    assert s.entry_window_seconds == 90.0
+    assert s.sl_roi_pct == 0.15
+    assert s.tp1_roi_pct == 0.10
+    assert s.tp2_roi_pct == 0.15
 
 
 def test_symbol_hitting_sl_is_locked_for_12_hours(tmp_path):

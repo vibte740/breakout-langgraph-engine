@@ -159,7 +159,7 @@ def write_live_status(
     lines.append("  SL              : 15.0% ROI = 3.00% price move")
     lines.append("  TP1             : 10.0% ROI = 2.00% price move (close 50%)")
     lines.append("  TP2             : 15.0% ROI = 3.00% price move (close remaining 50%)")
-    lines.append("  Margin          : min 15.00 USDT / 75.00 USDT notional per position")
+    lines.append("  Margin          : min 5.00 USDT / 25.00 USDT notional per position")
     lines.append("  Max broker slots: 3 minimum per broker; 15 global")
     if engine_mode:
         lines.append(f"  Engine mode     : {engine_mode}")

@@ -47,15 +47,17 @@ _PENDING_ENTRIES = 0
 def _impulse_limits(settings: Any, direction: str) -> tuple[float, float]:
     """Return (max_age_seconds, max_chase_atr) for the signal direction.
 
-    SHORTs use the wider 45s / 0.60 ATR downtrend-continuation execution window.
+    SHORTs use the wider 0.60 ATR downtrend-continuation chase envelope. Both
+    directions share the 90s candle-close freshness window.
     """
+    freshness = float(getattr(settings, "entry_window_seconds", 90.0))
     if str(direction or "").strip().lower() == "short":
         return (
-            float(getattr(settings, "short_impulse_window_seconds", 45.0)),
+            max(freshness, float(getattr(settings, "short_impulse_window_seconds", 90.0))),
             float(getattr(settings, "short_max_entry_chase_atr_mult", 0.60)),
         )
     return (
-        float(getattr(settings, "impulse_window_seconds", 45.0)),
+        max(freshness, float(getattr(settings, "impulse_window_seconds", 90.0))),
         float(getattr(settings, "max_entry_chase_atr_mult", 0.25)),
     )
 

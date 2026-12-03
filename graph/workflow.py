@@ -12,6 +12,7 @@ from langgraph.graph import END, StateGraph
 from loguru import logger as loguru_logger
 
 from config.settings import get_settings
+from services.roi_levels import compute_roi_levels
 from graph.nodes import (
     fetch_market_data_node,
     evaluate_breakout_node,
@@ -516,7 +517,7 @@ class BreakoutEngine:
                 ),
                 deepseek_model=settings.deepseek_model,
                 note=(
-                    f"cycle={cycle_num}; live entry floor is $15 margin / $75 notional at 5x. "
+                    f"cycle={cycle_num}; live entry floor is $5 margin / $25 notional at 5x. "
                     "A broker with insufficient live headroom will reject the order."
                 ),
             )
@@ -638,9 +639,20 @@ class BreakoutEngine:
                             ]
                             if preferred:
                                 scan_candidates = preferred
-                        await asyncio.gather(
-                            *[_eval_bounded(c, cycles) for c in scan_candidates]
-                        )
+                        # Stream each candidate through DeepSeek + webhook as
+                        # soon as that coin's scan finishes; never wait for the
+                        # slowest ticker before dispatching a valid entry.
+                        stream_tasks = [
+                            asyncio.create_task(_eval_bounded(c, cycles))
+                            for c in scan_candidates
+                        ]
+                        for completed in asyncio.as_completed(stream_tasks):
+                            try:
+                                await completed
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                logger.error(f"Streaming candidate error: {exc}")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
