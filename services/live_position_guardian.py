@@ -553,6 +553,7 @@ class PositionGuardianState:
     ai_last_ts: float = 0.0
     ai_last_action: str = ""
     widened: bool = False
+    first_seen_ts: float = 0.0
 
 
 def evaluate_position(
@@ -1197,6 +1198,8 @@ class LivePositionGuardian:
                     key = pos.key
                     seen.add(key)
                     state = self._states.get(key) or PositionGuardianState()
+                    if state.first_seen_ts <= 0:
+                        state.first_seen_ts = now
                     state.peak_roi_pct = max(state.peak_roi_pct, pos.roi_pct)
 
                     # AI cooldown: deterministic fallback still runs inside the
@@ -1208,6 +1211,17 @@ class LivePositionGuardian:
                         "thread_key": f"guardian:{pos.broker}:{pos.symbol}:{pos.side}",
                         "errors": [],
                         "ai_allowed": ai_allowed,
+                        "position_age_seconds": max(0.0, now - state.first_seen_ts),
+                        "regime_flip_min_hold_seconds": float(
+                            getattr(self.settings, "guardian_regime_flip_min_hold_seconds", 300.0)
+                            or 300.0
+                        ),
+                        "regime_flip_min_loss_roi": -abs(
+                            float(
+                                getattr(self.settings, "guardian_regime_flip_min_loss_roi", 1.5)
+                                or 1.5
+                            )
+                        ),
                     }
                     result = await self.graph.ainvoke(
                         initial_state,

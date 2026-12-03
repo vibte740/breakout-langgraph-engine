@@ -372,3 +372,59 @@ def test_overwide_exchange_sl_is_immediately_tightened_to_10_pct_cap():
     assert gateway.actions[0]["action"] == "RESTORE_SL"
     assert abs(gateway.actions[0]["sl_roi_pct"]) <= 10.0
     assert gateway.actions[0]["sl_roi_pct"] == pytest.approx(-8.0)
+
+
+def _flip_gateway() -> _FakeGateway:
+    closes_5m = [0.995 + (0.025 * i / 99.0) for i in range(100)]
+    closes_5m[-1] = 1.025
+    closes_5m.append(1.025)
+    closes_15m = [0.90 + (0.10 * i / 79.0) for i in range(80)]
+    closes_15m.append(closes_15m[-1])
+    return _FakeGateway(
+        _candles(closes_5m, volume_last=2.0),
+        _candles(closes_15m, volume_last=2.0),
+    )
+
+
+def _run_flip_case(mark_price: float, age_seconds: float):
+    gateway = _flip_gateway()
+    pos = _position(mark_price=mark_price, current_sl=1.06)
+
+    async def _run():
+        runner = GuardianGraphRunner(
+            gateway=gateway, ai_enabled=False, use_memory=True, state_path=None
+        )
+        try:
+            return await runner.ainvoke(
+                {
+                    "position": pos,
+                    "position_age_seconds": age_seconds,
+                    "regime_flip_min_hold_seconds": 300.0,
+                    "regime_flip_min_loss_roi": -1.5,
+                }
+            )
+        finally:
+            await runner.close()
+
+    return asyncio.run(_run()), gateway
+
+
+def test_new_position_is_not_fee_burned_on_early_15m_flip_noise():
+    # JSTUSDT-style: ~10s old, only -0.5% ROI, 15m flip noise.
+    result, gateway = _run_flip_case(mark_price=1.001, age_seconds=10)
+    assert result["action"] == ACTION_HOLD
+    assert result["executed"] is False
+    assert gateway.actions == []
+
+
+def test_young_position_is_not_closed_even_after_loss_threshold():
+    result, gateway = _run_flip_case(mark_price=1.005, age_seconds=60)
+    assert result["action"] == ACTION_HOLD
+    assert gateway.actions == []
+
+
+def test_mature_position_with_meaningful_loss_can_regime_flip_exit():
+    result, gateway = _run_flip_case(mark_price=1.005, age_seconds=400)
+    assert result["action"] == ACTION_REGIME_FLIP_EXIT
+    assert result["executed"] is True
+    assert gateway.actions[0]["action"] == "CLOSE"

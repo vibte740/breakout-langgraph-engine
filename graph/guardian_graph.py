@@ -121,6 +121,8 @@ MAX_DYNAMIC_SL_ROI = 0.10          # absolute hard cap: 10.0% ROI on margin
 MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
 PROFIT_LOCK_TRIGGER_ROI = 8.0      # percent ROI on margin
 DANGER_AI_ROI = -6.0               # percent ROI on margin
+REGIME_FLIP_MIN_HOLD_SECONDS = 300.0  # one closed 15m candle
+REGIME_FLIP_MIN_LOSS_ROI = -1.5       # do not fee-burn on tiny noise
 ANTI_HUNT_TARGET_ROI = -10.0       # percent ROI (hard cap)
 ANTI_HUNT_SECOND_TARGET_ROI = -10.0
 RESTORE_SL_ROI = -8.0
@@ -183,6 +185,9 @@ class GuardianState(TypedDict, total=False):
     route: str
     needs_ai: bool
     ai_allowed: bool
+    position_age_seconds: float
+    regime_flip_min_hold_seconds: float
+    regime_flip_min_loss_roi: float
     badge: str
 
     # AI decision
@@ -394,13 +399,34 @@ def deterministic_ai_fallback(state: GuardianState) -> dict[str, Any]:
 
     if flip:
         if roi < 0:
+            age_s = _f(state.get("position_age_seconds"), -1.0)
+            min_hold_s = _f(
+                state.get("regime_flip_min_hold_seconds"),
+                REGIME_FLIP_MIN_HOLD_SECONDS,
+            )
+            min_loss_roi = _f(
+                state.get("regime_flip_min_loss_roi"), REGIME_FLIP_MIN_LOSS_ROI
+            )
+            if (age_s < 0 or age_s >= min_hold_s) and roi <= min_loss_roi:
+                return {
+                    "action": ACTION_REGIME_FLIP_EXIT,
+                    "target_sl_roi": None,
+                    "confidence": 0.90,
+                    "reasoning": (
+                        f"{state.get('flip_reason') or 'confirmed regime flip'}; "
+                        f"immediate reduce-only exit at {roi:+.2f}% ROI "
+                        "(WIDEN_SL forbidden on regime flip)"
+                    ),
+                    "regime_flipped": True,
+                }
             return {
-                "action": ACTION_REGIME_FLIP_EXIT,
+                "action": ACTION_HOLD,
                 "target_sl_roi": None,
-                "confidence": 0.90,
+                "confidence": 0.65,
                 "reasoning": (
-                    f"{state.get('flip_reason') or 'confirmed regime flip'}; "
-                    f"immediate reduce-only exit at {roi:+.2f}% ROI (WIDEN_SL forbidden on regime flip)"
+                    f"{state.get('flip_reason') or 'early regime-flip signal'}; "
+                    f"holding inside confirmation buffer (age={age_s:.0f}s, "
+                    f"ROI={roi:+.2f}%)"
                 ),
                 "regime_flipped": True,
             }
@@ -757,10 +783,38 @@ def create_guardian_graph(
                 "badge": f"🚨 Hard Risk Cut | {roi:+.2f}% ROI",
             }
 
-        # 2. Confirmed 5m/15m structural reversal against a losing position: cut immediately.
+        # 2. Confirmed 5m/15m structural reversal against a losing position.
+        #    Confirmation buffer: do not cut on the same 15m candle that was
+        #    already known before entry, and do not fee-burn on <1.5% noise.
         if (flip or flip_15m) and roi < 0:
-            action = ACTION_REGIME_FLIP_EXIT
+            age_s = _f(state.get("position_age_seconds"), -1.0)
+            min_hold_s = _f(
+                state.get("regime_flip_min_hold_seconds"),
+                REGIME_FLIP_MIN_HOLD_SECONDS,
+            )
+            min_loss_roi = _f(
+                state.get("regime_flip_min_loss_roi"), REGIME_FLIP_MIN_LOSS_ROI
+            )
+            age_ok = age_s < 0 or age_s >= min_hold_s
+            loss_ok = roi <= min_loss_roi
             reason_txt = flip_15m_reason if flip_15m else flip_reason
+            if not (age_ok and loss_ok):
+                return {
+                    "zone": "REGIME_FLIP_BUFFER",
+                    "route": "end",
+                    "needs_ai": False,
+                    "action": ACTION_HOLD,
+                    "target_sl_roi": None,
+                    "confidence": 0.8,
+                    "reasoning": (
+                        f"{reason_txt or 'early regime-flip signal'} suppressed by "
+                        f"confirmation buffer (age={age_s:.0f}s/required {min_hold_s:.0f}s, "
+                        f"ROI={roi:+.2f}%/required <= {min_loss_roi:+.2f}%)"
+                    ),
+                    "regime_flip_confirmed": True,
+                    "badge": "🛡️ Flip Buffer | Waiting for full 15m candle / loss threshold",
+                }
+            action = ACTION_REGIME_FLIP_EXIT
             return {
                 "zone": "REGIME_FLIP_CUT",
                 "route": "execute",
@@ -770,7 +824,8 @@ def create_guardian_graph(
                 "confidence": 1.0,
                 "reasoning": (
                     f"{reason_txt or 'confirmed 5m/15m regime flip'}; position is fighting a "
-                    f"confirmed trend reversal at {roi:+.2f}% ROI — cutting via reduce-only close"
+                    f"confirmed trend reversal at {roi:+.2f}% ROI after {age_s:.0f}s hold — "
+                    "cutting via reduce-only close"
                 ),
                 "regime_flip_confirmed": True,
                 "badge": f"🚨 Regime Flip Hard Exit | {roi:+.2f}% ROI",
@@ -989,7 +1044,18 @@ Respond with EXACT JSON only:
         # Safety override: a confirmed regime flip against a losing position
         # must never be held/widened just because the LLM prefers patience.
         if bool(state.get("regime_flipped")) and _f(state.get("unrealized_roi")) < 0:
-            if action != ACTION_EXIT:
+            age_s = _f(state.get("position_age_seconds"), -1.0)
+            min_hold_s = _f(
+                state.get("regime_flip_min_hold_seconds"),
+                REGIME_FLIP_MIN_HOLD_SECONDS,
+            )
+            min_loss_roi = _f(
+                state.get("regime_flip_min_loss_roi"), REGIME_FLIP_MIN_LOSS_ROI
+            )
+            exit_ready = (age_s < 0 or age_s >= min_hold_s) and (
+                _f(state.get("unrealized_roi")) <= min_loss_roi
+            )
+            if exit_ready and action != ACTION_EXIT:
                 action = ACTION_EXIT
                 parsed = {
                     **parsed,
