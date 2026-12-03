@@ -10,7 +10,7 @@ from services.strategy_service import CMacDUltMTF, StrategyService
 def _make_df(closes: list[float]) -> pd.DataFrame:
     """Create a minimal OHLC DataFrame from a list of closing prices."""
     n = len(closes)
-    dates = pd.date_range("2026-01-01", periods=n, freq="5m")
+    dates = pd.date_range("2026-01-01", periods=n, freq="5min")
     highs = [c + 1.0 for c in closes]
     lows = [c - 1.0 for c in closes]
     opens_ = [c - 0.5 for c in closes]

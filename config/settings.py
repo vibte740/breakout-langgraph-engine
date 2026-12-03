@@ -66,8 +66,12 @@ class Settings(BaseSettings):
     webhook_max_retries: int = Field(default=3, description="Max webhook retry attempts")
     webhook_retry_delay: float = Field(default=0.5, description="Base retry delay (seconds)")
     webhook_margin_usdt: float = Field(default=0.0, description="Deprecated fixed margin; receiver now sizes from balance_pct")
-    position_balance_pct: float = Field(default=0.25, description="Fraction of target account balance used as initial margin per trade")
+    position_balance_pct: float = Field(default=0.50, description="Fraction of target account balance used as initial margin per trade")
     live_webhook_mode: Literal["all", "broker"] = Field(default="all", description="Dispatch LIVE signals to /webhook/all (dual-mode) or /webhook/{broker}")
+
+    # Broker-specific position sizing
+    binance_balance_pct: float = Field(default=0.20, description="Fraction of Binance account balance used as initial margin per trade (20%)")
+    binance_leverage: int = Field(default=8, description="Isolated leverage for Binance perpetual scalps")
 
     # Risk Parameters (1m trigger / 5m-15m structure)
     risk_per_trade_pct: float = Field(default=1.0, description="Risk per trade as % of equity")
@@ -75,10 +79,10 @@ class Settings(BaseSettings):
     atr_multiplier_sl: float = Field(default=1.35, description="ATR(1m) multiplier for Stop Loss")
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
     min_risk_reward: float = Field(default=1.2, description="Minimum blended risk:reward ratio (fast 1m scalping)")
-    # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated default)
-    sl_roi_pct: float = Field(default=0.08, description="Stop-loss ROI fraction (8% of margin -> 1.60% price at 5x)")
-    tp1_roi_pct: float = Field(default=0.08, description="TP1 ROI fraction (8% of margin -> 1.60% price at 5x)")
-    tp2_roi_pct: float = Field(default=0.12, description="TP2 ROI fraction (12% of margin -> 2.40% price at 5x)")
+    # Deterministic ROI-based brackets (ROI measured on margin, 8x isolated default)
+    sl_roi_pct: float = Field(default=0.08, description="Stop-loss ROI fraction (8% of margin -> 1.00% price at 8x)")
+    tp1_roi_pct: float = Field(default=0.08, description="TP1 ROI fraction (8% of margin -> 1.00% price at 8x)")
+    tp2_roi_pct: float = Field(default=0.12, description="TP2 ROI fraction (12% of margin -> 1.50% price at 8x)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
@@ -86,8 +90,8 @@ class Settings(BaseSettings):
     tp1_atr_min_mult: float = Field(default=0.70, description="Minimum ATR(5m) multiple for TP1")
     tp2_atr_min_mult: float = Field(default=1.30, description="Minimum ATR(5m) multiple for TP2")
     tp3_atr_min_mult: float = Field(default=2.10, description="Minimum ATR(5m) multiple for TP3")
-    tp1_close_pct: float = Field(default=0.50, description="Fraction closed at TP1 (50%)")
-    tp2_close_pct: float = Field(default=0.50, description="Fraction closed at TP2 (remaining 50%)")
+    tp1_close_pct: float = Field(default=0.60, description="Fraction closed at TP1 (60%)")
+    tp2_close_pct: float = Field(default=0.40, description="Fraction closed at TP2 (remaining 40%)")
     tp3_close_pct: float = Field(default=0.0, description="Fraction closed at TP3 (0%: TP2 closes the position)")
     sl_min_pct: float = Field(default=0.0035, description="Minimum SL distance as fraction of entry (0.35%)")
     sl_max_atr_mult: float = Field(default=2.0, description="Hard cap on SL distance in ATR(1m) multiples")
@@ -99,8 +103,8 @@ class Settings(BaseSettings):
     trailing_atr_mult_5m: float = Field(default=0.75, description="5m ATR trailing distance when momentum weakens post-TP1")
     exchange_order_sync_enabled: bool = Field(default=True, description="Sync reduceOnly SL/TP orders on active demo exchange")
     breakout_lookback: int = Field(default=10, description="Donchian channel lookback period (fast 1m trigger)")
-    volume_spike_multiplier: float = Field(default=1.75, description="Volume spike threshold multiplier (closed-candle volume)")
-    min_breakout_volume_multiplier: float = Field(default=1.75, description="Minimum closed-1m breakout volume (x 20-bar avg)")
+    volume_spike_multiplier: float = Field(default=1.35, description="Volume spike threshold multiplier (closed-candle volume)")
+    min_breakout_volume_multiplier: float = Field(default=1.35, description="Minimum closed-1m breakout volume (x 20-bar avg)")
     min_candle_body_ratio: float = Field(default=0.35, description="Min directional candle body / range ratio")
     require_candle_body: bool = Field(default=False, description="Require clean directional candle body (off to restore trade flow)")
     max_breakout_wick_ratio: float = Field(default=0.35, description="Max rejection wick as fraction of closed 5m candle range")
@@ -109,11 +113,11 @@ class Settings(BaseSettings):
     impulse_window_seconds: float = Field(default=30.0, description="Max seconds after the 5m close to enter the impulse")
     max_entry_chase_atr_mult: float = Field(default=0.25, description="Max ATR(5m) chase from the 5m breakout candle close")
     enable_macd_fallback: bool = Field(default=False, description="Allow MACD fallback signals (still must pass the closed-candle impulse gate)")
-    max_concurrent_positions: int = Field(default=15, description="Max concurrent open positions across all broker/mode slots")
-    max_position_notional_usd: float = Field(default=250.0, description="Hard cap per-position notional in USD (50 USDT margin at 5x)")
+    # Position Sizing: 50% balance margin, 8x isolated leverage, no hard caps
+    max_position_notional_usd: float = Field(default=0.0, description="Hard cap per-position notional in USD (0 = disabled, balance_pct sizing is authoritative)")
     min_position_notional_usd: float = Field(default=75.0, description="Minimum per-position notional in USD (15 USDT margin at 5x)")
     min_position_margin_usdt: float = Field(default=15.0, description="Minimum initial margin per position in USDT")
-    max_position_margin_usdt: float = Field(default=50.0, description="Maximum initial margin per position in USDT")
+    max_position_margin_usdt: float = Field(default=0.0, description="Maximum initial margin per position in USDT (0 = disabled, 90% balance cap applies)")
     min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
     blocked_symbols: str = Field(default="LIGHTUSDT,BARDUSDT,HANAUSDT,AGTUSDT,AKEUSDT", description="Comma-separated perpetual tickers blocked from entries")
 
@@ -147,10 +151,10 @@ class Settings(BaseSettings):
     live_discovery_max_depth_checks: int = Field(default=20, description="Max orderbook depth checks per discovery refresh")
     live_discovery_max_candidates: int = Field(default=120, description="Cap on live-discovered candidates per refresh")
 
-    # 50% balance margin cap + 5x isolated leverage guard
-    target_leverage: int = Field(default=5, description="Target isolated leverage for perpetual scalps")
+    # 50% balance margin cap + 8x isolated leverage guard
+    target_leverage: int = Field(default=8, description="Target isolated leverage for perpetual scalps")
     max_total_margin_pct: float = Field(default=0.50, description="Max total used margin as fraction of account balance")
-    max_sl_distance_pct: float = Field(default=0.045, description="Max SL distance from entry for 5x safety (4.5%)")
+    max_sl_distance_pct: float = Field(default=0.045, description="Max SL distance from entry for 8x safety (4.5%)")
 
     # Scanner Configuration
     scan_interval_minutes: int = Field(default=60, description="Hourly trending scan interval")
@@ -163,11 +167,12 @@ class Settings(BaseSettings):
     ai_gatekeeper_max_concurrency: int = Field(default=3, description="Max concurrent AI gatekeeper calls")
     webhook_cooldown_seconds: int = Field(default=900, description="Per-symbol cooldown between webhook dispatches (any direction)")
     use_closed_candles: bool = Field(default=True, description="Evaluate only fully closed candles (excludes forming candle)")
-    default_leverage: int = Field(default=5, description="Default perpetual leverage (5x isolated target)")
+    default_leverage: int = Field(default=8, description="Default perpetual leverage (8x isolated target)")
     margin_mode: str = Field(default="isolated", description="Perpetual margin mode (isolated/cross)")
     top_trending_limit: int = Field(default=20, description="Number of trending coins to monitor")
     min_24h_volume_usd: float = Field(default=5_000_000, description="Minimum 24h volume in USD")
     min_market_cap_usd: float = Field(default=500_000_000.0, description="Minimum coin market cap in USD ($500M)")
+    max_concurrent_positions: int = Field(default=15, description="Max concurrent open positions across all broker/mode slots")
 
     # Timeframes: 5m closed-candle confirmation + 15m bias
     primary_timeframe: str = Field(default="5m", description="Closed-candle confirmation timeframe")

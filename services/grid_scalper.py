@@ -8,8 +8,6 @@ from typing import Any, Iterable, Literal
 import pandas as pd
 
 from services.risk_guards import (
-    MAX_MARGIN_USDT,
-    MAX_NOTIONAL_USDT,
     MIN_NOTIONAL_USDT,
     is_symbol_eligible,
 )
@@ -148,15 +146,15 @@ def build_grid_plan(
     symbol: str,
     current_price: float,
     regime: GridRegime,
-    leverage: int = 5,
-    max_notional_usdt: float = MAX_NOTIONAL_USDT,
-    max_margin_usdt: float = MAX_MARGIN_USDT,
+    leverage: int = 8,
+    max_notional_usdt: float = 0.0,
+    max_margin_usdt: float = 0.0,
     min_notional_usdt: float = MIN_NOTIONAL_USDT,
     market_cap_usd: float | None = None,
     spread_pct: float | None = None,
     blocked: Iterable[str] | None = None,
 ) -> GridPlan:
-    """Build a 4-rung post-only grid within the $75-$250 notional envelope."""
+    """Build a 4-rung post-only grid within the $75+ notional envelope (no hard cap)."""
     ok, reason = is_symbol_eligible(
         symbol, market_cap_usd, spread_pct, blocked=blocked
     )

@@ -96,6 +96,15 @@ class WebhookService:
         if not self.settings.webhook_url:
             return {"success": False, "error": "Webhook URL not configured"}
 
+        # Determine broker-specific sizing
+        broker = str(payload.get("exchange") or "").strip().lower()
+        if broker == "binance":
+            balance_pct = float(getattr(self.settings, "binance_balance_pct", 0.20) or 0.20)
+            leverage = int(getattr(self.settings, "binance_leverage", 8) or 8)
+        else:
+            balance_pct = float(getattr(self.settings, "position_balance_pct", 0.50) or 0.50)
+            leverage = int(getattr(self.settings, "target_leverage", 8) or 8)
+
         # Inject the shared webhook secret into the JSON body — the execution
         # receiver validates payload["secret"] (not just the HMAC header).
         if isinstance(payload, dict):
@@ -104,12 +113,8 @@ class WebhookService:
                 "origin": str(payload.get("origin") or "lg").strip() or "lg",
                 "mode": "LIVE",
                 "size_mode": "balance_pct",
-                "balance_pct": float(
-                    getattr(self.settings, "position_balance_pct", 0.25) or 0.25
-                ),
-                "leverage": int(
-                    getattr(self.settings, "target_leverage", 5) or 5
-                ),
+                "balance_pct": balance_pct,
+                "leverage": leverage,
                 "margin_mode": "isolated",
                 "market_type": "PERPETUAL",
             }

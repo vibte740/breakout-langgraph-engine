@@ -13,9 +13,9 @@ DEFAULT_BLOCKED_SYMBOLS = {
 MIN_MARKET_CAP_USD = 500_000_000.0
 MAX_SPREAD_PCT = 0.0004
 MIN_MARGIN_USDT = 15.0
-MAX_MARGIN_USDT = 50.0
+# MAX_MARGIN_USDT = 50.0  # REMOVED: no hard cap, 50% balance sizing with 90% max_total_margin_pct guard
+# MAX_NOTIONAL_USDT = 250.0  # REMOVED: no hard cap, 50% balance * 8x leverage sizing
 MIN_NOTIONAL_USDT = 75.0
-MAX_NOTIONAL_USDT = 250.0
 MANUAL_CLOSE_MIN_NET_PNL = 0.80
 
 
@@ -65,22 +65,22 @@ def clamp_trade_margin(
     margin_usdt: float,
     *,
     min_margin_usdt: float = MIN_MARGIN_USDT,
-    max_margin_usdt: float = MAX_MARGIN_USDT,
+    # max_margin_usdt removed: 50% balance sizing with 90% max_total_margin_pct guard handles cap
 ) -> float:
-    """Clamp initial margin into [$15, $50] (caller verifies free balance)."""
-    return min(max(float(margin_usdt), float(min_margin_usdt)), float(max_margin_usdt))
+    """Clamp initial margin floor at $15 (caller verifies free balance and 90% cap)."""
+    return max(float(margin_usdt), float(min_margin_usdt))
 
 
 def clamp_trade_notional(
     notional_usdt: float,
     *,
     min_notional_usdt: float = MIN_NOTIONAL_USDT,
-    max_notional_usdt: float = MAX_NOTIONAL_USDT,
+    # max_notional_usdt removed: 50% balance * 8x leverage sizing handles cap
 ) -> float:
     notional = float(notional_usdt)
     if notional < min_notional_usdt:
         raise ValueError("notional_below_minimum")
-    return min(notional, max_notional_usdt)
+    return notional
 
 
 def manual_close_allowed(
