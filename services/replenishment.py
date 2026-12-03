@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 ACTIVE_BROKERS = ("binance", "bybit", "okx")
 _LIVE_COUNT_CACHE: dict[str, Any] = {"ts": 0.0, "counts": {}}
+_LIVE_SNAPSHOT_CACHE: dict[str, Any] = {"ts": 0.0, "data": {}}
 
 
 def broker_open_counts(positions: Iterable[Any] | Mapping[str, Any]) -> dict[str, int]:
@@ -59,31 +60,43 @@ def _live_positions_url(webhook_url: str) -> str:
         return ""
 
 
-async def fetch_live_broker_counts(settings: Any, ttl_seconds: float = 5.0) -> dict[str, int]:
-    """Return Bybit/OKX LIVE open-position counts from the receiver (cached)."""
+async def fetch_live_snapshot(settings: Any, ttl_seconds: float = 5.0) -> dict[str, Any]:
+    """Return live open positions, counts and balances for all brokers (cached)."""
     now = time.monotonic()
-    if now - float(_LIVE_COUNT_CACHE.get("ts") or 0.0) < ttl_seconds:
-        return dict(_LIVE_COUNT_CACHE.get("counts") or {})
+    cached = _LIVE_SNAPSHOT_CACHE.get("data") or {}
+    if now - float(_LIVE_SNAPSHOT_CACHE.get("ts") or 0.0) < ttl_seconds and cached:
+        return dict(cached)
     url = _live_positions_url(getattr(settings, "webhook_url", ""))
     secret = str(getattr(settings, "webhook_secret", "") or "")
     if not url or not secret:
-        return {}
+        return dict(cached)
     try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
+        async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.post(url, json={"secret": secret})
             resp.raise_for_status()
             data = resp.json()
+        _LIVE_SNAPSHOT_CACHE["ts"] = now
+        _LIVE_SNAPSHOT_CACHE["data"] = data
         counts = {
             str(k).lower(): int(v)
             for k, v in (data.get("counts") or {}).items()
-            if str(k).lower() in {"bybit", "okx"}
+            if str(k).lower() in set(ACTIVE_BROKERS)
         }
         _LIVE_COUNT_CACHE["ts"] = now
         _LIVE_COUNT_CACHE["counts"] = counts
-        return dict(counts)
+        return dict(data)
     except Exception as exc:
-        logger.debug(f"Live broker count fetch failed: {exc}")
+        logger.debug(f"Live broker snapshot fetch failed: {exc}")
+        return dict(cached)
+
+
+async def fetch_live_broker_counts(settings: Any, ttl_seconds: float = 5.0) -> dict[str, int]:
+    """Return live open-position counts for Binance/Bybit/OKX from the receiver."""
+    now = time.monotonic()
+    if now - float(_LIVE_COUNT_CACHE.get("ts") or 0.0) < ttl_seconds:
         return dict(_LIVE_COUNT_CACHE.get("counts") or {})
+    await fetch_live_snapshot(settings, ttl_seconds=ttl_seconds)
+    return dict(_LIVE_COUNT_CACHE.get("counts") or {})
 
 
 class ReplenishTracker:

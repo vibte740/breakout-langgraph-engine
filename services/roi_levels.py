@@ -3,15 +3,20 @@
 Formula (ROI is measured on margin, 5x isolated default):
     price_move_pct = roi_pct / leverage
 
+Current live profile (5x isolated):
+    SL  = 15% ROI -> 3.00% price move
+    TP1 = 10% ROI -> 2.00% price move (close 50%)
+    TP2 = 15% ROI -> 3.00% price move (close remaining 50%)
+
 LONG:
-    sl  = entry * (1 - 0.08 / L)   # 8% ROI = 1.60% price at 5x
-    tp1 = entry * (1 + 0.08 / L)   # 8% ROI = 1.60% price at 5x (close 50%)
-    tp2 = entry * (1 + 0.12 / L)   # 12% ROI = 2.40% price at 5x (close 50%)
+    sl  = entry * (1 - 0.15 / L)
+    tp1 = entry * (1 + 0.10 / L)
+    tp2 = entry * (1 + 0.15 / L)
 
 SHORT:
-    sl  = entry * (1 + 0.08 / L)
-    tp1 = entry * (1 - 0.08 / L)
-    tp2 = entry * (1 - 0.12 / L)
+    sl  = entry * (1 + 0.15 / L)
+    tp1 = entry * (1 - 0.10 / L)
+    tp2 = entry * (1 - 0.15 / L)
 """
 from __future__ import annotations
 
@@ -19,9 +24,9 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 import math
 
-SL_ROI_PCT = 0.08
-TP1_ROI_PCT = 0.08
-TP2_ROI_PCT = 0.12
+SL_ROI_PCT = 0.15
+TP1_ROI_PCT = 0.10
+TP2_ROI_PCT = 0.15
 
 
 @dataclass(frozen=True)
@@ -64,8 +69,8 @@ def compute_roi_levels(
         raise ValueError("entry_price must be a positive finite number")
     if not math.isfinite(lev) or lev < 1:
         raise ValueError("leverage must be >= 1")
-    if not (0 < sl_roi_pct <= tp1_roi_pct < tp2_roi_pct):
-        raise ValueError("ROI targets must satisfy 0 < SL <= TP1 < TP2")
+    if not (0 < float(sl_roi_pct) and 0 < tp1_roi_pct < tp2_roi_pct):
+        raise ValueError("ROI targets must satisfy SL > 0 and 0 < TP1 < TP2")
 
     sl_move = float(sl_roi_pct) / lev
     tp1_move = float(tp1_roi_pct) / lev

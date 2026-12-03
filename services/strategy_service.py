@@ -461,13 +461,22 @@ class StrategyService:
         resistance_15m: float,
         support_15m: float,
     ) -> tuple[bool, str]:
-        """Reject if an opposing 15m swing sits between entry and TP1."""
+        """Reject if an opposing swing sits too close to entry before TP1.
+
+        SHORTs use the relaxed ``underlying_support_blocks_tp1`` rule: a support
+        swing only blocks when it is closer to entry than 50% of the entry-to-
+        TP1 distance. A major swing near/at TP1 no longer blocks an otherwise
+        valid downtrend continuation.
+        """
         if direction == "long":
             if 0 < resistance_15m < tp1_price and resistance_15m > entry_price:
                 return False, "opposing_15m_resistance_before_tp1"
         else:
-            if 0 < support_15m < entry_price and support_15m > tp1_price:
-                return False, "opposing_15m_support_before_tp1"
+            tp_distance = abs(float(entry_price) - float(tp1_price))
+            if 0 < support_15m < entry_price:
+                support_distance = float(entry_price) - float(support_15m)
+                if tp_distance > 0 and support_distance < 0.50 * tp_distance:
+                    return False, "opposing_15m_support_before_tp1"
         return True, "clear_path"
 
     def detect_breakout(
@@ -636,6 +645,147 @@ class StrategyService:
         )
         self._apply_candle_metadata(signal, candle, direction)
         _mark("signal", direction=direction, breakout_strength=breakout_strength)
+        return signal
+
+    @staticmethod
+    def _vwap_from_ohlcv(market_data: MarketData, period: int = 20) -> float:
+        """Volume-weighted average price from the most recent closed candles."""
+        rows = list(getattr(market_data, "ohlcv", []) or [])[-max(2, period):]
+        pv = 0.0
+        vol = 0.0
+        for row in rows:
+            try:
+                typical = (float(row.high) + float(row.low) + float(row.close)) / 3.0
+                v = float(row.volume)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if v <= 0:
+                continue
+            pv += typical * v
+            vol += v
+        return (pv / vol) if vol > 0 else 0.0
+
+    def detect_short_continuation(
+        self,
+        market_data: MarketData,
+        diagnostics: dict[str, Any] | None = None,
+        *,
+        min_volume_ratio: float = 0.75,
+        min_rsi: float = 20.0,
+        max_chase_atr_mult: float = 0.60,
+    ) -> BreakoutSignal | None:
+        """Detect a bearish 5m trend-continuation or pullback SHORT.
+
+        Unlike the strict Donchian breakout path, this allows a closed bearish
+        5m candle while price is below EMA20 < EMA50 or below VWAP and the
+        5m/15m bias is bearish. Only extreme RSI < 20 capitulation is rejected.
+        """
+        current_price = float(market_data.current_price or 0.0)
+        candle = self._last_closed_candle(market_data)
+        atr = float(market_data.atr or 0.0)
+        ema20 = float(market_data.ema_20 or 0.0)
+        ema50 = float(market_data.ema_50 or 0.0)
+        vwap = self._vwap_from_ohlcv(market_data)
+        volume_ratio = (
+            (float(candle["volume"]) if candle else market_data.volume_current)
+            / market_data.volume_avg_20
+            if market_data.volume_avg_20 > 0
+            else 0.0
+        )
+
+        def _mark(reason: str, **extra: Any) -> None:
+            if diagnostics is not None:
+                diagnostics.update(reason=reason, volume_ratio=volume_ratio, **extra)
+
+        if current_price <= 0 or atr <= 0 or not candle:
+            _mark("short_continuation_no_data")
+            return None
+
+        ema_stack_bear = 0 < ema20 < ema50 and current_price < ema20
+        vwap_bear = vwap > 0 and current_price < vwap
+        bias_bear = market_data.bias_5m_trend == "bearish" and market_data.bias_15m_trend == "bearish"
+        htf_bear = market_data.bias_5m_trend == "bearish" or market_data.bias_15m_trend == "bearish"
+
+        if not ((ema_stack_bear and (bias_bear or htf_bear)) or (vwap_bear and bias_bear)):
+            _mark(
+                "short_continuation_trend_not_bearish",
+                bias_5m=market_data.bias_5m_trend,
+                bias_15m=market_data.bias_15m_trend,
+                ema_stack_bear=ema_stack_bear,
+                vwap_bear=vwap_bear,
+            )
+            return None
+
+        # Closed candle must confirm downside momentum, but a shallow pullback
+        # candle below the bearish EMA stack is also tradable.
+        candle_close = float(candle["close"])
+        candle_open = float(candle["open"])
+        prior_close = candle_close
+        if len(market_data.ohlcv) >= 2:
+            try:
+                prior_close = float(market_data.ohlcv[-2].close)
+            except (TypeError, ValueError, AttributeError):
+                prior_close = candle_close
+        bearish_body = candle_close < candle_open
+        lower_close = candle_close < prior_close
+        if not (bearish_body or lower_close):
+            _mark("short_continuation_candle_not_bearish")
+            return None
+
+        if volume_ratio < float(min_volume_ratio):
+            _mark("short_continuation_volume", required=min_volume_ratio)
+            return None
+
+        if float(market_data.rsi or 0.0) < float(min_rsi):
+            _mark("short_continuation_rsi_capitulation", rsi=float(market_data.rsi or 0.0))
+            return None
+
+        if current_price > candle_close + max_chase_atr_mult * atr:
+            _mark(
+                "short_continuation_overextended_bounce",
+                chase_atr=(current_price - candle_close) / atr,
+            )
+            return None
+
+        trigger = candle_close
+        tiers = self.calculate_5m_sl_tp_tiers(
+            entry_price=current_price,
+            direction="short",
+            atr_5m=atr,
+            swing_low_5m=market_data.swing_low_5m or market_data.donchian_low,
+            swing_high_5m=market_data.swing_high_5m or market_data.donchian_high,
+        )
+        signal = BreakoutSignal(
+            symbol=market_data.symbol,
+            direction="short",
+            entry_price=current_price,
+            breakout_price=trigger,
+            breakout_strength=(ema20 - current_price) / atr if atr > 0 else 0.0,
+            volume_ratio=volume_ratio,
+            atr=atr,
+            atr_pct=float(market_data.atr_pct or 0.0),
+            stop_loss=tiers.stop_loss,
+            take_profit=tiers.tp1,
+            take_profit_1=tiers.tp1,
+            take_profit_2=tiers.tp2,
+            take_profit_3=tiers.tp3,
+            breakeven_price=tiers.breakeven_price,
+            risk_reward=tiers.blended_rr,
+            donchian_high=market_data.donchian_high,
+            donchian_low=market_data.donchian_low,
+            confirmed=False,
+            setup_type="short_continuation",
+            bias_5m_trend=market_data.bias_5m_trend,
+            bias_15m_trend=market_data.bias_15m_trend,
+        )
+        self._apply_candle_metadata(signal, candle, "short")
+        _mark(
+            "short_continuation_signal",
+            direction="short",
+            vwap=vwap,
+            ema_stack_bear=ema_stack_bear,
+            vwap_bear=vwap_bear,
+        )
         return signal
 
     def detect_macd_breakout(
@@ -820,7 +970,11 @@ class StrategyService:
     def confirm_breakout(self, signal: BreakoutSignal, market_data: MarketData) -> BreakoutSignal:
         """Confirm breakout on confirmation timeframe (15m) structure & price hold."""
         current_price = market_data.current_price
-        if signal.direction == "long":
+        if getattr(signal, "setup_type", "breakout") == "short_continuation":
+            # A pullback SHORT is valid while live price has not bounced more
+            # than 0.60 ATR above the just-closed bearish trigger candle.
+            confirmed = current_price < signal.breakout_price + 0.60 * float(signal.atr or 0.0)
+        elif signal.direction == "long":
             confirmed = current_price > signal.breakout_price
         else:
             confirmed = current_price < signal.breakout_price

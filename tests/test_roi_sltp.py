@@ -1,4 +1,4 @@
-"""Deterministic 8% ROI SL / 8% ROI TP1 / 12% ROI TP2 tests (5x isolated)."""
+"""Deterministic 15% ROI SL / 10% ROI TP1 / 15% ROI TP2 tests (5x isolated)."""
 from __future__ import annotations
 
 import pytest
@@ -12,14 +12,14 @@ from services.roi_levels import (
 @pytest.mark.parametrize(
     "side,leverage,expected_sl,expected_tp1,expected_tp2",
     [
-        # LONG 5x: 1.60% / 1.60% / 2.40% price moves
-        ("long", 5, 98.40, 101.60, 102.40),
+        # LONG 5x: 3.00% / 2.00% / 3.00% price moves
+        ("long", 5, 97.00, 102.00, 103.00),
         # SHORT 5x
-        ("short", 5, 101.60, 98.40, 97.60),
-        # LONG 10x: 0.80% / 0.80% / 1.20%
-        ("long", 10, 99.20, 100.80, 101.20),
+        ("short", 5, 103.00, 98.00, 97.00),
+        # LONG 10x: 1.50% / 1.00% / 1.50%
+        ("long", 10, 98.50, 101.00, 101.50),
         # SHORT 10x
-        ("short", 10, 100.80, 99.20, 98.80),
+        ("short", 10, 101.50, 99.00, 98.50),
     ],
 )
 def test_exact_roi_levels(side, leverage, expected_sl, expected_tp1, expected_tp2):
@@ -27,9 +27,9 @@ def test_exact_roi_levels(side, leverage, expected_sl, expected_tp1, expected_tp
     assert levels.sl == pytest.approx(expected_sl, abs=1e-9)
     assert levels.tp1 == pytest.approx(expected_tp1, abs=1e-9)
     assert levels.tp2 == pytest.approx(expected_tp2, abs=1e-9)
-    assert levels.sl_price_pct == pytest.approx(0.08 / leverage)
-    assert levels.tp1_price_pct == pytest.approx(0.08 / leverage)
-    assert levels.tp2_price_pct == pytest.approx(0.12 / leverage)
+    assert levels.sl_price_pct == pytest.approx(0.15 / leverage)
+    assert levels.tp1_price_pct == pytest.approx(0.10 / leverage)
+    assert levels.tp2_price_pct == pytest.approx(0.15 / leverage)
 
 
 def test_roi_levels_round_to_tick():
@@ -43,24 +43,24 @@ def test_roi_levels_round_to_tick():
 def test_sui_example_at_5x():
     entry = 1.50
     levels = compute_roi_levels(entry, "long", 5)
-    assert levels.sl == pytest.approx(entry * (1 - 0.08 / 5))
-    assert levels.tp1 == pytest.approx(entry * (1 + 0.08 / 5))
-    assert levels.tp2 == pytest.approx(entry * (1 + 0.12 / 5))
+    assert levels.sl == pytest.approx(entry * (1 - 0.15 / 5))
+    assert levels.tp1 == pytest.approx(entry * (1 + 0.10 / 5))
+    assert levels.tp2 == pytest.approx(entry * (1 + 0.15 / 5))
 
 
 @pytest.mark.parametrize("side", ["long", "short"])
 def test_btc_okx_5x_exact_roi_with_tick_0_1(side):
-    """BTC-USDT-SWAP 5x: exact 8% ROI SL / 8% ROI TP1 / 12% ROI TP2, tick 0.1."""
+    """BTC-USDT-SWAP 5x: exact 15% ROI SL / 10% ROI TP1 / 15% ROI TP2, tick 0.1."""
     entry = 59421.94875
     levels = compute_roi_levels(entry, side, 5, tick_size=0.1)
     if side == "long":
-        expected_sl = round(entry * (1 - 0.08 / 5), 1)
-        expected_tp1 = round(entry * (1 + 0.08 / 5), 1)
-        expected_tp2 = round(entry * (1 + 0.12 / 5), 1)
+        expected_sl = round(entry * (1 - 0.15 / 5), 1)
+        expected_tp1 = round(entry * (1 + 0.10 / 5), 1)
+        expected_tp2 = round(entry * (1 + 0.15 / 5), 1)
     else:
-        expected_sl = round(entry * (1 + 0.08 / 5), 1)
-        expected_tp1 = round(entry * (1 - 0.08 / 5), 1)
-        expected_tp2 = round(entry * (1 - 0.12 / 5), 1)
+        expected_sl = round(entry * (1 + 0.15 / 5), 1)
+        expected_tp1 = round(entry * (1 - 0.10 / 5), 1)
+        expected_tp2 = round(entry * (1 - 0.15 / 5), 1)
     assert levels.sl == pytest.approx(expected_sl, abs=1e-9)
     assert levels.tp1 == pytest.approx(expected_tp1, abs=1e-9)
     assert levels.tp2 == pytest.approx(expected_tp2, abs=1e-9)
@@ -80,7 +80,7 @@ def test_validate_accepts_exact_levels():
 
 
 def test_validate_rejects_random_mismatched_levels():
-    # e.g. a 4.0% ROI SL and 3.26% ROI TP1 instead of 8% / 8% / 12%.
+    # e.g. a 4.0% ROI SL and 3.26% ROI TP1 instead of 15% / 10% / 15%.
     ok, reason = validate_roi_levels(100.0, "long", 5, 96.0, 103.26, 104.0)
     assert ok is False
     assert "invalid_roi_sl_tp" in reason

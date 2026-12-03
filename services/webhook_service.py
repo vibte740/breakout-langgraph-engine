@@ -16,6 +16,7 @@ from tenacity import (
 )
 
 from config.settings import get_settings
+from services.roi_levels import validate_roi_levels
 from services.risk_guards import (
     HARD_MAX_LEVERAGE,
     MAX_MARGIN_USDT,
@@ -77,6 +78,32 @@ class WebhookService:
             except Exception:
                 pass
         return base
+
+    def _validate_roi_bracket(self, payload: dict[str, Any]) -> tuple[bool, str]:
+        """Reject a payload whose SL/TP1/TP2 deviate from the configured ROI profile."""
+        entry = float(payload.get("entry_price") or payload.get("entry") or 0.0)
+        sl = float(payload.get("stop_loss") or payload.get("sl") or 0.0)
+        tp1 = float(payload.get("tp1") or payload.get("take_profit") or 0.0)
+        tp2 = float(payload.get("tp2") or 0.0)
+        if entry <= 0 or sl <= 0 or tp1 <= 0 or tp2 <= 0:
+            # Auto-fallback payloads are completed by the receiver.
+            return True, "roi_levels_not_in_payload"
+        side = str(payload.get("side") or "").strip().lower()
+        try:
+            leverage = float(payload.get("leverage") or 5)
+        except (TypeError, ValueError):
+            leverage = 5.0
+        return validate_roi_levels(
+            entry,
+            side,
+            leverage,
+            sl,
+            tp1,
+            tp2,
+            sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.15)),
+            tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", 0.10)),
+            tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.15)),
+        )
 
     @retry(
         wait=wait_exponential_jitter(initial=0.5, max=3.0),
@@ -144,9 +171,19 @@ class WebhookService:
                 "max_notional_usdt": max_notional,
                 "margin_mode": "isolated",
                 "market_type": "PERPETUAL",
+                "sl_roi_pct": round(float(getattr(self.settings, "sl_roi_pct", 0.15)) * 100.0, 4),
+                "tp1_roi_pct": round(float(getattr(self.settings, "tp1_roi_pct", 0.10)) * 100.0, 4),
+                "tp2_roi_pct": round(float(getattr(self.settings, "tp2_roi_pct", 0.15)) * 100.0, 4),
+                "tp1_close_pct": float(getattr(self.settings, "tp1_close_pct", 0.50)),
+                "tp2_close_pct": float(getattr(self.settings, "tp2_close_pct", 0.50)),
             }
             if self.settings.webhook_secret:
                 payload = {**payload, "secret": self.settings.webhook_secret}
+
+        roi_ok, roi_reason = self._validate_roi_bracket(payload)
+        if not roi_ok:
+            logger.error(f"Webhook blocked: {roi_reason} | payload={payload.get('symbol')}")
+            return {"success": False, "error": roi_reason}
 
         target_url = url or self._resolve_target_url(payload)
 
@@ -170,12 +207,13 @@ class WebhookService:
                 "response": response.json() if response.headers.get("content-type", "").startswith("application/json") else response.text,
             }
         except httpx.HTTPStatusError as e:
-            logger.error(f"Webhook HTTP error: {e.response.status_code} - {e.response.text}")
+            detail = (e.response.text or "")[:300]
+            logger.error(f"Webhook HTTP error: {e.response.status_code} - {detail}")
             return {
                 "success": False,
-                "error": f"HTTP {e.response.status_code}",
+                "error": f"HTTP {e.response.status_code}: {detail}",
                 "status_code": e.response.status_code,
-                "response": e.response.text,
+                "response": detail,
             }
         except httpx.RequestError as e:
             logger.error(f"Webhook network error after retries: {e}")

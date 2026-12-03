@@ -342,7 +342,13 @@ class BreakoutEngine:
         from services.coin_universe_service import CoinUniverseService
         from services.market_service import get_market_service
         from services.position_monitor_service import get_position_monitor
-        from services.replenishment import ReplenishTracker, fetch_live_broker_counts
+        from services.live_status_service import reset_cycle, write_live_status
+        from services.replenishment import (
+            ACTIVE_BROKERS,
+            ReplenishTracker,
+            fetch_live_broker_counts,
+            fetch_live_snapshot,
+        )
 
         settings = get_settings()
         interval = (
@@ -405,17 +411,138 @@ class BreakoutEngine:
 
         fast_task = asyncio.create_task(_fast_profit_floor_loop(), name="profit-floor-1s")
 
+        async def _write_status(
+            cycle_num: int,
+            market_service: Any,
+            demo_counts: dict[str, int],
+            live_counts: dict[str, int],
+            live_snapshot: dict[str, Any],
+            short_brokers: list[str],
+        ) -> None:
+            """Render logs/live_bot_status.txt with positions, balances and decisions."""
+            positions: list[dict[str, Any]] = []
+            for pos in list(pos_monitor.active_positions.values()):
+                positions.append(
+                    {
+                        "broker": getattr(pos, "exchange", ""),
+                        "symbol": getattr(pos, "perp_ticker", "") or getattr(pos, "symbol", ""),
+                        "side": getattr(pos, "direction", ""),
+                        "entry": getattr(pos, "entry_price", 0.0),
+                        "qty": getattr(pos, "remaining_qty", 0.0),
+                        "stop_loss": getattr(pos, "stop_loss", 0.0),
+                        "tp1": getattr(pos, "tp1", 0.0),
+                        "tp2": getattr(pos, "tp2", 0.0),
+                        "unrealized_pnl": getattr(pos, "last_pnl_usdt", None),
+                        "leverage": getattr(pos, "leverage", settings.target_leverage),
+                        "mode": "DEMO" if (settings.demo_only or settings.exchange_sandbox) else "LIVE",
+                    }
+                )
+            for broker, rows in (live_snapshot.get("positions") or {}).items():
+                for row in rows or []:
+                    entry = float(row.get("entry_price") or 0.0)
+                    side = str(row.get("side") or "").lower()
+                    lev = float(row.get("leverage") or settings.target_leverage or 5)
+                    tp1 = float(row.get("take_profit") or 0.0)
+                    tp2 = 0.0
+                    try:
+                        levels = compute_roi_levels(
+                            entry,
+                            side or "short",
+                            lev,
+                            sl_roi_pct=settings.sl_roi_pct,
+                            tp1_roi_pct=settings.tp1_roi_pct,
+                            tp2_roi_pct=settings.tp2_roi_pct,
+                        )
+                        tp2 = levels.tp2
+                        if tp1 <= 0:
+                            tp1 = levels.tp1
+                    except Exception:
+                        pass
+                    positions.append(
+                        {
+                            "broker": broker,
+                            "symbol": row.get("symbol"),
+                            "side": side,
+                            "entry": entry,
+                            "qty": row.get("qty"),
+                            "stop_loss": row.get("stop_loss"),
+                            "tp1": tp1,
+                            "tp2": tp2,
+                            "unrealized_pnl": row.get("unrealized_pnl"),
+                            "leverage": lev,
+                            "mode": "LIVE",
+                        }
+                    )
+
+            counts: dict[str, dict[str, int]] = {}
+            for broker in ACTIVE_BROKERS:
+                demo_n = int(demo_counts.get(broker, 0) or 0)
+                live_n = int(live_counts.get(broker, 0) or 0)
+                counts[broker] = {"demo": demo_n, "live": live_n, "total": demo_n + live_n}
+
+            balances: dict[str, dict[str, Any]] = {}
+            live_balances = live_snapshot.get("balances") or {}
+            for broker in ACTIVE_BROKERS:
+                live_bal = live_balances.get(broker) or {}
+                if live_bal:
+                    balances[broker] = {**live_bal, "mode": "LIVE"}
+                    continue
+                avail = None
+                try:
+                    if market_service is not None:
+                        avail = await asyncio.wait_for(
+                            market_service.fetch_account_balance_usdt(broker),
+                            timeout=2.0,
+                        )
+                except Exception:
+                    avail = None
+                balances[broker] = {
+                    "available": avail,
+                    "equity": avail,
+                    "used_margin": None,
+                    "mode": "DEMO" if (settings.demo_only or settings.exchange_sandbox) else "ENGINE",
+                }
+
+            write_live_status(
+                open_positions=positions,
+                balances=balances,
+                counts=counts,
+                max_positions=int(settings.max_concurrent_positions),
+                short_brokers=short_brokers,
+                engine_mode=(
+                    "DEMO market data + LIVE broker webhooks"
+                    if (settings.demo_only or settings.exchange_sandbox)
+                    else "LIVE"
+                ),
+                deepseek_model=settings.deepseek_model,
+                note=(
+                    f"cycle={cycle_num}; live entry floor is $15 margin / $75 notional at 5x. "
+                    "A broker with insufficient live headroom will reject the order."
+                ),
+            )
+
         try:
             while cycles < (max_cycles or float('inf')):
                 cycles += 1
+                reset_cycle()
                 cycle_started = time.monotonic()
                 short_brokers: list[str] = []
+                market_service: Any = None
+                live_snapshot: dict[str, Any] = {}
+                demo_counts: dict[str, int] = {}
+                live_counts: dict[str, int] = {}
                 try:
                     market_service = await get_market_service()
                     # 1. Reconcile live positions on all brokers at cycle start.
                     #    Vanished positions are purged immediately (post-SL reset).
                     sync_info = await pos_monitor.sync_live_positions(market_service)
-                    live_counts = await fetch_live_broker_counts(settings)
+                    live_snapshot = await fetch_live_snapshot(settings)
+                    live_counts = {
+                        broker: int((live_snapshot.get("counts") or {}).get(broker, 0) or 0)
+                        for broker in ACTIVE_BROKERS
+                    }
+                    if not live_snapshot:
+                        live_counts = await fetch_live_broker_counts(settings)
                     demo_counts, total_counts = replenish.observe(
                         list(pos_monitor.active_positions.values()),
                         live_counts=live_counts,
@@ -423,6 +550,18 @@ class BreakoutEngine:
                     open_now = sum(total_counts.values())
                     max_pos = settings.max_concurrent_positions
                     short_brokers = replenish.short_brokers(total_counts)
+                    # Live execution target: when the receiver snapshot is
+                    # available, replenish the *live* per-broker book (demo
+                    # slots must not mask a broker with zero live positions).
+                    live_short_brokers = short_brokers
+                    if live_snapshot.get("counts"):
+                        live_short_brokers = [
+                            broker
+                            for broker in ACTIVE_BROKERS
+                            if int(live_counts.get(broker, 0) or 0)
+                            < int(getattr(settings, "min_positions_per_broker", 3) or 3)
+                        ]
+                        short_brokers = live_short_brokers
                     action = (
                         "REPLENISHING"
                         if short_brokers
@@ -523,6 +662,17 @@ class BreakoutEngine:
                     f"Cycle {cycles} done in {elapsed:.1f}s "
                     f"({len(candidates)} coins, {open_count} open)"
                 )
+                try:
+                    await _write_status(
+                        cycles,
+                        market_service,
+                        demo_counts,
+                        live_counts,
+                        live_snapshot,
+                        short_brokers,
+                    )
+                except Exception as status_err:
+                    logger.warning(f"live_bot_status write failed: {status_err}")
 
                 if cycles >= (max_cycles or float('inf')):
                     break

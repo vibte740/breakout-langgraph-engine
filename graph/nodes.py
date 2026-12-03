@@ -29,6 +29,7 @@ from services.llm_service import (
     format_llm_error,
     normalize_action,
 )
+from services.live_status_service import record_candidate, record_gatekeeper
 from services.market_service import MarketService, get_market_service
 from services.roi_levels import compute_roi_levels, validate_roi_levels
 from services.strategy_service import StrategyService, create_strategy_service
@@ -41,6 +42,22 @@ logger = logging.getLogger(__name__)
 # MAX_CONCURRENT_POSITIONS (e.g. open 6 when the cap is 5).
 _PENDING_ENTRY_LOCK = asyncio.Lock()
 _PENDING_ENTRIES = 0
+
+
+def _impulse_limits(settings: Any, direction: str) -> tuple[float, float]:
+    """Return (max_age_seconds, max_chase_atr) for the signal direction.
+
+    SHORTs use the wider 45s / 0.60 ATR downtrend-continuation execution window.
+    """
+    if str(direction or "").strip().lower() == "short":
+        return (
+            float(getattr(settings, "short_impulse_window_seconds", 45.0)),
+            float(getattr(settings, "short_max_entry_chase_atr_mult", 0.60)),
+        )
+    return (
+        float(getattr(settings, "impulse_window_seconds", 45.0)),
+        float(getattr(settings, "max_entry_chase_atr_mult", 0.25)),
+    )
 
 
 # --- Node: Fetch Market Data ---
@@ -183,14 +200,41 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
     
     for symbol in symbols:
         market_data = market_data_dict.get(symbol)
+        status_reason = "no_market_data"
+        status_direction = ""
         if not market_data:
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="evaluate",
+                reason=status_reason,
+            )
             breakout_signals[symbol] = None
             continue
         
         # --- Step 1: Donchian channel breakout (existing logic) ---
         diagnostics: dict[str, Any] = {}
         signal = strategy_service.detect_breakout(market_data, diagnostics=diagnostics)
-        
+
+        # --- Step 1b: Bearish 5m trend-continuation / pullback SHORT. This
+        # bypasses the strict fresh-Donchian requirement while still requiring
+        # a closed bearish candle in a confirmed 5m/15m downtrend. ---
+        if not signal and getattr(settings, "enable_short_continuation", True):
+            short_diags: dict[str, Any] = {}
+            signal = strategy_service.detect_short_continuation(
+                market_data,
+                diagnostics=short_diags,
+                min_volume_ratio=float(
+                    getattr(settings, "short_continuation_min_volume_ratio", 0.75)
+                ),
+                min_rsi=float(getattr(settings, "short_continuation_min_rsi", 20.0)),
+                max_chase_atr_mult=float(
+                    getattr(settings, "short_max_entry_chase_atr_mult", 0.60)
+                ),
+            )
+            if signal:
+                diagnostics = short_diags
+
         # --- Step 2: Optional MACD fallback (off by default). Any fallback
         # signal still has to carry the same closed-5m candle metadata and pass
         # the downstream 30s impulse gate. ---
@@ -220,13 +264,17 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
         if not signal:
             # Combine reasons for transparent logging
             skip_reason = diagnostics.get("reason", "no_breakout")
+            status_reason = skip_reason
             gate_logger.bind(symbol=symbol, reason=skip_reason).debug(
                 "entry skip | {sym} reason={reason} vol={vol:.2f}x",
                 sym=symbol, reason=skip_reason, vol=diagnostics.get("volume_ratio", 0.0),
             )
+        else:
+            status_direction = signal.direction
         
         # Session/funding guard runs before any LLM call or execution.
         if signal and not session_ok:
+            status_reason = session_reason
             gate_logger.bind(symbol=symbol, reason=session_reason).info(
                 "entry skip | {sym} reason={reason} session_guard",
                 sym=symbol,
@@ -262,6 +310,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             elif spread_pct is not None and spread_pct > float(getattr(settings, "max_spread_pct", 0.0004)):
                 block_reason = "bid_ask_spread_above_0.04pct"
             if block_reason:
+                status_reason = block_reason
                 gate_logger.bind(symbol=symbol, reason=block_reason).warning(
                     "entry skip | {sym} reason={reason} market_cap={mc:.0f} spread={spread}",
                     sym=ticker,
@@ -278,17 +327,17 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             # Confirm on higher timeframe
             signal = strategy_service.confirm_breakout(signal, market_data)
 
-            # Deterministic ROI brackets: exact 8% ROI SL, 8% ROI TP1 and
-            # 12% ROI TP2 at 5x isolated leverage (1.60% / 1.60% / 2.40% price).
+            # Deterministic ROI brackets: exact 15% ROI SL, 10% ROI TP1 and
+            # 15% ROI TP2 at 5x isolated leverage (3.00% / 2.00% / 3.00% price).
             if getattr(settings, "use_roi_sl_tp", True):
                 try:
                     levels = compute_roi_levels(
                         signal.entry_price,
                         signal.direction,
                         getattr(settings, "target_leverage", settings.default_leverage),
-                        sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                        tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.08),
-                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.12),
+                        sl_roi_pct=getattr(settings, "sl_roi_pct", 0.15),
+                        tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
+                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
                     )
                     signal.stop_loss = levels.sl
                     signal.take_profit = levels.tp1
@@ -306,11 +355,31 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                     )
                     signal.risk_reward = blended
                 except Exception as roi_exc:
+                    status_reason = "roi_level_error"
                     gate_logger.bind(symbol=symbol, reason="roi_level_error").warning(
                         "roi level computation failed | {sym} error={err}", sym=symbol, err=roi_exc
                     )
                     signal = None
             if signal is None:
+                record_candidate(
+                    symbol=symbol,
+                    exchange=state.get("exchange", ""),
+                    stage="evaluate",
+                    direction=status_direction,
+                    reason=status_reason or "roi_level_error",
+                )
+                breakout_signals[symbol] = None
+                continue
+
+            if not signal.confirmed:
+                status_reason = "not_confirmed"
+                record_candidate(
+                    symbol=symbol,
+                    exchange=state.get("exchange", ""),
+                    stage="evaluate",
+                    direction=status_direction,
+                    reason=status_reason,
+                )
                 breakout_signals[symbol] = None
                 continue
 
@@ -323,6 +392,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                 support_15m=market_data.bias_15m_swing_low,
             )
             if not path_ok:
+                status_reason = path_reason
                 gate_logger.bind(symbol=symbol, reason=path_reason).info(
                     "entry skip | {sym} reason={reason} entry={entry:.8g} tp1={tp1:.8g}",
                     sym=symbol,
@@ -335,13 +405,15 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
 
             # Drop stale/chased signals before the AI gatekeeper so we never
             # spend an LLM call on an entry that cannot be executed.
+            _max_age_s, _chase_atr = _impulse_limits(settings, signal.direction)
             gate_ok, gate_reason, gate_details = evaluate_5m_impulse_gate(
                 signal,
                 market_data,
-                max_age_s=float(getattr(settings, "impulse_window_seconds", 30.0)),
-                chase_atr_mult=float(getattr(settings, "max_entry_chase_atr_mult", 0.25)),
+                max_age_s=_max_age_s,
+                chase_atr_mult=_chase_atr,
             )
             if not gate_ok:
+                status_reason = gate_reason
                 gate_logger.bind(symbol=symbol, reason=gate_reason).info(
                     "entry skip | {sym} reason={reason} age={age:.1f}s chase_atr={ca:.2f}",
                     sym=symbol,
@@ -357,6 +429,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                 sym=symbol, dir=signal.direction.upper(),
                 vol=signal.volume_ratio, rr=signal.risk_reward, conf=signal.confirmed,
             )
+            status_reason = "passed_to_ai"
             logger.info(
                 f"Breakout detected: {symbol} {signal.direction.upper()} "
                 f"entry={signal.entry_price:.4f} SL={signal.stop_loss:.4f} "
@@ -365,11 +438,19 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             )
         else:
             reason = diagnostics.get("reason", "no_breakout")
+            status_reason = reason
             gate_logger.bind(symbol=symbol, reason=reason).debug(
                 "entry skip | {sym} reason={reason} vol={vol:.2f}x",
                 sym=symbol, reason=reason, vol=diagnostics.get("volume_ratio", 0.0),
             )
         
+        record_candidate(
+            symbol=symbol,
+            exchange=state.get("exchange", ""),
+            stage="evaluate",
+            direction=status_direction,
+            reason=status_reason,
+        )
         breakout_signals[symbol] = signal
     
     return update_bulk_state(
@@ -419,6 +500,14 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
         market_data = market_data_dict.get(symbol)
         if not market_data:
             return symbol, None
+        record_candidate(
+            symbol=symbol,
+            exchange=state.get("exchange", ""),
+            stage="ai",
+            direction=signal.direction,
+            reason="pending_deepseek_gatekeeper",
+            action="pending",
+        )
         
         # Build prompt for AI gatekeeper
         structure = strategy.evaluate_market_structure(market_data)
@@ -427,6 +516,7 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
 
 SYMBOL: {symbol}
 DIRECTION: {signal.direction.upper()}
+SETUP: {getattr(signal, "setup_type", "breakout")}
 ENTRY: {signal.entry_price:.6f}
 BREAKOUT LEVEL: {signal.breakout_price:.6f}
 BREAKOUT STRENGTH: {signal.breakout_strength:.2f} ATR
@@ -445,12 +535,12 @@ MARKET STRUCTURE:
 - 15m bias: {market_data.bias_15m_trend} (BOS: {market_data.bias_15m_bos})
 
 TASK: Decide if this is a tradeable 5m momentum impulse RIGHT NOW. Approve when:
-1. Volume spike is real (>= 1.75x avg) and the 5m closed candle broke cleanly.
+1. For breakout setups, the volume spike is real (>= 1.35x avg) and the 5m closed candle broke cleanly. For short_continuation, a closed bearish 5m candle below EMA20/VWAP inside a bearish 5m/15m trend is sufficient (volume >= 0.75x avg).
 2. 5m and 15m EMA/BOS bias agree with the direction (already pre-filtered).
 3. Liquidity/spread is acceptable; avoid illiquid wick traps.
-4. There is immediate follow-through potential for TP1 8% ROI (~1.6% at 5x) and TP2 12% ROI (~2.4% at 5x).
+4. There is immediate follow-through potential for TP1 10% ROI (~2.0% at 5x) and TP2 15% ROI (~3.0% at 5x).
 Reject only for a clear fakeout/liquidity trap or severe RSI exhaustion (>80 long / <20 short).
-Default to approve on aligned high-momentum 5m breakouts; do not demand a longer-timeframe trend.
+Default to approve on aligned high-momentum or bearish trend-continuation breakouts; do not demand a longer-timeframe trend or a fresh Donchian break for short_continuation.
 
 RESPOND WITH EXACT JSON (no markdown, no prose):
 {{"action": "APPROVE" | "REJECT", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
@@ -524,6 +614,22 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
                 f"AI Gatekeeper {symbol}: {decision.action.upper()} "
                 f"(confidence={decision.confidence:.2f}) - {decision.reasoning}"
             )
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="ai",
+                direction=signal.direction,
+                reason=decision.reasoning,
+                action=decision.action,
+                confidence=decision.confidence,
+            )
+            record_gatekeeper(
+                status="ok",
+                symbol=symbol,
+                action=decision.action,
+                confidence=decision.confidence,
+                detail=decision.reasoning,
+            )
             return symbol, decision
 
         except APITimeoutError as exc:
@@ -531,6 +637,20 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
             logger.error(
                 f"AI Gatekeeper DeepSeek timeout for {symbol} "
                 f"after {settings.deepseek_timeout:.0f}s: {detail}"
+            )
+            record_gatekeeper(
+                status="timeout",
+                symbol=symbol,
+                detail=detail,
+            )
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="ai",
+                direction=signal.direction,
+                reason="deepseek_timeout_fallback_approve",
+                action="approve",
+                confidence=0.50,
             )
             return symbol, _fallback(
                 f"AI unavailable fallback (DeepSeek timeout after {settings.deepseek_timeout:.0f}s); "
@@ -546,6 +666,20 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
             logger.error(
                 f"AI Gatekeeper DeepSeek HTTP {status} for {symbol}: {detail}"
             )
+            record_gatekeeper(
+                status=f"http_{status}",
+                symbol=symbol,
+                detail=detail,
+            )
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="ai",
+                direction=signal.direction,
+                reason=f"deepseek_http_{status}_fallback_approve",
+                action="approve",
+                confidence=0.50,
+            )
             return symbol, _fallback(
                 f"AI unavailable fallback (DeepSeek HTTP {status}); deterministic gates passed",
                 "deepseek_http_fallback",
@@ -555,6 +689,20 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
             detail = format_llm_error(exc)
             logger.error(
                 f"AI Gatekeeper DeepSeek connection error for {symbol}: {detail}"
+            )
+            record_gatekeeper(
+                status="connection_error",
+                symbol=symbol,
+                detail=detail,
+            )
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="ai",
+                direction=signal.direction,
+                reason="deepseek_connection_fallback_approve",
+                action="approve",
+                confidence=0.50,
             )
             return symbol, _fallback(
                 "AI unavailable fallback (DeepSeek connection error); deterministic gates passed",
@@ -567,6 +715,20 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
             logger.warning(
                 f"AI Gatekeeper DeepSeek error for {symbol}: {detail}; "
                 "falling back to deterministic approval"
+            )
+            record_gatekeeper(
+                status="error",
+                symbol=symbol,
+                detail=detail,
+            )
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="ai",
+                direction=signal.direction,
+                reason="ai_fallback_approve",
+                action="approve",
+                confidence=0.50,
             )
             return symbol, _fallback(
                 f"AI unavailable fallback (deterministic gates passed): {exc}",
@@ -727,9 +889,9 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     signal.entry_price,
                     signal.direction,
                     getattr(settings, "target_leverage", settings.default_leverage),
-                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.08),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.12),
+                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.15),
+                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
                 )
                 changed = (
                     abs(float(signal.stop_loss) - roi_levels.sl) > 1e-9
@@ -757,9 +919,9 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     signal.stop_loss,
                     signal.take_profit_1,
                     signal.take_profit_2,
-                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.08),
-                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.08),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.12),
+                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.15),
+                    tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
                 )
                 if not valid_roi:
                     raise ValueError(roi_reason)
@@ -796,6 +958,15 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Check AI gatekeeper decision
         if not ai_decision or ai_decision.action != "approve":
             reason = ai_decision.reasoning if ai_decision else "No breakout signal"
+            record_candidate(
+                symbol=symbol,
+                exchange=exchange_name,
+                stage="execute",
+                direction=signal.direction,
+                reason=f"ai_reject: {reason}",
+                action="reject",
+                confidence=ai_decision.confidence if ai_decision else None,
+            )
             trade_decisions[symbol] = TradeDecision(
                 symbol=symbol,
                 direction=signal.direction,
@@ -910,12 +1081,13 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             pass
 
         # --- Hard closed-5m-candle + 30s impulse-window gate (no late entries) ---
+        _max_age_s, _chase_atr = _impulse_limits(settings, signal.direction)
         impulse_ok, impulse_reason, impulse_details = evaluate_5m_impulse_gate(
             signal,
             market_data,
             now_ts=now_ts,
-            max_age_s=float(getattr(settings, "impulse_window_seconds", 30.0)),
-            chase_atr_mult=float(getattr(settings, "max_entry_chase_atr_mult", 0.25)),
+            max_age_s=_max_age_s,
+            chase_atr_mult=_chase_atr,
         )
         if not impulse_ok:
             gate_logger.bind(symbol=symbol, reason=impulse_reason).info(
@@ -1371,6 +1543,15 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 f"{exchange_name.upper()} | {perp_ticker} | {signal.direction.upper()} | "
                 f"TP: {tp1_px:.8g} | SL: {trade_decision.stop_loss:.8g}"
             )
+            record_candidate(
+                symbol=symbol,
+                exchange=exchange_name,
+                stage="execute",
+                direction=signal.direction,
+                reason="webhook_accepted",
+                action="approve",
+                confidence=ai_decision.confidence if ai_decision else None,
+            )
             active_positions += 1
         else:
             if webhook_skipped:
@@ -1385,6 +1566,14 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 trade_decision.status = "failed"
                 trade_decision.error = result.get("error", "Webhook failed")
                 logger.error(f"TRADE FAILED [{thread_id}]: {perp_ticker} - {trade_decision.error}")
+            record_candidate(
+                symbol=symbol,
+                exchange=exchange_name,
+                stage="execute",
+                direction=signal.direction,
+                reason=str(trade_decision.error or "webhook_failed"),
+                action="skip",
+            )
 
         trade_decisions[symbol] = trade_decision
         execution_results[symbol] = result

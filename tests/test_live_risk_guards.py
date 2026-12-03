@@ -44,12 +44,12 @@ def test_settings_hard_cap_five_x_and_uniform_margin():
     assert s.binance_leverage == 5
     assert clamp_leverage(25) == 5
     assert clamp_leverage(1) == 1
-    assert clamp_trade_margin(0.50) == 10.0
-    assert clamp_trade_margin(7.0) == 10.0
-    assert clamp_trade_margin(12.5) == 12.5
+    assert clamp_trade_margin(0.50) == 15.0
+    assert clamp_trade_margin(7.0) == 15.0
+    assert clamp_trade_margin(12.5) == 15.0
     assert clamp_trade_margin(999.0) == 15.0
-    assert clamp_trade_notional(10.0) == 50.0
-    assert clamp_trade_notional(60.0) == 60.0
+    assert clamp_trade_notional(10.0) == 75.0
+    assert clamp_trade_notional(60.0) == 75.0
     assert clamp_trade_notional(5_000.0) == 75.0
 
 
@@ -73,9 +73,43 @@ async def test_webhook_payload_is_always_5x_and_10_to_15_margin():
     await service.send_signal({"symbol": "BTCUSDT", "side": "LONG"})
 
     assert captured["leverage"] == 5
-    assert 10.0 <= float(captured["margin_usdt"]) <= 15.0
+    assert float(captured["margin_usdt"]) == pytest.approx(15.0)
     assert float(captured["max_notional_usdt"]) <= 75.0
     assert captured["margin_mode"] == "isolated"
+
+
+@pytest.mark.asyncio
+async def test_webhook_blocks_mismatched_roi_bracket():
+    service = WebhookService(
+        settings=Settings(
+            webhook_url="https://receiver.example/webhook/okx",
+            webhook_secret="test-secret",
+        )
+    )
+    called = False
+
+    async def _fake_post(url, payload, headers):
+        nonlocal called
+        called = True
+        return _FakeResponse()
+
+    service._post_with_retry = _fake_post  # type: ignore[assignment]
+    result = await service.send_signal(
+        {
+            "symbol": "BTCUSDT",
+            "side": "SHORT",
+            "exchange": "okx",
+            "entry_price": 100.0,
+            "stop_loss": 101.6,
+            "tp1": 98.4,
+            "tp2": 97.6,
+            "leverage": 5,
+        }
+    )
+
+    assert result["success"] is False
+    assert "invalid_roi_sl_tp" in result["error"]
+    assert called is False
 
 
 def test_symbol_hitting_sl_is_locked_for_12_hours(tmp_path):

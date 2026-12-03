@@ -86,10 +86,10 @@ class Settings(BaseSettings):
     atr_multiplier_sl: float = Field(default=1.35, description="ATR(1m) multiplier for Stop Loss")
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
     min_risk_reward: float = Field(default=1.2, description="Minimum blended risk:reward ratio (fast 1m scalping)")
-    # Deterministic ROI-based brackets (ROI measured on margin, 8x isolated default)
-    sl_roi_pct: float = Field(default=0.08, description="Stop-loss ROI fraction (8% of margin -> 1.00% price at 8x)")
-    tp1_roi_pct: float = Field(default=0.08, description="TP1 ROI fraction (8% of margin -> 1.00% price at 8x)")
-    tp2_roi_pct: float = Field(default=0.12, description="TP2 ROI fraction (12% of margin -> 1.50% price at 8x)")
+    # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
+    sl_roi_pct: float = Field(default=0.15, description="Stop-loss ROI fraction (15% of margin -> 3.00% price at 5x)")
+    tp1_roi_pct: float = Field(default=0.10, description="TP1 ROI fraction (10% of margin -> 2.00% price at 5x, close 50%)")
+    tp2_roi_pct: float = Field(default=0.15, description="TP2 ROI fraction (15% of margin -> 3.00% price at 5x, close remaining 50%)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
@@ -97,8 +97,8 @@ class Settings(BaseSettings):
     tp1_atr_min_mult: float = Field(default=0.70, description="Minimum ATR(5m) multiple for TP1")
     tp2_atr_min_mult: float = Field(default=1.30, description="Minimum ATR(5m) multiple for TP2")
     tp3_atr_min_mult: float = Field(default=2.10, description="Minimum ATR(5m) multiple for TP3")
-    tp1_close_pct: float = Field(default=0.60, description="Fraction closed at TP1 (60%)")
-    tp2_close_pct: float = Field(default=0.40, description="Fraction closed at TP2 (remaining 40%)")
+    tp1_close_pct: float = Field(default=0.50, description="Fraction closed at TP1 (50%)")
+    tp2_close_pct: float = Field(default=0.50, description="Fraction closed at TP2 (remaining 50%)")
     tp3_close_pct: float = Field(default=0.0, description="Fraction closed at TP3 (0%: TP2 closes the position)")
     sl_min_pct: float = Field(default=0.0035, description="Minimum SL distance as fraction of entry (0.35%)")
     sl_max_atr_mult: float = Field(default=2.0, description="Hard cap on SL distance in ATR(1m) multiples")
@@ -117,15 +117,15 @@ class Settings(BaseSettings):
     max_breakout_wick_ratio: float = Field(default=0.35, description="Max rejection wick as fraction of closed 5m candle range")
     exhaustion_atr_mult: float = Field(default=1.8, description="Reject 5m confirmation candles whose range exceeds this ATR(5m) multiple")
     max_single_bar_spike_pct: float = Field(default=0.01, description="Reject 5m confirmation candles with a single-bar range > 1.0%")
-    impulse_window_seconds: float = Field(default=30.0, description="Max seconds after the 5m close to enter the impulse")
+    impulse_window_seconds: float = Field(default=45.0, description="Max seconds after the 5m close to enter the impulse")
     max_entry_chase_atr_mult: float = Field(default=0.25, description="Max ATR(5m) chase from the 5m breakout candle close")
     enable_macd_fallback: bool = Field(default=False, description="Allow MACD fallback signals (still must pass the closed-candle impulse gate)")
     # Position Sizing: uniform $10-$15 margin ($50-$75 notional) at 5x isolated.
     # Balance-pct sizing is bounded by these hard limits so a winner and a loser
     # always carry the same dollar weight.
     max_position_notional_usd: float = Field(default=75.0, description="Hard cap per-position notional in USD ($75 at 5x = $15 margin)")
-    min_position_notional_usd: float = Field(default=50.0, description="Minimum per-position notional in USD ($50 at 5x = $10 margin)")
-    min_position_margin_usdt: float = Field(default=10.0, description="Minimum initial margin per position in USDT")
+    min_position_notional_usd: float = Field(default=75.0, description="Minimum per-position notional in USD ($75 at 5x = $15 margin)")
+    min_position_margin_usdt: float = Field(default=15.0, description="Minimum initial margin per position in USDT")
     max_position_margin_usdt: float = Field(default=15.0, description="Maximum initial margin per position in USDT")
     min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
     blocked_symbols: str = Field(
@@ -142,6 +142,16 @@ class Settings(BaseSettings):
     max_chase_atr_mult: float = Field(default=0.25, description="Max entry distance past breakout level in ATR(5m)")
     max_chase_pct: float = Field(default=0.0015, description="Max entry distance past breakout level as fraction (0.15%)")
     tp_pullback_factor: float = Field(default=1.0, description="TP pullback factor (1.0 = exact ROI levels; <1 tightens)")
+
+    # Downtrend continuation / pullback SHORT entries. These do not require a
+    # fresh Donchian breakdown: a closed bearish 5m candle in a confirmed
+    # 5m/15m downtrend is enough, with a wider 0.60 ATR anti-chase envelope and
+    # a 45s post-close execution window.
+    enable_short_continuation: bool = Field(default=True, description="Enable bearish trend-continuation/pullback SHORT entries")
+    short_impulse_window_seconds: float = Field(default=45.0, description="Max seconds after the closed 5m candle for a SHORT entry")
+    short_max_entry_chase_atr_mult: float = Field(default=0.60, description="Max ATR(5m) chase above the SHORT trigger candle close")
+    short_continuation_min_volume_ratio: float = Field(default=0.75, description="Minimum volume ratio for trend-continuation SHORTs")
+    short_continuation_min_rsi: float = Field(default=20.0, description="Reject SHORT continuation only at extreme RSI capitulation below this level")
 
     # Step-down profit floor monitor
     profit_floor_usdt: float = Field(default=0.80, description="Profit high-water floor (USDT)")
@@ -170,7 +180,7 @@ class Settings(BaseSettings):
 
     # 5x isolated leverage guard + uniform margin envelope
     target_leverage: int = Field(default=5, description="Target isolated leverage for perpetual scalps (hard capped at 5x)")
-    max_total_margin_pct: float = Field(default=0.50, description="Max total used margin as fraction of account balance")
+    max_total_margin_pct: float = Field(default=0.80, description="Max total used margin as fraction of account balance")
     max_sl_distance_pct: float = Field(default=0.045, description="Max SL distance from entry for 5x safety (4.5%)")
 
     # Scanner Configuration

@@ -74,6 +74,7 @@ class BreakoutSignal(BaseModel):
     donchian_low: float
     confirmed: bool = False
     confirmation_candle_close: bool = False
+    setup_type: str = "breakout"  # breakout | short_continuation | macd_fallback
     # Fresh-pulse gate: epoch seconds when the breakout was detected and the
     # 1m candle bucket (ms) that was open at that moment. A signal is stale once
     # a newer 1m candle has opened (or age > STALE_PULSE_MAX_AGE_SECONDS).
@@ -162,6 +163,17 @@ class TradeDecision(BaseModel):
         """Convert to perpetual webhook payload for external trading bot."""
         ticker = self.perp_ticker or self.symbol.replace("/USDT:USDT", "USDT").replace("/", "")
         tp_levels = self._resolved_tp_levels()
+        entry = float(self.entry_price or 0.0)
+        lev = max(1.0, float(self.leverage or 5))
+        sl_roi_pct = (
+            (abs(entry - float(self.stop_loss)) / entry) * lev * 100.0
+            if entry > 0
+            else 0.0
+        )
+        tp1_price = float(tp_levels[0]["price"] or 0.0)
+        tp2_price = float(tp_levels[1]["price"] or 0.0)
+        tp1_roi_pct = (abs(tp1_price - entry) / entry) * lev * 100.0 if entry > 0 and tp1_price > 0 else 0.0
+        tp2_roi_pct = (abs(tp2_price - entry) / entry) * lev * 100.0 if entry > 0 and tp2_price > 0 else 0.0
         return {
             "session_id": self.thread_id,
             "thread_id": self.thread_id,
@@ -179,6 +191,11 @@ class TradeDecision(BaseModel):
             "tp2": tp_levels[1]["price"],
             "tp3": tp_levels[2]["price"],
             "tp_levels": tp_levels,
+            "sl_roi_pct": round(sl_roi_pct, 4),
+            "tp1_roi_pct": round(tp1_roi_pct, 4),
+            "tp2_roi_pct": round(tp2_roi_pct, 4),
+            "tp1_close_pct": self.tp_allocations[0] if self.tp_allocations else 0.50,
+            "tp2_close_pct": self.tp_allocations[1] if len(self.tp_allocations) > 1 else 0.50,
             "breakeven_price": self.breakeven_price or self.signal.breakeven_price,
             "confidence": self.ai_decision.confidence if self.ai_decision else 0.0,
             "quantity": self.quantity,
@@ -186,6 +203,7 @@ class TradeDecision(BaseModel):
             "margin_mode": self.margin_mode,
             "risk_reward": self.risk_reward,
             "strategy": "breakout_langgraph_5m",
+            "setup_type": getattr(self.signal, "setup_type", "breakout"),
             "origin": "lg",
             "mode": "LIVE",
             "size_mode": "balance_pct",
