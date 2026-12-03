@@ -100,9 +100,9 @@ class WebhookService:
             sl,
             tp1,
             tp2,
-            sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.15)),
+            sl_roi_pct=float(getattr(self.settings, "sl_roi_pct", 0.065)),
             tp1_roi_pct=float(getattr(self.settings, "tp1_roi_pct", 0.10)),
-            tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.15)),
+            tp2_roi_pct=float(getattr(self.settings, "tp2_roi_pct", 0.16)),
         )
 
     @retry(
@@ -145,8 +145,8 @@ class WebhookService:
             balance_pct = float(getattr(self.settings, "position_balance_pct", 0.50) or 0.50)
 
         # Hard execution policy: automated signals are always 5x isolated with
-        # a uniform $10-$15 margin ($50-$75 notional). Never inherit an 8x/10x
-        # value from env or an upstream payload.
+        # a uniform $5-$7 margin ($25-$35 notional) on every broker. Never
+        # inherit an 8x/10x leverage or a $15 Binance margin from env/payload.
         leverage = HARD_MAX_LEVERAGE
         margin_usdt = float(
             getattr(self.settings, "max_position_margin_usdt", MAX_MARGIN_USDT)
@@ -171,9 +171,9 @@ class WebhookService:
                 "max_notional_usdt": max_notional,
                 "margin_mode": "isolated",
                 "market_type": "PERPETUAL",
-                "sl_roi_pct": round(float(getattr(self.settings, "sl_roi_pct", 0.15)) * 100.0, 4),
+                "sl_roi_pct": round(float(getattr(self.settings, "sl_roi_pct", 0.065)) * 100.0, 4),
                 "tp1_roi_pct": round(float(getattr(self.settings, "tp1_roi_pct", 0.10)) * 100.0, 4),
-                "tp2_roi_pct": round(float(getattr(self.settings, "tp2_roi_pct", 0.15)) * 100.0, 4),
+                "tp2_roi_pct": round(float(getattr(self.settings, "tp2_roi_pct", 0.16)) * 100.0, 4),
                 "tp1_close_pct": float(getattr(self.settings, "tp1_close_pct", 0.50)),
                 "tp2_close_pct": float(getattr(self.settings, "tp2_close_pct", 0.50)),
             }

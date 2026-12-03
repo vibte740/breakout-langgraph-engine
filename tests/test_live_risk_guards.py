@@ -1,4 +1,4 @@
-"""Live risk guards: 5x cap, $10-$15 margin, 12h SL lock, session/funding."""
+"""Live risk guards: 5x cap, $5-$7 margin, 12h SL lock, session/funding."""
 
 from __future__ import annotations
 
@@ -46,15 +46,15 @@ def test_settings_hard_cap_five_x_and_uniform_margin():
     assert clamp_leverage(1) == 1
     assert clamp_trade_margin(0.50) == 5.0
     assert clamp_trade_margin(3.0) == 5.0
-    assert clamp_trade_margin(12.5) == 12.5
-    assert clamp_trade_margin(999.0) == 15.0
+    assert clamp_trade_margin(6.0) == 6.0
+    assert clamp_trade_margin(999.0) == 7.0
     assert clamp_trade_notional(10.0) == 25.0
-    assert clamp_trade_notional(60.0) == 60.0
-    assert clamp_trade_notional(5_000.0) == 75.0
+    assert clamp_trade_notional(30.0) == 30.0
+    assert clamp_trade_notional(5_000.0) == 35.0
 
 
 @pytest.mark.asyncio
-async def test_webhook_payload_is_always_5x_and_10_to_15_margin():
+async def test_webhook_payload_is_always_5x_and_5_to_7_margin():
     service = WebhookService(
         settings=Settings(
             webhook_url="https://receiver.example/webhook/all",
@@ -73,8 +73,8 @@ async def test_webhook_payload_is_always_5x_and_10_to_15_margin():
     await service.send_signal({"symbol": "BTCUSDT", "side": "LONG"})
 
     assert captured["leverage"] == 5
-    assert float(captured["margin_usdt"]) == pytest.approx(15.0)
-    assert float(captured["max_notional_usdt"]) <= 75.0
+    assert float(captured["margin_usdt"]) == pytest.approx(7.0)
+    assert float(captured["max_notional_usdt"]) <= 35.0
     assert captured["margin_mode"] == "isolated"
 
 
@@ -119,9 +119,9 @@ def test_live_margin_and_window_defaults():
     assert s.min_position_notional_usd == 25.0
     assert s.max_total_margin_pct == 0.85
     assert s.entry_window_seconds == 90.0
-    assert s.sl_roi_pct == 0.15
+    assert s.sl_roi_pct == 0.065
     assert s.tp1_roi_pct == 0.10
-    assert s.tp2_roi_pct == 0.15
+    assert s.tp2_roi_pct == 0.16
 
 
 def test_symbol_hitting_sl_is_locked_for_12_hours(tmp_path):

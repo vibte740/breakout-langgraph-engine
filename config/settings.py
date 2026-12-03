@@ -85,11 +85,11 @@ class Settings(BaseSettings):
     atr_period: int = Field(default=14, description="ATR calculation period")
     atr_multiplier_sl: float = Field(default=1.35, description="ATR(1m) multiplier for Stop Loss")
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
-    min_risk_reward: float = Field(default=1.2, description="Minimum blended risk:reward ratio (fast 1m scalping)")
+    min_risk_reward: float = Field(default=1.6, description="Minimum blended risk:reward ratio for mtf regime momentum")
     # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
-    sl_roi_pct: float = Field(default=0.15, description="Stop-loss ROI fraction (15% of margin -> 3.00% price at 5x)")
+    sl_roi_pct: float = Field(default=0.065, description="Stop-loss ROI fraction (6.5% of margin -> 1.30% price at 5x)")
     tp1_roi_pct: float = Field(default=0.10, description="TP1 ROI fraction (10% of margin -> 2.00% price at 5x, close 50%)")
-    tp2_roi_pct: float = Field(default=0.15, description="TP2 ROI fraction (15% of margin -> 3.00% price at 5x, close remaining 50%)")
+    tp2_roi_pct: float = Field(default=0.16, description="TP2 ROI fraction (16% of margin -> 3.20% price at 5x, close remaining 50%)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
@@ -110,7 +110,7 @@ class Settings(BaseSettings):
     trailing_atr_mult_5m: float = Field(default=0.75, description="5m ATR trailing distance when momentum weakens post-TP1")
     exchange_order_sync_enabled: bool = Field(default=True, description="Sync reduceOnly SL/TP orders on active demo exchange")
     breakout_lookback: int = Field(default=10, description="Donchian channel lookback period (fast 1m trigger)")
-    volume_spike_multiplier: float = Field(default=1.35, description="Volume spike threshold multiplier (closed-candle volume)")
+    volume_spike_multiplier: float = Field(default=1.6, description="Volume spike threshold multiplier (closed-candle volume)")
     min_breakout_volume_multiplier: float = Field(default=1.35, description="Minimum closed-1m breakout volume (x 20-bar avg)")
     min_candle_body_ratio: float = Field(default=0.35, description="Min directional candle body / range ratio")
     require_candle_body: bool = Field(default=False, description="Require clean directional candle body (off to restore trade flow)")
@@ -121,13 +121,13 @@ class Settings(BaseSettings):
     max_entry_chase_atr_mult: float = Field(default=0.25, description="Max ATR(5m) chase from the 5m breakout candle close")
     entry_window_seconds: float = Field(default=90.0, description="Candle-close execution freshness window (seconds)")
     enable_macd_fallback: bool = Field(default=False, description="Allow MACD fallback signals (still must pass the closed-candle impulse gate)")
-    # Position Sizing: uniform $10-$15 margin ($50-$75 notional) at 5x isolated.
+    # Position Sizing: uniform $5-$7 margin ($25-$35 notional) at 5x isolated.
     # Balance-pct sizing is bounded by these hard limits so a winner and a loser
-    # always carry the same dollar weight.
-    max_position_notional_usd: float = Field(default=75.0, description="Hard cap per-position notional in USD ($75 at 5x = $15 margin)")
+    # always carry the same dollar weight on Binance, Bybit and OKX.
+    max_position_notional_usd: float = Field(default=35.0, description="Hard cap per-position notional in USD ($35 at 5x = $7 margin)")
     min_position_notional_usd: float = Field(default=25.0, description="Minimum per-position notional in USD ($25 at 5x = $5 margin)")
     min_position_margin_usdt: float = Field(default=5.0, description="Minimum initial margin per position in USDT")
-    max_position_margin_usdt: float = Field(default=15.0, description="Maximum initial margin per position in USDT")
+    max_position_margin_usdt: float = Field(default=7.0, description="Maximum initial margin per position in USDT")
     min_positions_per_broker: int = Field(default=3, description="Replenish each active broker/mode back to this many open positions")
     blocked_symbols: str = Field(
         default=(
@@ -209,13 +209,29 @@ class Settings(BaseSettings):
     funding_hours_utc: str = Field(default="0,8,16", description="UTC funding hours (comma-separated)")
     funding_guard_minutes: int = Field(default=5, description="No-entry buffer before/after each funding timestamp")
 
-    # Timeframes: 5m closed-candle confirmation + 15m bias
-    primary_timeframe: str = Field(default="5m", description="Closed-candle confirmation timeframe")
-    structure_timeframe: str = Field(default="5m", description="Deprecated alias for the primary structure timeframe")
-    confirmation_timeframe: str = Field(default="15m", description="Higher-timeframe bias/clear-path timeframe")
+    # Strategy / timeframes: 15m closed-candle regime setup confirmed by 1h.
+    strategy_name: str = Field(default="mtf_regime_momentum_15m", description="Active deterministic strategy")
+    primary_timeframe: str = Field(default="5m", description="Execution/ATR freshness timeframe")
+    structure_timeframe: str = Field(default="15m", description="Signal/regime structure timeframe")
+    confirmation_timeframe: str = Field(default="15m", description="Setup timeframe closed-candle trigger")
+    regime_timeframe: str = Field(default="1h", description="Higher-timeframe EMA/VWAP regime confirmation")
+    min_adx_15m: float = Field(default=22.0, description="Minimum ADX(14) on 15m for regime momentum entries")
+    min_regime_volume_ratio: float = Field(default=1.6, description="Minimum 15m volume spike multiple")
+    require_1h_vwap: bool = Field(default=True, description="Require 15m and 1h close on the VWAP side of the trade")
+
+    # Same-side SL circuit breaker (2 hits inside 2h -> block direction 2h).
+    circuit_breaker_db: str = Field(default="", description="SQLite path for the same-side SL circuit breaker")
+    circuit_breaker_window_seconds: int = Field(default=7200, description="Same-side SL lookback window")
+    circuit_breaker_block_seconds: int = Field(default=7200, description="Direction block duration after two same-side SLs")
+    circuit_breaker_same_side_hits: int = Field(default=2, description="Same-side SL hits required to arm the breaker")
+    circuit_breaker_enabled: bool = Field(default=True, description="Enable the same-side SL circuit breaker")
 
     # Persistence
     checkpoint_db: str = Field(default="data/breakout_checkpoints.sqlite", description="SQLite checkpoint database")
+    guardian_checkpoint_db: str = Field(
+        default="data/guardian_checkpoints.sqlite",
+        description="SQLite checkpoint database for the LangGraph live-position guardian",
+    )
 
     # Runtime mode – used by position controller and monitor to distinguish DEMO/LIVE/MONITOR behavior
     mode: str = Field(default="MONITOR", description="Runtime mode: DEMO / LIVE / MONITOR")
@@ -305,10 +321,17 @@ class Settings(BaseSettings):
         self.binance_leverage = max(1, min(HARD_MAX_LEVERAGE, int(self.binance_leverage)))
         if self.max_position_margin_usdt > 0:
             self.max_position_margin_usdt = min(
-                15.0, max(self.min_position_margin_usdt, self.max_position_margin_usdt)
+                7.0, max(self.min_position_margin_usdt, self.max_position_margin_usdt)
             )
         if self.min_position_margin_usdt > self.max_position_margin_usdt:
             self.min_position_margin_usdt = self.max_position_margin_usdt
+        if self.max_position_notional_usd > 0:
+            self.max_position_notional_usd = min(
+                35.0,
+                max(self.min_position_notional_usd, self.max_position_notional_usd),
+            )
+        if self.min_position_notional_usd > self.max_position_notional_usd:
+            self.min_position_notional_usd = self.max_position_notional_usd
         return self
 
     @field_validator("risk_per_trade_pct", "atr_multiplier_sl", "atr_multiplier_tp", "min_risk_reward")

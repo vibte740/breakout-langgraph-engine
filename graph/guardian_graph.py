@@ -1,0 +1,1393 @@
+"""LangGraph cognitive architecture for the LIVE position guardian.
+
+The guardian used to be a procedural loop with a single ad-hoc LLM call.  This
+module replaces that decision brain with an explicit, stateful ``StateGraph``::
+
+    inspect_live_position_node
+                │
+                ▼
+    classify_risk_and_regime_node  ──(healthy)──────────────▶ END
+                │
+                ├──(naked / profit-lock)────────────────────┐
+                │                                            ▼
+                └──(danger / stop-hunt / regime flip)──▶ langgraph_ai_brain_node
+                                                             │
+                                                             ├──(hold)──▶ END
+                                                             ▼
+                                                  execute_and_notify_node ──▶ END
+
+Every invocation is checkpointed under ``guardian:{broker}:{symbol}:{side}`` so
+the graph has durable per-position memory while the actual exchange execution
+stays in the ``tv-webhook-receiver`` container (``/internal/guardian/apply``).
+
+The node contracts are deliberately small and serialisable: telemetry, candle
+derived structure, the deterministic zone classification, the DeepSeek decision
+and finally the execution/notification result all live in ``GuardianState``.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import AsyncExitStack
+from datetime import datetime, timezone
+import inspect
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import time
+from typing import Any, Awaitable, Callable, Protocol, TypedDict
+import uuid
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, StateGraph
+
+try:  # pragma: no cover - import guard for minimal test environments
+    from langchain_openai import ChatOpenAI
+except Exception:  # pragma: no cover
+    ChatOpenAI = None  # type: ignore[assignment]
+
+from services.llm_service import (
+    DEFAULT_DEEPSEEK_API_BASE,
+    DEFAULT_DEEPSEEK_MODEL,
+    clamp_confidence,
+    extract_json_object,
+    format_llm_error,
+)
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Canonical guardian actions (reported to Telegram and persisted in state)
+# ---------------------------------------------------------------------------
+
+ACTION_ATTACH_MISSING_SL = "ATTACH_MISSING_SL"
+ACTION_WIDEN_SL = "WIDEN_SL_TO_10_ROI"
+ACTION_RESTORE_SL = "RESTORE_SL_TO_8_ROI"
+ACTION_TIGHTEN_BREAKEVEN = "TIGHTEN_TO_BREAKEVEN"
+ACTION_RATCHET_PROFIT = "RATCHET_PROFIT_SL"
+ACTION_EXIT = "EXIT_ON_BOUNCE"
+ACTION_HOLD = "HOLD_SL"
+ACTION_NONE = "NO_ACTION"
+
+GUARDIAN_ACTIONS = (
+    ACTION_ATTACH_MISSING_SL,
+    ACTION_WIDEN_SL,
+    ACTION_RESTORE_SL,
+    ACTION_TIGHTEN_BREAKEVEN,
+    ACTION_RATCHET_PROFIT,
+    ACTION_EXIT,
+)
+
+# Router wording aliases accepted from operators / older state.
+ACTION_ALIASES: dict[str, str] = {
+    "ATTACH_DEFAULT_8_ROI_SL": ACTION_ATTACH_MISSING_SL,
+    "ATTACH_MISSING_SL": ACTION_ATTACH_MISSING_SL,
+    "PROTECT": ACTION_ATTACH_MISSING_SL,
+    "WIDEN_SL": ACTION_WIDEN_SL,
+    "WIDEN_SL_TO_10_ROI": ACTION_WIDEN_SL,
+    "RESTORE_SL": ACTION_RESTORE_SL,
+    "RESTORE_SL_TO_8_ROI": ACTION_RESTORE_SL,
+    "TIGHTEN_SL": ACTION_TIGHTEN_BREAKEVEN,
+    "TIGHTEN_TO_BREAKEVEN": ACTION_TIGHTEN_BREAKEVEN,
+    "RATCHET_PROFIT_SL": ACTION_RATCHET_PROFIT,
+    "RATCHET_PROFIT_SL_3_TO_5_ROI": ACTION_RATCHET_PROFIT,
+    "EXIT_ON_BOUNCE": ACTION_EXIT,
+    "CLOSE": ACTION_EXIT,
+    "HOLD": ACTION_HOLD,
+    "HOLD_SL": ACTION_HOLD,
+    "NO_ACTION": ACTION_NONE,
+}
+
+# Receiver-native verbs.  The receiver owns the exchange adapters and therefore
+# keeps its existing verbs; canonical cognitive actions are translated here so
+# both services stay decoupled.
+RECEIVER_ACTION: dict[str, str] = {
+    ACTION_ATTACH_MISSING_SL: "PROTECT",
+    ACTION_WIDEN_SL: "WIDEN_SL",
+    ACTION_RESTORE_SL: "RESTORE_SL",
+    ACTION_TIGHTEN_BREAKEVEN: "TIGHTEN_SL",
+    ACTION_RATCHET_PROFIT: "TIGHTEN_SL",
+    ACTION_EXIT: "CLOSE",
+}
+
+INITIAL_SL_ROI_FRACTION = 0.065
+MAX_DYNAMIC_SL_ROI = 0.075         # hard cap, expressed as a margin fraction
+PROFIT_LOCK_TRIGGER_ROI = 8.0      # percent ROI on margin
+DANGER_AI_ROI = -5.5               # percent ROI on margin
+ANTI_HUNT_TARGET_ROI = -7.5        # percent ROI
+ANTI_HUNT_SECOND_TARGET_ROI = -7.5
+RESTORE_SL_ROI = -6.5
+DEEPSEEK_TIMEOUT_SECONDS = 12.0
+
+DEFAULT_AI_ACTIONS = {
+    ACTION_WIDEN_SL,
+    ACTION_RESTORE_SL,
+    ACTION_TIGHTEN_BREAKEVEN,
+    ACTION_EXIT,
+    ACTION_HOLD,
+}
+
+
+class GuardianState(TypedDict, total=False):
+    """Serialisable state carried through the LangGraph guardian workflow."""
+
+    # Identity / checkpoint key
+    thread_key: str
+    position_key: str
+    timestamp_utc: str
+
+    # Live telemetry
+    position: dict[str, Any]
+    broker: str
+    symbol: str
+    side: str
+    qty: float
+    entry_price: float
+    mark_price: float
+    unrealized_roi: float
+    leverage: float
+    current_sl: float
+    current_tp: float
+    current_sl_roi: float | None
+    tp_count: int
+    tick_size: float
+
+    # Market structure
+    candles: dict[str, list[list[float]]]
+    timeframes: dict[str, dict[str, Any]]
+    wick_ratios: dict[str, dict[str, float]]
+    atr: dict[str, float]
+    ema20: dict[str, float]
+    ema50: dict[str, float]
+    structure: dict[str, dict[str, Any]]
+    bos: dict[str, str]
+    choch: dict[str, str]
+    htf_trend: str
+    hunt_detected: bool
+    hunt_reason: str
+    regime_flipped: bool
+    flip_reason: str
+
+    # Deterministic router
+    zone: str
+    route: str
+    needs_ai: bool
+    ai_allowed: bool
+    badge: str
+
+    # AI decision
+    action: str
+    target_sl_roi: float | None
+    confidence: float
+    reasoning: str
+    regime_flip_confirmed: bool
+    ai_used: bool
+    ai_fallback: bool
+    ai_error: str
+
+    # Execution / notification
+    old_sl_price: float
+    old_sl_roi: float | None
+    new_sl_price: float | None
+    new_sl_roi: float | None
+    executed: bool
+    skipped: bool
+    notify: bool
+    notified: bool
+    execution_result: dict[str, Any]
+    action_row: dict[str, Any]
+    errors: list[str]
+
+
+class GuardianGateway(Protocol):
+    async def fetch_ohlcv(
+        self, symbol: str, timeframe: str, limit: int
+    ) -> list[list[float]]: ...
+
+    async def apply_action(
+        self,
+        position: Any,
+        action: str,
+        *,
+        sl_roi_pct: float | None,
+        reason: str,
+    ) -> dict[str, Any]: ...
+
+    async def send_telegram(self, html: str) -> None: ...
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _f(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _normalize_action(value: Any) -> str:
+    raw = str(value or "").strip().upper()
+    return ACTION_ALIASES.get(raw, raw)
+
+
+def clamp_target_sl_roi(value: Any) -> float:
+    """Clamp a signed SL ROI fraction inside the 7.5% hard cap.
+
+    Positive values are profit-lock stops; negative values are loss-side stops.
+    The magnitude is never allowed past ``MAX_DYNAMIC_SL_ROI`` (0.075).
+    """
+    number = _f(value, 0.0)
+    if abs(number) > 1.0:  # tolerate callers sending percent (e.g. 10.0)
+        number = number / 100.0
+    number = max(-MAX_DYNAMIC_SL_ROI, min(MAX_DYNAMIC_SL_ROI, number))
+    return round(number, 6)
+
+
+def _signed_percent(action: str, target_fraction: float | None) -> float | None:
+    """Translate a canonical action + magnitude into a signed ROI percentage."""
+    if action == ACTION_EXIT or action == ACTION_HOLD or action == ACTION_NONE:
+        return None
+    if target_fraction is None:
+        return None
+    magnitude = abs(float(target_fraction)) * 100.0
+    magnitude = min(magnitude, MAX_DYNAMIC_SL_ROI * 100.0)
+    if action in {ACTION_WIDEN_SL, ACTION_RESTORE_SL, ACTION_ATTACH_MISSING_SL}:
+        return -round(magnitude, 4)
+    return round(magnitude, 4)
+
+
+def _default_target_fraction(action: str, state: GuardianState) -> float | None:
+    roi = _f(state.get("unrealized_roi"))
+    current_sl_roi = state.get("current_sl_roi")
+    if action == ACTION_ATTACH_MISSING_SL:
+        return INITIAL_SL_ROI_FRACTION
+    if action == ACTION_WIDEN_SL:
+        if (
+            current_sl_roi is not None
+            and current_sl_roi <= ANTI_HUNT_TARGET_ROI + 0.1
+            and roi <= -9.0
+        ):
+            return abs(ANTI_HUNT_SECOND_TARGET_ROI) / 100.0
+        return abs(ANTI_HUNT_TARGET_ROI) / 100.0
+    if action == ACTION_RESTORE_SL:
+        return abs(RESTORE_SL_ROI) / 100.0
+    if action == ACTION_TIGHTEN_BREAKEVEN:
+        return 0.005
+    if action == ACTION_RATCHET_PROFIT:
+        return 0.05 if roi >= 10.0 else 0.03
+    return None
+
+
+def _resolved_target(action: str, state: GuardianState) -> float | None:
+    """Normalise an AI/router target into a signed fraction inside the cap."""
+    raw = state.get("target_sl_roi")
+    if raw is None:
+        return _default_target_fraction(action, state)
+    fraction = clamp_target_sl_roi(raw)
+    signed = _signed_percent(action, fraction)
+    if signed is None:
+        return None
+    return signed / 100.0
+
+
+def _badge_for(action: str, state: GuardianState) -> str:
+    roi = _f(state.get("unrealized_roi"))
+    if action == ACTION_ATTACH_MISSING_SL:
+        return "🛡️ Protected | Native SL 6.5% + TP1/TP2 attached"
+    if action == ACTION_WIDEN_SL:
+        target = _resolved_target(action, state) or INITIAL_SL_ROI_FRACTION
+        return f"🛡️ Anti-Hunt Active | SL 6.5%→{abs(target) * 100:.0f}% ROI"
+    if action == ACTION_RESTORE_SL:
+        return "🛡️ Active Tracking | Anti-Hunt SL restored 6.5% ROI"
+    if action == ACTION_TIGHTEN_BREAKEVEN:
+        return "⚠️ Regime Flip | Profit locked at breakeven+fees"
+    if action == ACTION_RATCHET_PROFIT:
+        target = _resolved_target(action, state) or 0.03
+        return f"🔒 Profit Lock | SL +{abs(target) * 100:.0f}% ROI"
+    if action == ACTION_EXIT:
+        return f"🚨 AI Exit | Bounce failed at {roi:+.2f}% ROI"
+    if action == ACTION_HOLD:
+        return "🛡️ Danger Watch | SL protected"
+    return "🛡️ Active Tracking | Anti-Hunt SL: 6.5%→7.5% ROI"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{uuid.uuid4().hex}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _persist_action_row(state_path: Path | str | None, row: dict[str, Any]) -> None:
+    """Merge one executed action into ``logs/live_guardian_state.json``."""
+    if state_path is None:
+        return
+    path = Path(state_path)
+    try:
+        payload: dict[str, Any] = {}
+        if path.is_file():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        payload.setdefault("schema", 1)
+        payload["updated_at"] = row.get("ts") or _utc_now_iso()
+        payload.setdefault("anti_hunt_sl", "6.5%→7.5% ROI")
+        payload.setdefault("max_dynamic_sl_roi", MAX_DYNAMIC_SL_ROI)
+        recent = payload.get("recent_actions")
+        if not isinstance(recent, list):
+            recent = []
+        recent.append(row)
+        payload["recent_actions"] = recent[-50:]
+        positions = payload.get("positions")
+        if not isinstance(positions, dict):
+            positions = {}
+        key = f"{row.get('broker')}:{row.get('symbol')}:{row.get('side')}"
+        positions[key] = {
+            "status": row.get("status") or "ACTIVE_TRACKING",
+            "badge": row.get("badge") or "",
+            "last_action": row.get("action"),
+            "last_reason": row.get("reason"),
+            "last_action_ts": time.time(),
+        }
+        payload["positions"] = positions
+        _atomic_write_json(path, payload)
+    except Exception as exc:  # pragma: no cover - best effort persistence
+        logger.warning("guardian graph state persistence failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic fallback used when DeepSeek times out / is unavailable
+# ---------------------------------------------------------------------------
+
+
+def deterministic_ai_fallback(state: GuardianState) -> dict[str, Any]:
+    """Rule-based decision that mirrors the AI contract.
+
+    This is the safety net that guarantees the graph cannot stall when the
+    DeepSeek request times out.
+    """
+    roi = _f(state.get("unrealized_roi"))
+    current_sl_roi = state.get("current_sl_roi")
+    hunt = bool(state.get("hunt_detected"))
+    flip = bool(state.get("regime_flipped"))
+    side = str(state.get("side") or "").upper()
+
+    if flip:
+        if roi > 2.0:
+            return {
+                "action": ACTION_TIGHTEN_BREAKEVEN,
+                "target_sl_roi": 0.005,
+                "confidence": 0.78,
+                "reasoning": (
+                    f"{state.get('flip_reason') or 'confirmed regime flip'}; "
+                    f"profit {roi:+.2f}% locked at breakeven+fees"
+                ),
+                "regime_flipped": True,
+            }
+        if roi <= -8.5:
+            return {
+                "action": ACTION_EXIT,
+                "target_sl_roi": None,
+                "confidence": 0.82,
+                "reasoning": (
+                    f"{state.get('flip_reason') or 'confirmed regime flip'}; "
+                    f"drawdown {roi:+.2f}% beyond the recovery envelope"
+                ),
+                "regime_flipped": True,
+            }
+        if hunt:
+            target = 0.075
+            return {
+                "action": ACTION_WIDEN_SL,
+                "target_sl_roi": target,
+                "confidence": 0.72,
+                "reasoning": (
+                    f"{state.get('hunt_reason') or 'liquidity sweep'} while the regime "
+                    f"flip is not yet decisive; widening SL to {target * 100:.0f}% ROI"
+                ),
+                "regime_flipped": True,
+            }
+        return {
+            "action": ACTION_HOLD,
+            "target_sl_roi": None,
+            "confidence": 0.62,
+            "reasoning": (
+                f"{state.get('flip_reason') or 'regime flip'} without a decisive close; "
+                "holding the current stop inside the 7.5% cap"
+            ),
+            "regime_flipped": True,
+        }
+
+    if hunt:
+        if (
+            current_sl_roi is not None
+            and current_sl_roi <= ANTI_HUNT_TARGET_ROI + 0.1
+        ):
+            if roi <= -9.0 and current_sl_roi > ANTI_HUNT_SECOND_TARGET_ROI + 0.1:
+                target = 0.075
+                action = ACTION_WIDEN_SL
+                reasoning = (
+                    f"{state.get('hunt_reason')}; second sweep at {roi:+.2f}% ROI, "
+                    "widening to the 7.5% hard cap"
+                )
+            else:
+                return {
+                    "action": ACTION_HOLD,
+                    "target_sl_roi": None,
+                    "confidence": 0.70,
+                    "reasoning": (
+                        f"{state.get('hunt_reason')}; SL already widened to "
+                        f"{current_sl_roi:+.2f}% ROI (hard cap 7.5%)"
+                    ),
+                    "regime_flipped": False,
+                }
+        else:
+            target = 0.075
+            action = ACTION_WIDEN_SL
+            reasoning = (
+                f"{state.get('hunt_reason')}; widening SL from 6.5% to 7.5% ROI "
+                "to survive the stop-hunt"
+            )
+        return {
+            "action": action,
+            "target_sl_roi": target,
+            "confidence": 0.76,
+            "reasoning": reasoning,
+            "regime_flipped": False,
+        }
+
+    if roi <= -11.5:
+        return {
+            "action": ACTION_EXIT,
+            "target_sl_roi": None,
+            "confidence": 0.80,
+            "reasoning": (
+                f"ROI {roi:+.2f}% is at the 7.5% protective envelope with no "
+                "recovery structure; exiting via reduce-only close"
+            ),
+            "regime_flipped": False,
+        }
+
+    return {
+        "action": ACTION_HOLD,
+        "target_sl_roi": None,
+        "confidence": 0.55,
+        "reasoning": (
+            f"ROI {roi:+.2f}% in danger zone but no confirmed sweep or regime "
+            f"flip for {side}; holding the protected stop"
+        ),
+        "regime_flipped": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Graph factory
+# ---------------------------------------------------------------------------
+
+
+def create_guardian_graph(
+    *,
+    gateway: GuardianGateway,
+    settings: Any | None = None,
+    telegram_service: Any | None = None,
+    state_path: Path | str | None = None,
+    llm: Any | None = None,
+    ai_enabled: bool = True,
+    on_action: Callable[[dict[str, Any]], Any] | None = None,
+) -> StateGraph:
+    """Build the uncompiled guardian ``StateGraph``.
+
+    ``gateway`` is closed over by the nodes (instead of living inside state) so
+    every checkpoint remains JSON serialisable.  ``llm`` can be injected for
+    tests; production resolves the official DeepSeek ``ChatOpenAI`` client.
+    """
+
+    resolved_llm = llm
+
+    def _get_settings() -> Any:
+        if settings is not None:
+            return settings
+        from config.settings import get_settings
+
+        return get_settings()
+
+    def _get_llm() -> Any | None:
+        nonlocal resolved_llm
+        if resolved_llm is not None:
+            return resolved_llm
+        if not ai_enabled:
+            return None
+        cfg = _get_settings()
+        api_key = str(getattr(cfg, "deepseek_api_key", "") or "").strip()
+        if not api_key:
+            return None
+        try:
+            if ChatOpenAI is None:
+                return None
+
+            resolved_llm = ChatOpenAI(
+                api_key=api_key,
+                base_url=str(
+                    getattr(cfg, "deepseek_api_base", "") or DEFAULT_DEEPSEEK_API_BASE
+                ).strip(),
+                model=str(
+                    getattr(cfg, "deepseek_model", "") or DEFAULT_DEEPSEEK_MODEL
+                ).strip(),
+                temperature=0.0,
+                max_tokens=260,
+                timeout=DEEPSEEK_TIMEOUT_SECONDS,
+                max_retries=0,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("guardian graph ChatOpenAI init failed: %s", exc)
+            return None
+        return resolved_llm
+
+    async def inspect_live_position_node(state: GuardianState) -> dict[str, Any]:
+        """Pull live position telemetry + 1m/5m/15m structure."""
+        from services.live_position_guardian import (
+            LivePosition,
+            build_timeframe_snapshot,
+            ccxt_symbol,
+            compute_roi_pct,
+            detect_regime_flip,
+            detect_stop_hunt,
+        )
+
+        errors: list[str] = list(state.get("errors") or [])
+        raw_position = dict(state.get("position") or {})
+        try:
+            pos = LivePosition.from_raw(raw_position)
+        except Exception as exc:
+            errors.append(f"invalid_position: {exc}")
+            return {"errors": errors, "route": "end", "zone": "INVALID"}
+
+        side = pos.side
+        entry = pos.entry_price
+        mark = pos.mark_price or entry
+        leverage = pos.leverage or 1.0
+        roi = compute_roi_pct(entry, mark, side, leverage)
+        sl_roi = (
+            compute_roi_pct(entry, pos.current_sl, side, leverage)
+            if pos.current_sl > 0
+            else None
+        )
+        current_tp = _f(
+            raw_position.get("current_tp")
+            or raw_position.get("tp1")
+            or raw_position.get("take_profit")
+        )
+
+        symbol = ccxt_symbol(pos.symbol, pos.broker)
+        raw_1m, raw_5m, raw_15m = await asyncio.gather(
+            gateway.fetch_ohlcv(symbol, "1m", 90),
+            gateway.fetch_ohlcv(symbol, "5m", 120),
+            gateway.fetch_ohlcv(symbol, "15m", 120),
+            return_exceptions=True,
+        )
+        candles: dict[str, list[list[float]]] = {}
+        for tf, raw in (("1m", raw_1m), ("5m", raw_5m), ("15m", raw_15m)):
+            if isinstance(raw, Exception):
+                errors.append(f"ohlcv_{tf}: {raw}")
+                candles[tf] = []
+            else:
+                candles[tf] = raw if isinstance(raw, list) else []
+
+        snapshots: dict[str, Any] = {}
+        for tf in ("1m", "5m", "15m"):
+            snap = build_timeframe_snapshot(candles.get(tf), tf)
+            if snap is not None:
+                snapshots[tf] = snap
+
+        snap1 = snapshots.get("1m")
+        snap5 = snapshots.get("5m")
+        snap15 = snapshots.get("15m")
+
+        timeframes: dict[str, dict[str, Any]] = {}
+        wick_ratios: dict[str, dict[str, float]] = {}
+        atr: dict[str, float] = {}
+        ema20: dict[str, float] = {}
+        ema50: dict[str, float] = {}
+        structure: dict[str, dict[str, Any]] = {}
+        bos: dict[str, str] = {}
+        choch: dict[str, str] = {}
+        for tf, snap in snapshots.items():
+            timeframes[tf] = snap.to_dict()
+            wick_ratios[tf] = {
+                "upper": round(snap.upper_wick_ratio, 4),
+                "lower": round(snap.lower_wick_ratio, 4),
+            }
+            atr[tf] = round(snap.atr, 8)
+            ema20[tf] = round(snap.ema20, 8)
+            ema50[tf] = round(snap.ema50, 8)
+            bos[tf] = snap.bos
+            is_long = side in {"LONG", "BUY"}
+            against = (
+                snap.bos == "bearish" if is_long else snap.bos == "bullish"
+            )
+            choch[tf] = (
+                f"{snap.bos}_choch_against_position" if against else "none"
+            )
+            structure[tf] = {
+                "bos": snap.bos,
+                "choch": choch[tf],
+                "bias": snap.bias,
+                "ema20_slope_pct": round(snap.ema20_slope, 4),
+                "ema50_slope_pct": round(snap.ema50_slope, 4),
+                "adx": round(snap.adx, 2),
+                "rsi": round(snap.rsi, 2),
+                "swing_high": round(snap.swing_high, 8),
+                "swing_low": round(snap.swing_low, 8),
+                "volume_ratio": round(snap.volume_ratio, 3),
+            }
+
+        if snap15 is not None and snap15.ema20 > 0 and snap15.ema50 > 0:
+            if snap15.ema20 > snap15.ema50:
+                htf_trend = "bullish"
+            elif snap15.ema20 < snap15.ema50:
+                htf_trend = "bearish"
+            else:
+                htf_trend = "neutral"
+        else:
+            htf_trend = "neutral"
+
+        hunt, hunt_reason = detect_stop_hunt(side, snap5, snap15)
+        flip, flip_reason = detect_regime_flip(side, snap5, snap15)
+
+        return {
+            "thread_key": f"guardian:{pos.broker}:{pos.symbol}:{pos.side}",
+            "position_key": pos.key,
+            "timestamp_utc": _utc_now_iso(),
+            "broker": pos.broker,
+            "symbol": pos.symbol,
+            "side": side,
+            "qty": pos.qty,
+            "entry_price": entry,
+            "mark_price": mark,
+            "unrealized_roi": round(roi, 6),
+            "leverage": leverage,
+            "current_sl": pos.current_sl,
+            "current_sl_roi": round(sl_roi, 4) if sl_roi is not None else None,
+            "current_tp": current_tp,
+            "tp_count": pos.tp_count,
+            "tick_size": pos.tick_size,
+            "candles": candles,
+            "timeframes": timeframes,
+            "wick_ratios": wick_ratios,
+            "atr": atr,
+            "ema20": ema20,
+            "ema50": ema50,
+            "structure": structure,
+            "bos": bos,
+            "choch": choch,
+            "htf_trend": htf_trend,
+            "hunt_detected": hunt,
+            "hunt_reason": hunt_reason,
+            "regime_flipped": flip,
+            "flip_reason": flip_reason,
+            "errors": errors,
+            # Clear transient decision/execution fields so a checkpointed
+            # thread can never leak a previous tick's action into this one.
+            "zone": "",
+            "route": "",
+            "needs_ai": False,
+            "action": "",
+            "target_sl_roi": None,
+            "confidence": 0.0,
+            "reasoning": "",
+            "regime_flip_confirmed": False,
+            "ai_used": False,
+            "ai_fallback": False,
+            "ai_error": "",
+            "old_sl_price": 0.0,
+            "old_sl_roi": None,
+            "new_sl_price": None,
+            "new_sl_roi": None,
+            "executed": False,
+            "skipped": False,
+            "notify": False,
+            "notified": False,
+            "execution_result": {},
+            "action_row": {},
+        }
+
+    async def classify_risk_and_regime_node(state: GuardianState) -> dict[str, Any]:
+        """Deterministic telemetry & trigger router (no LLM)."""
+        current_sl = _f(state.get("current_sl"))
+        tp_count = int(_f(state.get("tp_count")))
+        roi = _f(state.get("unrealized_roi"))
+        flip = bool(state.get("regime_flipped"))
+        hunt_reason = str(state.get("hunt_reason") or "")
+        flip_reason = str(state.get("flip_reason") or "")
+
+        # 1. Naked / orphaned position always wins.
+        if current_sl <= 0 or tp_count < 1:
+            action = ACTION_ATTACH_MISSING_SL
+            return {
+                "zone": "NAKED",
+                "route": "execute",
+                "needs_ai": False,
+                "action": action,
+                "target_sl_roi": INITIAL_SL_ROI_FRACTION,
+                "confidence": 1.0,
+                "reasoning": (
+                    f"naked live position (SL={current_sl:.8g}, TPs={tp_count}); "
+                    "attaching native 6.5% ROI SL + TP1/TP2 immediately"
+                ),
+                "regime_flip_confirmed": flip,
+                "badge": _badge_for(action, {**state, "target_sl_roi": INITIAL_SL_ROI_FRACTION}),
+            }
+
+        # 2. Profit lock zone: winner can never round-trip into a loss.
+        if roi >= PROFIT_LOCK_TRIGGER_ROI:
+            action = ACTION_RATCHET_PROFIT
+            target = _default_target_fraction(action, state)
+            return {
+                "zone": "PROFIT_LOCK",
+                "route": "execute",
+                "needs_ai": False,
+                "action": action,
+                "target_sl_roi": target,
+                "confidence": 0.95,
+                "reasoning": (
+                    f"ROI {roi:+.2f}% >= +{PROFIT_LOCK_TRIGGER_ROI:.0f}%; "
+                    f"ratcheting SL into profit at +{abs(target or 0.03) * 100:.0f}% ROI"
+                ),
+                "regime_flip_confirmed": flip,
+                "badge": _badge_for(action, {**state, "target_sl_roi": target}),
+            }
+
+        # 3. Recovered from the widened envelope -> restore the tighter 6.5% stop.
+        #    Only touch a stop that is inside the guardian's widened 6.5%-7.5%
+        #    band; a legacy venue/system stop is left alone.
+        current_sl_roi = state.get("current_sl_roi")
+        if (
+            current_sl_roi is not None
+            and (RESTORE_SL_ROI - 0.5) >= float(current_sl_roi) >= (ANTI_HUNT_SECOND_TARGET_ROI - 0.5)
+            and roi > -4.0
+        ):
+            action = ACTION_RESTORE_SL
+            target = abs(RESTORE_SL_ROI) / 100.0
+            return {
+                "zone": "RECOVERED",
+                "route": "execute",
+                "needs_ai": False,
+                "action": action,
+                "target_sl_roi": target,
+                "confidence": 0.95,
+                "reasoning": (
+                    f"ROI recovered to {roi:+.2f}%; restoring the tighter "
+                    f"6.5% ROI stop from {float(current_sl_roi):+.2f}%"
+                ),
+                "regime_flip_confirmed": False,
+                "badge": _badge_for(action, {**state, "target_sl_roi": target}),
+            }
+
+        # 4. Danger / stop-hunt / regime-flip -> LangGraph AI brain.
+        if roi <= DANGER_AI_ROI or flip:
+            reasons = [r for r in (hunt_reason, flip_reason) if r]
+            return {
+                "zone": "DANGER",
+                "route": "ai",
+                "needs_ai": True,
+                "reasoning": "; ".join(reasons)
+                or f"ROI {roi:+.2f}% inside danger zone",
+                "regime_flip_confirmed": flip,
+                "badge": "⚠️ Danger Zone | LangGraph AI evaluating",
+            }
+
+        # 5. Healthy envelope.
+        return {
+            "zone": "HEALTHY",
+            "route": "end",
+            "needs_ai": False,
+            "action": ACTION_NONE,
+            "target_sl_roi": None,
+            "confidence": 1.0,
+            "reasoning": f"ROI {roi:+.2f}% within normal envelope",
+            "regime_flip_confirmed": False,
+            "badge": "🛡️ Active Tracking | Anti-Hunt SL: 6.5%→7.5% ROI",
+        }
+
+    async def langgraph_ai_brain_node(state: GuardianState) -> dict[str, Any]:
+        """DeepSeek structured decision node with deterministic fallback."""
+        cfg = _get_settings()
+        fallback = deterministic_ai_fallback(state)
+        llm = _get_llm() if bool(state.get("ai_allowed", True)) else None
+        if llm is None:
+            return {
+                **fallback,
+                "ai_used": False,
+                "ai_fallback": True,
+                "reasoning": fallback["reasoning"],
+                "badge": _badge_for(fallback["action"], {**state, **fallback}),
+            }
+
+        prompt = f"""You are a fast live-perpetual position guardian. Decide whether to protect an open LIVE position from a stop-hunt wick or a confirmed regime flip.
+
+POSITION: {state.get('broker')} {state.get('symbol')} {state.get('side')}
+Entry={_f(state.get('entry_price')):.8g} Mark={_f(state.get('mark_price')):.8g} Lev={_f(state.get('leverage'),1):g}x
+Unrealized ROI={_f(state.get('unrealized_roi')):+.2f}% | Current SL={_f(state.get('current_sl')):.8g} ({_f(state.get('current_sl_roi')):+.2f}% ROI)
+1m: upperWick={((state.get('wick_ratios') or {}).get('1m') or {}).get('upper', 0):.2f} lowerWick={((state.get('wick_ratios') or {}).get('1m') or {}).get('lower', 0):.2f} ATR={((state.get('atr') or {}).get('1m', 0)):.8g}
+5m: close={((state.get('timeframes') or {}).get('5m') or {}).get('close', 0):.8g} ema20={((state.get('timeframes') or {}).get('5m') or {}).get('ema20', 0):.8g} ema50={((state.get('timeframes') or {}).get('5m') or {}).get('ema50', 0):.8g} ADX={((state.get('timeframes') or {}).get('5m') or {}).get('adx', 0):.1f} ATR%={((state.get('timeframes') or {}).get('5m') or {}).get('atr_pct', 0):.2f} upperWick={((state.get('wick_ratios') or {}).get('5m') or {}).get('upper', 0):.2f} lowerWick={((state.get('wick_ratios') or {}).get('5m') or {}).get('lower', 0):.2f} BOS={((state.get('bos') or {}).get('5m', 'none'))} CHOCH={((state.get('choch') or {}).get('5m', 'none'))} bias={((state.get('structure') or {}).get('5m') or {}).get('bias', 'neutral')} vol={((state.get('structure') or {}).get('5m') or {}).get('volume_ratio', 1):.2f}x
+15m: close={((state.get('timeframes') or {}).get('15m') or {}).get('close', 0):.8g} ema20={((state.get('timeframes') or {}).get('15m') or {}).get('ema20', 0):.8g} ema50={((state.get('timeframes') or {}).get('15m') or {}).get('ema50', 0):.8g} ADX={((state.get('timeframes') or {}).get('15m') or {}).get('adx', 0):.1f} BOS={((state.get('bos') or {}).get('15m', 'none'))} CHOCH={((state.get('choch') or {}).get('15m', 'none'))} bias={((state.get('structure') or {}).get('15m') or {}).get('bias', 'neutral')}
+HTF TREND: {state.get('htf_trend')}
+STOP-HUNT EVIDENCE: {state.get('hunt_reason') or 'none'}
+REGIME-FLIP EVIDENCE: {state.get('flip_reason') or 'none'}
+HARD CAP: target_sl_roi may never exceed {MAX_DYNAMIC_SL_ROI:.3f} (7.5% ROI).
+
+Choose exactly one:
+- WIDEN_SL_TO_10_ROI: low-conviction liquidity sweep, HTF trend still agrees; widen to the 7.5% ROI hard cap (action name kept for compatibility).
+- RESTORE_SL_TO_8_ROI: recovered; restore the tighter 6.5% ROI stop.
+- TIGHTEN_TO_BREAKEVEN: regime flip while in profit; lock breakeven + fees.
+- RATCHET_PROFIT_SL: ratchet a winning stop into +3% to +5% ROI.
+- EXIT_ON_BOUNCE: structure truly failed; close now via reduce-only.
+- HOLD_SL: keep the current stop and let it work.
+
+Respond with EXACT JSON only:
+{{"action":"WIDEN_SL_TO_10_ROI"|"RESTORE_SL_TO_8_ROI"|"TIGHTEN_TO_BREAKEVEN"|"RATCHET_PROFIT_SL"|"EXIT_ON_BOUNCE"|"HOLD_SL","target_sl_roi":0.10,"confidence":0.0,"reasoning":"brief","regime_flipped":false}}"""
+
+        try:
+            resp = await asyncio.wait_for(
+                llm.ainvoke(prompt), timeout=DEEPSEEK_TIMEOUT_SECONDS
+            )
+            content = getattr(resp, "content", resp)
+            parsed = extract_json_object(
+                content if isinstance(content, str) else str(content)
+            )
+            if not parsed:
+                raise ValueError("DeepSeek returned no parsable JSON object")
+        except asyncio.TimeoutError:
+            logger.warning(
+                "GUARDIAN_AI_TIMEOUT | %s %s | deterministic fallback",
+                state.get("symbol"),
+                state.get("side"),
+            )
+            return {
+                **fallback,
+                "ai_used": False,
+                "ai_fallback": True,
+                "ai_error": "timeout",
+                "badge": _badge_for(fallback["action"], {**state, **fallback}),
+            }
+        except Exception as exc:
+            logger.warning(
+                "GUARDIAN_AI_ERROR | %s %s | %s | deterministic fallback",
+                state.get("symbol"),
+                state.get("side"),
+                format_llm_error(exc),
+            )
+            return {
+                **fallback,
+                "ai_used": False,
+                "ai_fallback": True,
+                "ai_error": format_llm_error(exc),
+                "badge": _badge_for(fallback["action"], {**state, **fallback}),
+            }
+
+        action = _normalize_action(parsed.get("action"))
+        if action not in DEFAULT_AI_ACTIONS:
+            action = fallback["action"]
+            target = fallback.get("target_sl_roi")
+            ai_used = False
+        else:
+            target = parsed.get("target_sl_roi")
+            if target is None:
+                target = _default_target_fraction(action, state)
+            ai_used = True
+        fraction = _resolved_target(action, {**state, "target_sl_roi": target})
+        reasoning = str(parsed.get("reasoning") or fallback["reasoning"])[:500]
+        confidence = clamp_confidence(parsed.get("confidence"))
+        if confidence <= 0:
+            confidence = 0.5
+        return {
+            "action": action,
+            "target_sl_roi": abs(fraction) if fraction is not None else None,
+            "confidence": confidence,
+            "reasoning": reasoning,
+            "regime_flip_confirmed": bool(
+                parsed.get("regime_flipped", state.get("regime_flipped"))
+            ),
+            "ai_used": ai_used,
+            "ai_fallback": not ai_used,
+            "ai_error": "" if ai_used else "invalid_action",
+            "badge": _badge_for(action, {**state, "target_sl_roi": fraction}),
+        }
+
+    async def execute_and_notify_node(state: GuardianState) -> dict[str, Any]:
+        """Apply the decision natively, persist state and notify Telegram."""
+        from services.live_position_guardian import (
+            LivePosition,
+            compute_roi_pct,
+            safe_sl_price,
+        )
+
+        action = _normalize_action(state.get("action"))
+        if action in {ACTION_NONE, ACTION_HOLD, ""} or action not in RECEIVER_ACTION:
+            return {
+                "executed": False,
+                "skipped": True,
+                "notify": False,
+                "notified": False,
+                "new_sl_price": _f(state.get("current_sl")) or None,
+                "new_sl_roi": state.get("current_sl_roi"),
+            }
+
+        errors: list[str] = list(state.get("errors") or [])
+        position = dict(state.get("position") or {})
+        pos = LivePosition.from_raw(position)
+        old_sl = _f(state.get("current_sl"))
+        old_sl_roi = state.get("current_sl_roi")
+        roi = _f(state.get("unrealized_roi"))
+        target_fraction = _resolved_target(action, state)
+        if target_fraction is not None:
+            target_fraction = clamp_target_sl_roi(target_fraction)
+        signed_pct = _signed_percent(action, target_fraction)
+
+        new_sl_price: float | None = None
+        computed_sl_price: float | None = None
+        if action != ACTION_EXIT and signed_pct is not None:
+            computed_sl_price = safe_sl_price(
+                entry_price=pos.entry_price,
+                side=pos.side,
+                target_roi_pct=signed_pct,
+                leverage=pos.leverage,
+                mark_price=pos.mark_price,
+                tick_size=pos.tick_size,
+            )
+            new_sl_price = computed_sl_price
+
+        # Avoid re-sending the exact same stop every 3 seconds (the receiver
+        # would skip it anyway).  A new action still notifies if price/RoI moved
+        # the old stop materially.
+        if action in {ACTION_WIDEN_SL, ACTION_RESTORE_SL, ACTION_TIGHTEN_BREAKEVEN, ACTION_RATCHET_PROFIT}:
+            if new_sl_price is not None and old_sl > 0:
+                already_at_target = abs(new_sl_price - old_sl) <= max(
+                    _f(state.get("tick_size")), abs(old_sl) * 1e-6
+                )
+                if already_at_target:
+                    return {
+                        "executed": False,
+                        "skipped": True,
+                        "notify": False,
+                        "notified": False,
+                        "new_sl_price": old_sl,
+                        "new_sl_roi": old_sl_roi,
+                    }
+
+        native_action = RECEIVER_ACTION[action]
+        try:
+            result = await gateway.apply_action(
+                pos,
+                native_action,
+                sl_roi_pct=signed_pct,
+                reason=str(state.get("reasoning") or action)[:500],
+            )
+        except Exception as exc:
+            errors.append(f"apply_action_{action}: {exc}")
+            logger.warning(
+                "GUARDIAN_ACTION_FAILED | %s %s %s | %s",
+                state.get("broker"),
+                state.get("symbol"),
+                action,
+                exc,
+            )
+            return {
+                "executed": False,
+                "skipped": False,
+                "notify": False,
+                "notified": False,
+                "errors": errors,
+                "new_sl_price": old_sl or None,
+                "new_sl_roi": old_sl_roi,
+            }
+
+        if not isinstance(result, dict):
+            result = {}
+        skipped = bool(result.get("skipped"))
+        ok = bool(result.get("ok", True))
+        executed = ok and not skipped
+        applied_sl = result.get("new_sl")
+        if applied_sl is None:
+            applied_sl = new_sl_price
+        try:
+            new_sl_price = float(applied_sl) if applied_sl is not None else None
+        except (TypeError, ValueError):
+            new_sl_price = new_sl_price
+
+        new_sl_roi: float | None = None
+        if new_sl_price is not None and new_sl_price > 0:
+            new_sl_roi = round(
+                compute_roi_pct(
+                    pos.entry_price, new_sl_price, pos.side, pos.leverage
+                ),
+                4,
+            )
+            # The receiver must never place a loss-side stop wider than 7.5%
+            # ROI.  If an adapter returns one anyway, report the capped plan
+            # instead of advertising an out-of-envelope stop.
+            if (
+                new_sl_roi < -(MAX_DYNAMIC_SL_ROI * 100.0) - 0.05
+                and computed_sl_price is not None
+            ):
+                new_sl_price = computed_sl_price
+                new_sl_roi = round(
+                    compute_roi_pct(
+                        pos.entry_price, new_sl_price, pos.side, pos.leverage
+                    ),
+                    4,
+                )
+
+
+        row = {
+            "ts": state.get("timestamp_utc") or _utc_now_iso(),
+            "time_ms": int(time.time() * 1000),
+            "broker": state.get("broker"),
+            "symbol": state.get("symbol"),
+            "side": state.get("side"),
+            "roi_pct": round(roi, 4),
+            "action": action,
+            "receiver_action": native_action,
+            "old_sl": round(old_sl, 8),
+            "old_sl_roi_pct": round(old_sl_roi, 4) if old_sl_roi is not None else None,
+            "new_sl": round(new_sl_price, 8) if new_sl_price else None,
+            "new_sl_roi_pct": new_sl_roi,
+            "sl_roi_pct": signed_pct,
+            "target_sl_roi": target_fraction,
+            "reason": str(state.get("reasoning") or ""),
+            "confidence": round(_f(state.get("confidence"), 0.5), 4),
+            "ai_used": bool(state.get("ai_used")),
+            "ok": executed,
+            "skipped": skipped,
+            "status": "PROFIT_LOCK"
+            if action == ACTION_RATCHET_PROFIT
+            else "REGIME_FLIP"
+            if action in {ACTION_TIGHTEN_BREAKEVEN, ACTION_EXIT}
+            else "ANTI_HUNT"
+            if action in {ACTION_ATTACH_MISSING_SL, ACTION_WIDEN_SL}
+            else "ACTIVE_TRACKING",
+            "badge": state.get("badge") or _badge_for(action, state),
+        }
+
+        notified = False
+        if executed:
+            notified = await _notify_action(
+                state=state,
+                action=action,
+                old_sl_price=old_sl,
+                old_sl_roi=old_sl_roi,
+                new_sl_price=new_sl_price,
+                new_sl_roi=new_sl_roi,
+                telegram_service=telegram_service,
+            )
+            row["notified"] = notified
+            if on_action is not None:
+                try:
+                    outcome = on_action(row)
+                    if inspect.isawaitable(outcome):
+                        await outcome
+                except Exception as exc:
+                    errors.append(f"on_action: {exc}")
+                    logger.warning("guardian on_action callback failed: %s", exc)
+            else:
+                _persist_action_row(state_path, row)
+
+        return {
+            "action": action,
+            "new_sl_price": new_sl_price,
+            "new_sl_roi": new_sl_roi,
+            "executed": executed,
+            "skipped": skipped,
+            "notify": executed,
+            "notified": notified,
+            "execution_result": result,
+            "action_row": row,
+            "errors": errors,
+        }
+
+    async def _notify_action(
+        *,
+        state: GuardianState,
+        action: str,
+        old_sl_price: float,
+        old_sl_roi: float | None,
+        new_sl_price: float | None,
+        new_sl_roi: float | None,
+        telegram_service: Any | None,
+    ) -> bool:
+        svc = telegram_service or getattr(gateway, "telegram_service", None)
+        if svc is not None and hasattr(svc, "send_guardian_action"):
+            try:
+                return bool(
+                    await svc.send_guardian_action(
+                        broker=str(state.get("broker") or ""),
+                        symbol=str(state.get("symbol") or ""),
+                        side=str(state.get("side") or ""),
+                        unrealized_roi=_f(state.get("unrealized_roi")),
+                        entry_price=_f(state.get("entry_price")),
+                        mark_price=_f(state.get("mark_price")),
+                        action=action,
+                        old_sl_price=old_sl_price,
+                        old_sl_roi=old_sl_roi,
+                        new_sl_price=new_sl_price,
+                        new_sl_roi=new_sl_roi,
+                        reasoning=str(state.get("reasoning") or ""),
+                        confidence=_f(state.get("confidence"), 0.5),
+                        timestamp_utc=str(state.get("timestamp_utc") or _utc_now_iso()),
+                    )
+                )
+            except Exception as exc:
+                logger.warning("guardian Telegram service send failed: %s", exc)
+        try:
+            from services.telegram_service import format_guardian_action_message
+
+            text = format_guardian_action_message(
+                broker=str(state.get("broker") or ""),
+                symbol=str(state.get("symbol") or ""),
+                side=str(state.get("side") or ""),
+                unrealized_roi=_f(state.get("unrealized_roi")),
+                entry_price=_f(state.get("entry_price")),
+                mark_price=_f(state.get("mark_price")),
+                action=action,
+                old_sl_price=old_sl_price,
+                old_sl_roi=old_sl_roi,
+                new_sl_price=new_sl_price,
+                new_sl_roi=new_sl_roi,
+                reasoning=str(state.get("reasoning") or ""),
+                confidence=_f(state.get("confidence"), 0.5),
+                timestamp_utc=str(state.get("timestamp_utc") or _utc_now_iso()),
+            )
+            await gateway.send_telegram(text)
+            return True
+        except Exception as exc:
+            logger.warning("guardian Telegram fallback send failed: %s", exc)
+            return False
+
+    # -- graph wiring --------------------------------------------------
+    workflow = StateGraph(GuardianState)
+    workflow.add_node("inspect_live_position_node", inspect_live_position_node)
+    workflow.add_node(
+        "classify_risk_and_regime_node", classify_risk_and_regime_node
+    )
+    workflow.add_node("langgraph_ai_brain_node", langgraph_ai_brain_node)
+    workflow.add_node("execute_and_notify_node", execute_and_notify_node)
+
+    workflow.set_entry_point("inspect_live_position_node")
+    workflow.add_edge("inspect_live_position_node", "classify_risk_and_regime_node")
+
+    def _route_after_classify(state: GuardianState) -> str:
+        route = str(state.get("route") or "end")
+        return route if route in {"ai", "execute"} else "end"
+
+    workflow.add_conditional_edges(
+        "classify_risk_and_regime_node",
+        _route_after_classify,
+        {"ai": "langgraph_ai_brain_node", "execute": "execute_and_notify_node", "end": END},
+    )
+
+    def _route_after_ai(state: GuardianState) -> str:
+        action = _normalize_action(state.get("action"))
+        if action in {ACTION_NONE, ACTION_HOLD, ""}:
+            return "end"
+        return "execute" if action in RECEIVER_ACTION else "end"
+
+    workflow.add_conditional_edges(
+        "langgraph_ai_brain_node",
+        _route_after_ai,
+        {"execute": "execute_and_notify_node", "end": END},
+    )
+    workflow.add_edge("execute_and_notify_node", END)
+    return workflow
+
+
+def thread_id_for(broker: str, symbol: str, side: str) -> str:
+    """Checkpoint key mandated by the guardian spec."""
+    return f"guardian:{broker}:{symbol}:{side}"
+
+
+async def compile_guardian_graph(
+    *,
+    gateway: GuardianGateway,
+    settings: Any | None = None,
+    telegram_service: Any | None = None,
+    state_path: Path | str | None = None,
+    llm: Any | None = None,
+    ai_enabled: bool = True,
+    on_action: Callable[[dict[str, Any]], Any] | None = None,
+    checkpoint_db: str | Path | None = None,
+    use_memory: bool = False,
+    exit_stack: AsyncExitStack | None = None,
+) -> Any:
+    """Compile the guardian workflow with SQLite (or memory) checkpointing."""
+    if settings is None:
+        from config.settings import get_settings
+
+        settings = get_settings()
+    workflow = create_guardian_graph(
+        gateway=gateway,
+        settings=settings,
+        telegram_service=telegram_service,
+        state_path=state_path,
+        llm=llm,
+        ai_enabled=ai_enabled,
+        on_action=on_action,
+    )
+    if use_memory:
+        return workflow.compile(checkpointer=MemorySaver())
+
+    db_path = checkpoint_db or getattr(
+        settings, "guardian_checkpoint_db", ""
+    ) or "data/guardian_checkpoints.sqlite"
+    try:
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        if exit_stack is None:
+            exit_stack = AsyncExitStack()
+        checkpointer = await exit_stack.enter_async_context(
+            AsyncSqliteSaver.from_conn_string(str(db_path))
+        )
+        logger.info("guardian graph compiled with AsyncSqliteSaver: %s", db_path)
+        return workflow.compile(checkpointer=checkpointer)
+    except Exception as exc:  # pragma: no cover - filesystem defensive
+        logger.warning(
+            "guardian SQLite checkpointer unavailable (%s); using MemorySaver", exc
+        )
+        return workflow.compile(checkpointer=MemorySaver())
+
+
+# Friendly aliases used by tests / callers that prefer workflow terminology.
+build_guardian_graph = create_guardian_graph
+compile_guardian_workflow = compile_guardian_graph
+
+
+class GuardianGraphRunner:
+    """Lifecycle wrapper around the compiled guardian graph."""
+
+    def __init__(
+        self,
+        *,
+        gateway: GuardianGateway,
+        settings: Any | None = None,
+        telegram_service: Any | None = None,
+        state_path: Path | str | None = None,
+        llm: Any | None = None,
+        ai_enabled: bool = True,
+        on_action: Callable[[dict[str, Any]], Any] | None = None,
+        checkpoint_db: str | Path | None = None,
+        use_memory: bool = False,
+    ) -> None:
+        self.gateway = gateway
+        self.settings = settings
+        self.telegram_service = telegram_service
+        self.state_path = Path(state_path) if state_path else None
+        self.llm = llm
+        self.ai_enabled = ai_enabled
+        self.on_action = on_action
+        self.checkpoint_db = checkpoint_db
+        self.use_memory = use_memory
+        self._app: Any | None = None
+        self._exit_stack: AsyncExitStack | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = asyncio.Lock()
+
+    async def start(self) -> Any:
+        if self._app is not None:
+            return self._app
+        async with self._lock:
+            if self._app is not None:
+                return self._app
+            self._loop = asyncio.get_running_loop()
+            self._exit_stack = AsyncExitStack()
+            try:
+                self._app = await compile_guardian_graph(
+                    gateway=self.gateway,
+                    settings=self.settings,
+                    telegram_service=self.telegram_service,
+                    state_path=self.state_path,
+                    llm=self.llm,
+                    ai_enabled=self.ai_enabled,
+                    on_action=self.on_action,
+                    checkpoint_db=self.checkpoint_db,
+                    use_memory=self.use_memory,
+                    exit_stack=self._exit_stack,
+                )
+            except Exception:
+                await self.close()
+                raise
+            return self._app
+
+    async def close(self) -> None:
+        stack, self._exit_stack = self._exit_stack, None
+        self._app = None
+        self._loop = None
+        if stack is not None:
+            try:
+                await stack.aclose()
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug("guardian graph checkpointer close failed: %s", exc)
+
+    async def ainvoke(
+        self,
+        position_state: dict[str, Any],
+        *,
+        thread_key: str | None = None,
+    ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        if self._app is not None and self._loop is not loop:
+            # Tests and replays often call ``asyncio.run`` per tick.  An
+            # aiosqlite connection is bound to its original loop, so rebuild
+            # the graph rather than raising "no active connection".
+            logger.info("guardian graph event loop changed; recompiling checkpointer")
+            self._app = None
+            self._exit_stack = None
+            self._loop = None
+            self._lock = asyncio.Lock()
+        app = await self.start()
+        key = thread_key or str(position_state.get("thread_key") or "")
+        if not key:
+            position = position_state.get("position") or {}
+            key = thread_id_for(
+                str(position.get("broker") or ""),
+                str(position.get("symbol") or ""),
+                str(position.get("side") or ""),
+            )
+        elif not key.startswith("guardian:"):
+            key = f"guardian:{key}"
+        config = {"configurable": {"thread_id": key}}
+        result = await app.ainvoke(position_state, config=config)
+        return dict(result or {})
+
+
+__all__ = [
+    "ACTION_ALIASES",
+    "ACTION_ATTACH_MISSING_SL",
+    "ACTION_EXIT",
+    "ACTION_HOLD",
+    "ACTION_NONE",
+    "ACTION_RATCHET_PROFIT",
+    "ACTION_RESTORE_SL",
+    "ACTION_TIGHTEN_BREAKEVEN",
+    "ACTION_WIDEN_SL",
+    "DEEPSEEK_TIMEOUT_SECONDS",
+    "GUARDIAN_ACTIONS",
+    "GuardianGraphRunner",
+    "GuardianState",
+    "MAX_DYNAMIC_SL_ROI",
+    "RECEIVER_ACTION",
+    "build_guardian_graph",
+    "clamp_target_sl_roi",
+    "compile_guardian_graph",
+    "compile_guardian_workflow",
+    "create_guardian_graph",
+    "deterministic_ai_fallback",
+    "thread_id_for",
+]

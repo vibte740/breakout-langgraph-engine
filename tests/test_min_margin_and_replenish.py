@@ -71,13 +71,13 @@ def _settings() -> Settings:
         default_leverage=5,
         position_balance_pct=0.25,
         max_total_margin_pct=0.80,
-        min_position_margin_usdt=15.0,
-        min_position_notional_usd=75.0,
+        min_position_margin_usdt=5.0,
+        min_position_notional_usd=25.0,
         max_position_notional_usd=0.0,
         use_roi_sl_tp=True,
-        sl_roi_pct=0.08,
-        tp1_roi_pct=0.08,
-        tp2_roi_pct=0.12,
+        sl_roi_pct=0.065,
+        tp1_roi_pct=0.10,
+        tp2_roi_pct=0.16,
         tp1_close_pct=0.50,
         tp2_close_pct=0.50,
         tp3_close_pct=0.0,
@@ -88,6 +88,8 @@ def _settings() -> Settings:
         enforce_negative_pnl_standby=False,
         tp_pullback_factor=1.0,
         margin_mode="isolated",
+        trading_hours_enabled=False,
+        funding_guard_enabled=False,
     )
 
 
@@ -104,7 +106,7 @@ def _fake_monitor() -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
-async def test_tiny_risk_sizing_is_bumped_to_minimum_75_notional():
+async def test_tiny_risk_sizing_is_bumped_to_minimum_25_notional():
     state = create_initial_state(
         symbols=[SYM],
         thread_id="perp_breakout:binance:BTC/USDT:USDT:1m",
@@ -139,7 +141,7 @@ async def test_tiny_risk_sizing_is_bumped_to_minimum_75_notional():
     decision = result["trade_decisions"][SYM]
     assert decision.status == "executed", decision.error
     payload = webhook.send_signal.call_args[0][0]
-    assert payload["quantity"] * payload["entry"] >= 75.0 - 1e-9
+    assert payload["quantity"] * payload["entry"] >= 25.0 - 1e-9
     assert payload["leverage"] == 5
 
 

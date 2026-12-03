@@ -200,6 +200,39 @@ class PositionMonitorService:
         except Exception as exc:  # pragma: no cover - persistence is best effort
             logger.debug(f"profit-floor persist skipped for {pos.exchange}:{pos.symbol}: {exc}")
 
+    def _record_stop_hit_if_any(self, pos: TrackedPosition) -> None:
+        """Feed an exchange-side SL disappearance into the direction breaker."""
+        if not bool(getattr(self.settings, "circuit_breaker_enabled", True)):
+            return
+        sl = float(getattr(pos, "stop_loss", 0.0) or 0.0)
+        mark = float(getattr(pos, "last_mark_price", 0.0) or 0.0)
+        pnl = getattr(pos, "last_pnl_usdt", None)
+        if sl <= 0 or mark <= 0:
+            return
+        is_long = str(pos.direction).lower() in {"long", "buy"}
+        touch_tol = 0.0015
+        stop_touched = (
+            mark <= sl * (1.0 + touch_tol)
+            if is_long
+            else mark >= sl * (1.0 - touch_tol)
+        )
+        if not stop_touched or (pnl is not None and float(pnl) >= 0):
+            return
+        try:
+            from services.regime_circuit_breaker import get_regime_circuit_breaker
+
+            result = get_regime_circuit_breaker(self.settings).record_sl(pos.direction)
+            logger.warning(
+                "CIRCUIT_BREAKER_SL | %s %s %s | hits=%s blocked=%s",
+                pos.exchange,
+                pos.perp_ticker or pos.symbol,
+                pos.direction,
+                result.get("hits"),
+                result.get("blocked"),
+            )
+        except Exception as exc:
+            logger.debug(f"Circuit breaker SL record skipped: {exc}")
+
     def _forget_position(
         self,
         key: str,
@@ -716,6 +749,7 @@ class PositionMonitorService:
             # yet visible in the exchange snapshot.
             if now - float(pos.opened_at_ts) < sync_grace_seconds:
                 continue
+            self._record_stop_hit_if_any(pos)
             self._forget_position(key, pos, now_ts=now, reason="vanished_on_exchange")
             purged += 1
 

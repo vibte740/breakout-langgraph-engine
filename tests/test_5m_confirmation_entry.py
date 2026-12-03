@@ -99,6 +99,9 @@ def _fast_settings() -> Settings:
     return Settings(
         _env_file=None,
         use_roi_sl_tp=True,
+        min_risk_reward=1.0,
+        trading_hours_enabled=False,
+        funding_guard_enabled=False,
         sl_roi_pct=0.08,
         tp1_roi_pct=0.08,
         tp2_roi_pct=0.12,
@@ -209,7 +212,7 @@ async def test_valid_long_and_short_5m_breakouts_dispatch_exact_5x_roi_levels():
             assert payload["tp2"] == pytest.approx(entry * (1 - 0.12 / lev))
         assert payload["leverage"] == 5
         assert payload["origin"] == "lg"
-        assert payload["timeframe"] == "5m"
+        assert payload["timeframe"] == "15m"
         assert payload["tp_levels"][0]["close_pct"] == pytest.approx(0.50)
         assert payload["tp_levels"][1]["close_pct"] == pytest.approx(0.50)
         assert payload["tp_levels"][2]["close_pct"] == pytest.approx(0.0)

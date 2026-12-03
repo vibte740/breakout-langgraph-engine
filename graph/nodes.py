@@ -80,6 +80,16 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
         confirm_tf=settings.confirmation_timeframe,
         limit=160,
     )
+    # 1h regime context is fetched separately so the 15m setup/trigger candles
+    # stay paired with a genuine higher-timeframe EMA/VWAP regime.
+    regime_results = await asyncio.gather(
+        *[
+            market_service.fetch_ohlcv(symbol, settings.regime_timeframe, 160)
+            for symbol in symbols
+        ],
+        return_exceptions=True,
+    )
+    regime_data = dict(zip(symbols, regime_results))
 
     market_data_dict = {}
     errors = {}
@@ -92,6 +102,9 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
 
     for symbol in symbols:
         primary_ohlcv, confirmation_ohlcv = trigger_data.get(symbol, ([], []))
+        regime_ohlcv = regime_data.get(symbol)
+        if isinstance(regime_ohlcv, Exception):
+            regime_ohlcv = []
         
         if not primary_ohlcv:
             errors[symbol] = "No OHLCV data returned"
@@ -101,6 +114,7 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
         # Convert to DataFrames and evaluate closed candles only.
         primary_df = _closed_df(primary_ohlcv)
         confirm_df = _closed_df(confirmation_ohlcv)
+        regime_df = _closed_df(regime_ohlcv or [])
         
         if primary_df.empty:
             errors[symbol] = "Empty primary timeframe data"
@@ -118,9 +132,57 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
             market_data_dict[symbol] = None
             continue
         
-        # 5m EMA/BOS context from the primary closed candles; 15m for bias.
+        # 5m EMA/BOS context from the primary closed candles; 15m setup and 1h
+        # regime for the bidirectional mtf_regime_momentum_15m brain.
         bias_5m = strategy_service.evaluate_timeframe_bias(primary_df)
         bias_15m = strategy_service.evaluate_timeframe_bias(confirm_df)
+        bias_1h = strategy_service.evaluate_timeframe_bias(regime_df)
+        indicators_15m = (
+            market_service.calculate_indicators(
+                confirm_df,
+                atr_period=settings.atr_period,
+                lookback=settings.breakout_lookback,
+            )
+            if not confirm_df.empty
+            else {}
+        )
+        indicators_1h = (
+            market_service.calculate_indicators(
+                regime_df,
+                atr_period=settings.atr_period,
+                lookback=settings.breakout_lookback,
+            )
+            if not regime_df.empty
+            else {}
+        )
+        vwap_15m = strategy_service.calculate_vwap(confirm_df)
+        vwap_1h = strategy_service.calculate_vwap(regime_df)
+        close_15m = float(confirm_df["close"].iloc[-1]) if not confirm_df.empty else 0.0
+        close_1h = float(regime_df["close"].iloc[-1]) if not regime_df.empty else 0.0
+        close_ts_15m = (
+            int(confirm_df.index[-1].timestamp() * 1000) + 900_000
+            if not confirm_df.empty
+            else 0
+        )
+        volume_avg_15m = float(indicators_15m.get("volume_avg_20", 0.0) or 0.0)
+        volume_ratio_15m = (
+            float(confirm_df["volume"].iloc[-1]) / volume_avg_15m
+            if volume_avg_15m > 0 and not confirm_df.empty
+            else 0.0
+        )
+        volume_avg_1h = float(indicators_1h.get("volume_avg_20", 0.0) or 0.0)
+        volume_ratio_1h = (
+            float(regime_df["volume"].iloc[-1]) / volume_avg_1h
+            if volume_avg_1h > 0 and not regime_df.empty
+            else 0.0
+        )
+        # A break that has not yet rotated the EMA pair is a CHOCH candidate.
+        choch_15m = (
+            str(bias_15m.get("bos", "none"))
+            if str(bias_15m.get("trend", "neutral")) == "neutral"
+            and str(bias_15m.get("bos", "none")) != "none"
+            else "none"
+        )
 
         # Build MarketData object. Indicators/breakout structure use the
         # just-closed 5m candle above, but current_price stays live (the forming
@@ -155,12 +217,30 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
             closed_candle_close=float(closed_close),
             bias_5m_trend=str(bias_5m.get("trend", "neutral")),
             bias_15m_trend=str(bias_15m.get("trend", "neutral")),
+            bias_1h_trend=str(bias_1h.get("trend", "neutral")),
             bias_5m_bos=str(bias_5m.get("bos", "none")),
             bias_15m_bos=str(bias_15m.get("bos", "none")),
+            bias_1h_bos=str(bias_1h.get("bos", "none")),
+            bias_15m_choch=choch_15m,
             bias_5m_swing_high=float(bias_5m.get("swing_high", 0.0) or 0.0),
             bias_5m_swing_low=float(bias_5m.get("swing_low", 0.0) or 0.0),
             bias_15m_swing_high=float(bias_15m.get("swing_high", 0.0) or 0.0),
             bias_15m_swing_low=float(bias_15m.get("swing_low", 0.0) or 0.0),
+            bias_1h_swing_high=float(bias_1h.get("swing_high", 0.0) or 0.0),
+            bias_1h_swing_low=float(bias_1h.get("swing_low", 0.0) or 0.0),
+            closed_candle_close_15m=close_15m,
+            closed_candle_close_ts_15m=close_ts_15m,
+            ema_20_15m=float(indicators_15m.get("ema_20", 0.0) or 0.0),
+            ema_50_15m=float(indicators_15m.get("ema_50", 0.0) or 0.0),
+            vwap_15m=vwap_15m,
+            adx_15m=float(indicators_15m.get("adx", 0.0) or 0.0),
+            volume_ratio_15m=volume_ratio_15m,
+            closed_candle_close_1h=close_1h,
+            ema_20_1h=float(indicators_1h.get("ema_20", 0.0) or 0.0),
+            ema_50_1h=float(indicators_1h.get("ema_50", 0.0) or 0.0),
+            vwap_1h=vwap_1h,
+            adx_1h=float(indicators_1h.get("adx", 0.0) or 0.0),
+            volume_ratio_1h=volume_ratio_1h,
             **indicators,
         )
         
@@ -214,55 +294,21 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             breakout_signals[symbol] = None
             continue
         
-        # --- Step 1: Donchian channel breakout (existing logic) ---
+        # --- Step 1: bidirectional 15m regime + 1h alignment momentum ---
         diagnostics: dict[str, Any] = {}
-        signal = strategy_service.detect_breakout(market_data, diagnostics=diagnostics)
+        signal = strategy_service.detect_mtf_regime_momentum(
+            market_data,
+            diagnostics=diagnostics,
+            min_adx=float(getattr(settings, "min_adx_15m", 22.0)),
+            min_volume_ratio=float(getattr(settings, "min_regime_volume_ratio", 1.6)),
+        )
+        # Legacy Donchian/MACD paths are intentionally disabled unless an
+        # operator explicitly rolls back the strategy name in .env.
+        if not signal and str(getattr(settings, "strategy_name", "")).strip() == "breakout_langgraph_5m":
+            signal = strategy_service.detect_breakout(market_data, diagnostics=diagnostics)
+            if not signal and getattr(settings, "enable_short_continuation", False):
+                signal = strategy_service.detect_short_continuation(market_data, diagnostics=diagnostics)
 
-        # --- Step 1b: Bearish 5m trend-continuation / pullback SHORT. This
-        # bypasses the strict fresh-Donchian requirement while still requiring
-        # a closed bearish candle in a confirmed 5m/15m downtrend. ---
-        if not signal and getattr(settings, "enable_short_continuation", True):
-            short_diags: dict[str, Any] = {}
-            signal = strategy_service.detect_short_continuation(
-                market_data,
-                diagnostics=short_diags,
-                min_volume_ratio=float(
-                    getattr(settings, "short_continuation_min_volume_ratio", 0.75)
-                ),
-                min_rsi=float(getattr(settings, "short_continuation_min_rsi", 20.0)),
-                max_chase_atr_mult=float(
-                    getattr(settings, "short_max_entry_chase_atr_mult", 0.60)
-                ),
-            )
-            if signal:
-                diagnostics = short_diags
-
-        # --- Step 2: Optional MACD fallback (off by default). Any fallback
-        # signal still has to carry the same closed-5m candle metadata and pass
-        # the downstream 30s impulse gate. ---
-        if not signal and getattr(settings, "enable_macd_fallback", False):
-            macd_diags: dict[str, Any] = {}
-            macd_signal = strategy_service.detect_macd_breakout(market_data, diagnostics=macd_diags)
-            if macd_signal:
-                candle = strategy_service._last_closed_candle(market_data)
-                strategy_service._apply_candle_metadata(
-                    macd_signal, candle, macd_signal.direction
-                )
-                if macd_signal.breakout_candle_close_ts <= 0:
-                    macd_signal = None
-                    gate_logger.bind(symbol=symbol, reason="missing_5m_close_ts").info(
-                        "entry skip | {sym} reason=missing_5m_close_ts source=macd",
-                        sym=symbol,
-                    )
-            if macd_signal:
-                gate_logger.bind(symbol=symbol, reason="macd_fallback").info(
-                    "macd fallback | {sym} reason={reason} macd={macd:.3f} signal={signal:.3f} hist={hist:.3f}",
-                    sym=symbol, reason=macd_diags.get("reason", "none"),
-                    macd=macd_diags.get("macd", 0.0),
-                    signal=macd_diags.get("signal", 0.0),
-                    hist=macd_diags.get("hist", 0.0),
-                )
-                signal = macd_signal
         if not signal:
             # Combine reasons for transparent logging
             skip_reason = diagnostics.get("reason", "no_breakout")
@@ -274,6 +320,30 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
         else:
             status_direction = signal.direction
         
+        # Same-side SL circuit breaker: after two SL hits in the same
+        # direction inside 2h, block that direction for 2h and require fresh
+        # 15m BOS/CHOCH before the opposite direction is allowed.
+        if signal and bool(getattr(settings, "circuit_breaker_enabled", True)):
+            try:
+                from services.regime_circuit_breaker import get_regime_circuit_breaker
+
+                breaker = get_regime_circuit_breaker(settings)
+                allowed, cb_reason = breaker.check(
+                    signal.direction,
+                    bos_15m=market_data.bias_15m_bos,
+                    choch_15m=getattr(market_data, "bias_15m_choch", "none"),
+                )
+                if not allowed:
+                    status_reason = cb_reason
+                    gate_logger.bind(symbol=symbol, reason=cb_reason).warning(
+                        "entry skip | {sym} reason={reason} circuit_breaker",
+                        sym=symbol,
+                        reason=cb_reason,
+                    )
+                    signal = None
+            except Exception as cb_err:
+                logger.debug(f"Circuit breaker check skipped for {symbol}: {cb_err}")
+
         # Session/funding guard runs before any LLM call or execution.
         if signal and not session_ok:
             status_reason = session_reason
@@ -329,17 +399,17 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             # Confirm on higher timeframe
             signal = strategy_service.confirm_breakout(signal, market_data)
 
-            # Deterministic ROI brackets: exact 15% ROI SL, 10% ROI TP1 and
-            # 15% ROI TP2 at 5x isolated leverage (3.00% / 2.00% / 3.00% price).
+            # Deterministic ROI brackets: 6.5% ROI SL, 10% ROI TP1 and
+            # 16% ROI TP2 at 5x isolated leverage (1.30% / 2.00% / 3.20% price).
             if getattr(settings, "use_roi_sl_tp", True):
                 try:
                     levels = compute_roi_levels(
                         signal.entry_price,
                         signal.direction,
                         getattr(settings, "target_leverage", settings.default_leverage),
-                        sl_roi_pct=getattr(settings, "sl_roi_pct", 0.15),
+                        sl_roi_pct=getattr(settings, "sl_roi_pct", 0.065),
                         tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
-                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
+                        tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.16),
                     )
                     signal.stop_loss = levels.sl
                     signal.take_profit = levels.tp1
@@ -514,35 +584,35 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
         # Build prompt for AI gatekeeper
         structure = strategy.evaluate_market_structure(market_data)
         
-        prompt = f"""You are a fast 5-minute perpetual breakout gatekeeper. Approve valid high-momentum pump/dump setups aligned with 5m/15m structure; do NOT require multi-hour trend confirmation.
+        prompt = f"""You are a disciplined 15-minute perpetual regime-momentum gatekeeper. The strategy is mtf_regime_momentum_15m: BIDIRECTIONAL, regime-aligned, never counter-trend.
 
 SYMBOL: {symbol}
 DIRECTION: {signal.direction.upper()}
-SETUP: {getattr(signal, "setup_type", "breakout")}
+SETUP: {getattr(signal, "setup_type", "mtf_regime_momentum")}
 ENTRY: {signal.entry_price:.6f}
-BREAKOUT LEVEL: {signal.breakout_price:.6f}
+BOS/CHOCH LEVEL: {signal.breakout_price:.6f}
 BREAKOUT STRENGTH: {signal.breakout_strength:.2f} ATR
-VOLUME RATIO: {signal.volume_ratio:.2f}x avg
+VOLUME RATIO (15m): {signal.volume_ratio:.2f}x avg (require >= 1.60x)
 ATR: {signal.atr:.6f} ({signal.atr_pct:.2f}%)
 STOP LOSS: {signal.stop_loss:.6f}
 TAKE PROFIT: {signal.take_profit:.6f}
-RISK:REWARD: {signal.risk_reward:.2f}
+RISK:REWARD: {signal.risk_reward:.2f} (require >= 1.60)
 
-MARKET STRUCTURE:
-- Trend: {structure['trend']} (ADX: {market_data.adx:.1f})
-- Momentum: {structure['momentum']} (RSI: {market_data.rsi:.1f})
-- Price vs EMA20: {structure['price_vs_ema20_pct']:.2f}%
-- Price vs EMA50: {structure['price_vs_ema50_pct']:.2f}%
+REGIME (must agree on BOTH 15m and 1h):
+- 15m trend: {market_data.bias_15m_trend} | close={market_data.closed_candle_close_15m:.6g} EMA20={market_data.ema_20_15m:.6g} EMA50={market_data.ema_50_15m:.6g} VWAP={market_data.vwap_15m:.6g} ADX={market_data.adx_15m:.1f}
+- 1h trend: {market_data.bias_1h_trend} | close={market_data.closed_candle_close_1h:.6g} EMA20={market_data.ema_20_1h:.6g} EMA50={market_data.ema_50_1h:.6g} VWAP={market_data.vwap_1h:.6g} ADX={market_data.adx_1h:.1f}
 - 5m bias: {market_data.bias_5m_trend} (BOS: {market_data.bias_5m_bos})
-- 15m bias: {market_data.bias_15m_trend} (BOS: {market_data.bias_15m_bos})
+- 15m BOS: {market_data.bias_15m_bos} | 15m CHOCH: {market_data.bias_15m_choch} | 1h BOS: {market_data.bias_1h_bos}
+- ADX(14) 15m: {market_data.adx_15m:.1f} (require >= 22)
 
-TASK: Decide if this is a tradeable 5m momentum impulse RIGHT NOW. Approve when:
-1. For breakout setups, the volume spike is real (>= 1.35x avg) and the 5m closed candle broke cleanly. For short_continuation, a closed bearish 5m candle below EMA20/VWAP inside a bearish 5m/15m trend is sufficient (volume >= 0.75x avg).
-2. 5m and 15m EMA/BOS bias agree with the direction (already pre-filtered).
-3. Liquidity/spread is acceptable; avoid illiquid wick traps.
-4. There is immediate follow-through potential for TP1 10% ROI (~2.0% at 5x) and TP2 15% ROI (~3.0% at 5x).
-Reject only for a clear fakeout/liquidity trap or severe RSI exhaustion (>80 long / <20 short).
-Default to approve on aligned high-momentum or bearish trend-continuation breakouts; do not demand a longer-timeframe trend or a fresh Donchian break for short_continuation.
+HARD REJECTION RULES:
+1. For LONG, 15m AND 1h must both satisfy close > EMA20 > EMA50 and close > VWAP. For SHORT, the exact mirror (close < EMA20 < EMA50 and close < VWAP).
+2. Reject ANY counter-trend entry, including a SHORT while either 15m or 1h is bullish.
+3. Reject if R:R < 1.60.
+4. Reject if 15m ADX < 22, volume < 1.60x, or no fresh 15m BOS/CHOCH in the trade direction.
+5. Reject obvious exhaustion (RSI > 80 long / < 20 short) or illiquid wick traps.
+
+Approve only a clean bidirectional regime continuation with immediate TP1 10% ROI / TP2 16% ROI room.
 
 RESPOND WITH EXACT JSON (no markdown, no prose):
 {{"action": "APPROVE" | "REJECT", "confidence": 0.0-1.0, "reasoning": "brief", "risk_factors": ["factor1", "factor2"]}}"""
@@ -556,7 +626,7 @@ RESPOND WITH EXACT JSON (no markdown, no prose):
                 risk_factors=[risk_factor],
                 market_context=(
                     f"trend={structure['trend']}, momentum={structure['momentum']}, "
-                    f"ADX={market_data.adx:.1f}"
+                    f"ADX={market_data.adx:.1f}, 1h={market_data.bias_1h_trend}"
                 ),
             )
 
@@ -884,16 +954,16 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             continue
 
         # Deterministic ROI guard: normalize/replace any ATR or payload-derived
-        # SL/TP with the exact 8% / 8% / 12% ROI levels before sizing/order.
+        # SL/TP with the exact 6.5% / 10% / 16% ROI levels before sizing/order.
         if getattr(settings, "use_roi_sl_tp", True):
             try:
                 roi_levels = compute_roi_levels(
                     signal.entry_price,
                     signal.direction,
                     getattr(settings, "target_leverage", settings.default_leverage),
-                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.15),
+                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.065),
                     tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.16),
                 )
                 changed = (
                     abs(float(signal.stop_loss) - roi_levels.sl) > 1e-9
@@ -921,9 +991,9 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     signal.stop_loss,
                     signal.take_profit_1,
                     signal.take_profit_2,
-                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.15),
+                    sl_roi_pct=getattr(settings, "sl_roi_pct", 0.065),
                     tp1_roi_pct=getattr(settings, "tp1_roi_pct", 0.10),
-                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.15),
+                    tp2_roi_pct=getattr(settings, "tp2_roi_pct", 0.16),
                 )
                 if not valid_roi:
                     raise ValueError(roi_reason)
@@ -935,6 +1005,11 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                     logger.info(
                         f"ROI SL/TP normalized {symbol}: SL={roi_levels.sl:.8g} "
                         f"TP1={roi_levels.tp1:.8g} TP2={roi_levels.tp2:.8g}"
+                    )
+                if float(signal.risk_reward) < float(getattr(settings, "min_risk_reward", 1.6)):
+                    raise ValueError(
+                        f"risk_reward={signal.risk_reward:.2f} below minimum "
+                        f"{float(getattr(settings, 'min_risk_reward', 1.6)):.2f}"
                     )
             except Exception as roi_exc:
                 gate_logger.bind(symbol=symbol, reason="invalid_roi_sl_tp").warning(
@@ -1203,7 +1278,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         try:
             target_lev_cap = max(1, int(getattr(settings, "target_leverage", 5)))
             max_notional = float(getattr(settings, "max_position_notional_usd", 250.0) or 0.0)
-            max_margin_cap = float(getattr(settings, "max_position_margin_usdt", 50.0) or 0.0)
+            max_margin_cap = float(getattr(settings, "max_position_margin_usdt", 7.0) or 0.0)
             if max_margin_cap > 0:
                 margin_notional = max_margin_cap * target_lev_cap
                 max_notional = (
@@ -1223,10 +1298,10 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         except Exception as cap_err:
             logger.warning(f"Notional cap warning for {symbol}: {cap_err}")
 
-        # Minimum meaningful position floor: 15 USDT margin at 5x => 75 USDT notional.
+        # Minimum meaningful position floor: 5 USDT margin at 5x => 25 USDT notional.
         try:
             target_lev = max(1, int(getattr(settings, "target_leverage", 5)))
-            min_margin = float(getattr(settings, "min_position_margin_usdt", 15.0) or 0.0)
+            min_margin = float(getattr(settings, "min_position_margin_usdt", 5.0) or 0.0)
             min_notional = max(
                 float(getattr(settings, "min_position_notional_usd", 75.0) or 0.0),
                 min_margin * target_lev,

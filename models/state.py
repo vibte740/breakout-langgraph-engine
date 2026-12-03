@@ -41,15 +41,35 @@ class MarketData(BaseModel):
     macd_hist_prev: float = 0.0
     swing_high_5m: float = 0.0
     swing_low_5m: float = 0.0
-    # Hybrid-timeframe context: 5m/15m bias, BOS/CHOCH and 15m swing levels.
+    # Hybrid-timeframe context: 5m/15m/1h bias, BOS/CHOCH and swing levels.
     bias_5m_trend: str = "neutral"
     bias_15m_trend: str = "neutral"
+    bias_1h_trend: str = "neutral"
     bias_5m_bos: str = "none"
     bias_15m_bos: str = "none"
+    bias_1h_bos: str = "none"
+    bias_15m_choch: str = "none"
     bias_5m_swing_high: float = 0.0
     bias_5m_swing_low: float = 0.0
     bias_15m_swing_high: float = 0.0
     bias_15m_swing_low: float = 0.0
+    bias_1h_swing_high: float = 0.0
+    bias_1h_swing_low: float = 0.0
+    # Closed 15m execution/regime structure used by mtf_regime_momentum_15m.
+    closed_candle_close_15m: float = 0.0
+    closed_candle_close_ts_15m: int = 0
+    ema_20_15m: float = 0.0
+    ema_50_15m: float = 0.0
+    vwap_15m: float = 0.0
+    adx_15m: float = 0.0
+    volume_ratio_15m: float = 0.0
+    # Closed 1h regime structure.
+    closed_candle_close_1h: float = 0.0
+    ema_20_1h: float = 0.0
+    ema_50_1h: float = 0.0
+    vwap_1h: float = 0.0
+    adx_1h: float = 0.0
+    volume_ratio_1h: float = 0.0
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
 
@@ -93,6 +113,7 @@ class BreakoutSignal(BaseModel):
     breakout_candle_close_ts: int = 0  # epoch milliseconds of the 5m bar close
     bias_5m_trend: str = "neutral"
     bias_15m_trend: str = "neutral"
+    bias_1h_trend: str = "neutral"
     market_cap_usd: float = 0.0
     spread_pct: float = 0.0
     timestamp: datetime = Field(default_factory=datetime.utcnow)
@@ -202,16 +223,18 @@ class TradeDecision(BaseModel):
             "leverage": self.leverage,
             "margin_mode": self.margin_mode,
             "risk_reward": self.risk_reward,
-            "strategy": "breakout_langgraph_5m",
+            "strategy": "mtf_regime_momentum_15m",
             "setup_type": getattr(self.signal, "setup_type", "breakout"),
             "origin": "lg",
             "mode": "LIVE",
             "size_mode": "balance_pct",
             "balance_pct": 0.25,
-            "timeframe": "5m",
-            "trigger_timeframe": "5m",
+            "timeframe": "15m",
+            "trigger_timeframe": "15m",
+            "regime_timeframe": "1h",
             "bias_5m": self.signal.bias_5m_trend,
             "bias_15m": self.signal.bias_15m_trend,
+            "bias_1h": self.signal.bias_1h_trend,
             "market_cap_usd": self.signal.market_cap_usd,
             "spread_pct": self.signal.spread_pct,
             "breakout_level": self.signal.breakout_price,
@@ -271,8 +294,9 @@ class TradeDecision(BaseModel):
             "ccxt_symbol": self.symbol,
             "thread_id": self.thread_id,
             "session_id": self.thread_id,
-            "strategy": "breakout_langgraph_5m",
-            "timeframe": "5m",
+            "strategy": "mtf_regime_momentum_15m",
+            "timeframe": "15m",
+            "regime_timeframe": "1h",
             "origin": "lg",
             "side": "LONG" if self.direction == "long" else "SHORT",
             "leverage": self.leverage,

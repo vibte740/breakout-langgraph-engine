@@ -1,4 +1,10 @@
-"""LangGraph workflow builder for breakout trading engine."""
+"""LangGraph workflow builder for the `mtf_regime_momentum_15m` engine.
+
+The graph shape stays explicit and auditable: fetch 5m/15m/1h market data,
+evaluate the bidirectional 15m+1h regime detector, gate with DeepSeek, then
+execute through the receiver. The strategy name and risk profile are defined
+in ``config/settings.py`` and documented in ``docs/STRATEGY_EVOLUTION.md``.
+"""
 import asyncio
 import logging
 import os
@@ -88,7 +94,7 @@ def _route_after_execute(state: CoinMonitorState) -> Literal["continue", "end"]:
 
 
 def create_breakout_workflow() -> StateGraph:
-    """Build the LangGraph StateGraph for breakout trading (single cycle)."""
+    """Build the LangGraph StateGraph for mtf regime-momentum trading."""
     
     workflow = StateGraph(CoinMonitorState)
     

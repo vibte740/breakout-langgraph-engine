@@ -1,9 +1,17 @@
-"""Deterministic 5m-calibrated breakout strategy, multi-tier SL/TP calculator, and 5m reversal detector."""
+"""Deterministic mtf_regime_momentum_15m strategy and legacy breakout helpers.
+
+The active detector is :meth:`StrategyService.detect_mtf_regime_momentum`:
+15m BOS/CHOCH momentum confirmed by 15m+1h EMA/VWAP regime polarity, ADX(14)
+and a 1.60x volume spike. Legacy Donchian/CM_MacD helpers remain for explicit
+rollback and existing position-controller tests, but are not used by the live
+workflow under the default strategy name.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
 import logging
+import time
 from typing import Any, Literal
 
 import pandas as pd
@@ -478,6 +486,186 @@ class StrategyService:
                 if tp_distance > 0 and support_distance < 0.50 * tp_distance:
                     return False, "opposing_15m_support_before_tp1"
         return True, "clear_path"
+
+    @staticmethod
+    def calculate_vwap(df: pd.DataFrame) -> float:
+        """Volume-weighted average price of the closed-candle window."""
+        if df is None or df.empty:
+            return 0.0
+        try:
+            typical = (
+                df["high"].astype(float)
+                + df["low"].astype(float)
+                + df["close"].astype(float)
+            ) / 3.0
+            volume = df["volume"].astype(float)
+            total = float(volume.sum())
+            if total <= 0:
+                return 0.0
+            return float((typical * volume).sum() / total)
+        except Exception:
+            return 0.0
+
+    def detect_mtf_regime_momentum(
+        self,
+        market_data: MarketData,
+        diagnostics: dict[str, Any] | None = None,
+        *,
+        min_adx: float = 22.0,
+        min_volume_ratio: float = 1.6,
+        require_15m_bos: bool = True,
+    ) -> BreakoutSignal | None:
+        """Bidirectional 15m regime + momentum entry confirmed by 1h structure.
+
+        LONG is allowed only when 15m **and** 1h close > EMA20 > EMA50 and
+        close > VWAP. SHORT is the exact mirror. ADX(14) and the volume spike
+        are hard gates, and a fresh 15m BOS/CHOCH is required in the trade
+        direction. This replaces the old one-sided bearish continuation brain.
+        """
+        diag = diagnostics if diagnostics is not None else {}
+
+        def _mark(reason: str, **extra: Any) -> None:
+            diag["reason"] = reason
+            diag["strategy"] = "mtf_regime_momentum_15m"
+            diag.update(extra)
+
+        if market_data is None:
+            _mark("no_market_data")
+            return None
+
+        close15 = float(
+            market_data.closed_candle_close_15m or market_data.current_price or 0.0
+        )
+        close1h = float(market_data.closed_candle_close_1h or 0.0)
+        ema20_15 = float(market_data.ema_20_15m or 0.0)
+        ema50_15 = float(market_data.ema_50_15m or 0.0)
+        ema20_1h = float(market_data.ema_20_1h or 0.0)
+        ema50_1h = float(market_data.ema_50_1h or 0.0)
+        vwap15 = float(market_data.vwap_15m or 0.0)
+        vwap1h = float(market_data.vwap_1h or 0.0)
+        adx15 = float(market_data.adx_15m or market_data.adx or 0.0)
+        vol_ratio = float(
+            market_data.volume_ratio_15m or market_data.volume_ratio or 0.0
+        )
+        if min(close15, close1h, ema20_15, ema50_15, ema20_1h, ema50_1h, vwap15, vwap1h) <= 0:
+            _mark(
+                "mtf_regime_data_missing",
+                close_15m=close15,
+                close_1h=close1h,
+                adx_15m=adx15,
+            )
+            return None
+
+        _mark(
+            "mtf_regime_evaluated",
+            close_15m=close15,
+            close_1h=close1h,
+            adx_15m=adx15,
+            volume_ratio_15m=vol_ratio,
+            bias_15m=market_data.bias_15m_trend,
+            bias_1h=market_data.bias_1h_trend,
+        )
+
+        if adx15 < float(min_adx):
+            _mark("regime_adx_below_22", adx_15m=adx15)
+            return None
+        if vol_ratio < float(min_volume_ratio):
+            _mark("regime_volume_below_1_6x", volume_ratio_15m=vol_ratio)
+            return None
+
+        long_aligned = (
+            market_data.bias_15m_trend == "bullish"
+            and market_data.bias_1h_trend == "bullish"
+            and close15 > ema20_15 > ema50_15
+            and close1h > ema20_1h > ema50_1h
+            and close15 > vwap15
+            and close1h > vwap1h
+        )
+        short_aligned = (
+            market_data.bias_15m_trend == "bearish"
+            and market_data.bias_1h_trend == "bearish"
+            and close15 < ema20_15 < ema50_15
+            and close1h < ema20_1h < ema50_1h
+            and close15 < vwap15
+            and close1h < vwap1h
+        )
+        if not long_aligned and not short_aligned:
+            _mark(
+                "regime_not_aligned_both_timeframes",
+                bias_15m=market_data.bias_15m_trend,
+                bias_1h=market_data.bias_1h_trend,
+                close_above_vwap_15m=close15 > vwap15,
+                close_above_vwap_1h=close1h > vwap1h,
+            )
+            return None
+
+        direction = "long" if long_aligned else "short"
+        swing_high = float(market_data.bias_15m_swing_high or 0.0)
+        swing_low = float(market_data.bias_15m_swing_low or 0.0)
+        bos15 = str(market_data.bias_15m_bos or "none").lower()
+        if direction == "long":
+            momentum_confirmed = bos15 == "bullish" or (
+                swing_high > 0 and close15 > swing_high
+            )
+            breakout_price = swing_high if swing_high > 0 else close15
+        else:
+            momentum_confirmed = bos15 == "bearish" or (
+                swing_low > 0 and close15 < swing_low
+            )
+            breakout_price = swing_low if swing_low > 0 else close15
+        if require_15m_bos and not momentum_confirmed:
+            _mark(
+                "no_15m_bos_choch_confirmation",
+                direction=direction,
+                bos_15m=bos15,
+            )
+            return None
+
+        entry = float(market_data.current_price or close15)
+        if entry <= 0:
+            _mark("invalid_entry_price")
+            return None
+        atr = float(market_data.atr or 0.0)
+        if atr <= 0:
+            atr = max(entry * 0.001, 1e-9)
+        strength = (
+            (entry - breakout_price) / atr
+            if direction == "long"
+            else (breakout_price - entry) / atr
+        )
+        signal = BreakoutSignal(
+            symbol=market_data.symbol,
+            direction=direction,
+            entry_price=entry,
+            breakout_price=breakout_price,
+            breakout_strength=float(strength),
+            volume_ratio=vol_ratio,
+            atr=atr,
+            atr_pct=float(market_data.atr_pct or 0.0),
+            stop_loss=0.0,
+            take_profit=0.0,
+            risk_reward=2.0,
+            donchian_high=swing_high,
+            donchian_low=swing_low,
+            setup_type="mtf_regime_momentum",
+            bias_5m_trend=market_data.bias_5m_trend,
+            bias_15m_trend=market_data.bias_15m_trend,
+            bias_1h_trend=market_data.bias_1h_trend,
+        )
+        close_ts = int(market_data.closed_candle_close_ts_15m or 0)
+        signal.breakout_candle_close = close15
+        signal.breakout_candle_open = close15
+        signal.breakout_candle_high = close15
+        signal.breakout_candle_low = close15
+        signal.breakout_candle_close_ts = close_ts
+        signal.breakout_detected_at = time.time()
+        _mark(
+            "mtf_regime_momentum_signal",
+            direction=direction,
+            bos_15m=bos15,
+            breakout_price=breakout_price,
+        )
+        return signal
 
     def detect_breakout(
         self,
@@ -970,10 +1158,19 @@ class StrategyService:
     def confirm_breakout(self, signal: BreakoutSignal, market_data: MarketData) -> BreakoutSignal:
         """Confirm breakout on confirmation timeframe (15m) structure & price hold."""
         current_price = market_data.current_price
-        if getattr(signal, "setup_type", "breakout") == "short_continuation":
+        setup_type = getattr(signal, "setup_type", "breakout")
+        if setup_type == "short_continuation":
             # A pullback SHORT is valid while live price has not bounced more
             # than 0.60 ATR above the just-closed bearish trigger candle.
             confirmed = current_price < signal.breakout_price + 0.60 * float(signal.atr or 0.0)
+        elif setup_type == "mtf_regime_momentum":
+            # Trend-continuation entry: live price must still be on the
+            # breakout side of the 15m BOS level, without a full invalidation.
+            buffer = 0.60 * float(signal.atr or 0.0)
+            if signal.direction == "long":
+                confirmed = current_price > signal.breakout_price - buffer
+            else:
+                confirmed = current_price < signal.breakout_price + buffer
         elif signal.direction == "long":
             confirmed = current_price > signal.breakout_price
         else:

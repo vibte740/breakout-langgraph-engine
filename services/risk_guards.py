@@ -2,7 +2,7 @@
 
 All live routes are constrained to:
   * 5x isolated leverage (hard ceiling),
-  * minimum $5 initial margin ($25 notional at 5x), dynamically sized at 28% balance,
+  * uniform $5-$7 initial margin ($25-$35 notional at 5x), dynamically sized,
   * >$500M market cap / >= $50M 24h quote volume / <= 0.10% spread,
   * no new entries during the 19:00-23:30 UTC late-NY chop window,
   * no new entries within +/-5 minutes of the 00:00 / 08:00 / 16:00 UTC funding stamps.
@@ -31,9 +31,9 @@ MIN_MARKET_CAP_USD = 500_000_000.0
 MIN_24H_VOLUME_USD = 50_000_000.0
 MAX_SPREAD_PCT = 0.001
 MIN_MARGIN_USDT = 5.0
-MAX_MARGIN_USDT = 15.0
+MAX_MARGIN_USDT = 7.0
 MIN_NOTIONAL_USDT = 25.0
-MAX_NOTIONAL_USDT = 75.0
+MAX_NOTIONAL_USDT = 35.0
 MANUAL_CLOSE_MIN_NET_PNL = 0.80
 
 DEFAULT_BLOCKED_HOURS_UTC = "19:00-23:30"
@@ -110,7 +110,7 @@ def clamp_trade_margin(
     min_margin_usdt: float = MIN_MARGIN_USDT,
     max_margin_usdt: float = MAX_MARGIN_USDT,
 ) -> float:
-    """Clamp initial margin into the uniform ``$10-$15`` envelope."""
+    """Clamp initial margin into the uniform ``$5-$7`` envelope."""
     floor = max(0.0, float(min_margin_usdt))
     ceiling = max(floor, float(max_margin_usdt))
     return max(floor, min(ceiling, float(margin_usdt)))
@@ -122,7 +122,7 @@ def clamp_trade_notional(
     min_notional_usdt: float = MIN_NOTIONAL_USDT,
     max_notional_usdt: float = MAX_NOTIONAL_USDT,
 ) -> float:
-    """Clamp notional into the uniform ``$50-$75`` envelope."""
+    """Clamp notional into the uniform ``$25-$35`` envelope."""
     floor = max(0.0, float(min_notional_usdt))
     ceiling = max(floor, float(max_notional_usdt))
     return max(floor, min(ceiling, float(notional_usdt)))

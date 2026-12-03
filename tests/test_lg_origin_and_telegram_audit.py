@@ -57,7 +57,7 @@ async def test_webhook_service_injects_lg_origin_and_secret():
     assert captured["size_mode"] == "balance_pct"
     assert captured["balance_pct"] == pytest.approx(0.28)
     assert captured["leverage"] == 5
-    assert captured["margin_usdt"] == pytest.approx(15.0)
+    assert captured["margin_usdt"] == pytest.approx(7.0)
     assert captured["margin_mode"] == "isolated"
 
 

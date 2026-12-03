@@ -11,20 +11,28 @@ Responsibilities
 ----------------
 1. **Zero orphaned positions** - any live position with a missing/zero SL or
    missing TP legs is immediately protected with native reduce-only orders
-   (8% ROI SL, 12%/14% ROI TP1/TP2).
-2. **Anti stop-hunt** - when price is being wicked toward the 8% ROI SL by a
+   (6.5% ROI SL, 10%/16% ROI TP1/TP2).
+2. **Anti stop-hunt** - when price is being wicked toward the 6.5% ROI SL by a
    low-conviction liquidity sweep while the 15m HTF trend still agrees with
-   the position, widen the exchange-side SL to 10% ROI (hard cap 12% ROI)
-   before the hunt triggers.  Restore the tighter 8% SL once price recovers.
+   the position, widen the exchange-side SL to 7.5% ROI (hard cap 7.5% ROI)
+   before the hunt triggers.  Restore the tighter 6.5% SL once price recovers.
 3. **Regime-flip defence** - a confirmed 5m/15m BOS against the position
    tightens the SL to breakeven + fee buffer when in profit, or exits cleanly
    when the bounce fails.
 4. **Profit trailing lock** - at >= +8% ROI the SL is ratcheted into profit
    (+3% to +5% ROI lock) so a winner can never round-trip into a loss.
-5. **AI escalation** - inside the danger zone (ROI <= -5.5%) or on a regime
-   shift, a fast ``deepseek-chat`` sub-agent is asked to confirm
-   ``WIDEN_SL_TO_10_ROI`` vs ``HOLD_SL`` vs ``EXIT_ON_BOUNCE``.  A deterministic
-   rule-based fallback is used whenever the LLM times out or returns junk.
+5. **LangGraph AI escalation** - the decision brain is a dedicated
+   ``StateGraph`` (:mod:`graph.guardian_graph`) with four explicit nodes:
+   inspect -> deterministic risk/regime router -> DeepSeek brain -> execute &
+   notify.  Inside the danger zone (ROI <= -5.5%) or on a regime shift, the
+   ``langgraph_ai_brain_node`` asks the official ``deepseek-chat`` API for
+   ``WIDEN_SL_TO_10_ROI`` / ``RESTORE_SL_TO_8_ROI`` / ``TIGHTEN_TO_BREAKEVEN``
+   / ``EXIT_ON_BOUNCE`` / ``HOLD_SL``.  A deterministic rule-based fallback is
+   used whenever the LLM times out or returns junk, so the graph never stalls.
+
+Every executed action (SL attach/widen/restore/tighten/ratchet or reduce-only
+exit) is immediately reported to Telegram and written to
+``logs/live_guardian_state.json`` by the graph's ``execute_and_notify_node``.
 
 The loop is wrapped in ``try/except Exception`` so a broker/network/LLM error
 can never kill the guardian.
@@ -57,14 +65,14 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 GUARDIAN_TICK_SECONDS = 3.0
-INITIAL_SL_ROI = 0.08          # 8% ROI = 1.60% price at 5x
-TP1_ROI = 0.12                 # 12% ROI = 2.40% price at 5x
-TP2_ROI = 0.14                 # 14% ROI = 2.80% price at 5x
+INITIAL_SL_ROI = 0.065         # 6.5% ROI = 1.30% price at 5x
+TP1_ROI = 0.10                 # 10% ROI = 2.00% price at 5x
+TP2_ROI = 0.16                 # 16% ROI = 3.20% price at 5x
 ANTI_HUNT_TRIGGER_ROI = -6.0   # enter stop-hunt defence zone
-ANTI_HUNT_TARGET_ROI = -10.0   # widen from 8% -> 10% ROI
-ANTI_HUNT_SECOND_TARGET_ROI = -12.0
-MAX_DYNAMIC_SL_ROI = 0.12      # HARD CAP: never widen past 12% ROI
-RESTORE_SL_ROI = -8.0          # restore tighter SL once recovered
+ANTI_HUNT_TARGET_ROI = -7.5    # widen from 6.5% -> 7.5% ROI
+ANTI_HUNT_SECOND_TARGET_ROI = -7.5
+MAX_DYNAMIC_SL_ROI = 0.075     # HARD CAP: never widen past 7.5% ROI
+RESTORE_SL_ROI = -6.5          # restore tighter SL once recovered
 RESTORE_TRIGGER_ROI = -4.0
 PROFIT_LOCK_TRIGGER_ROI = 8.0
 PROFIT_LOCK_ROI = 3.0
@@ -150,7 +158,7 @@ def safe_sl_price(
 
     The stop is always placed on the adverse side of the current mark
     (above mark for SHORT, below mark for LONG), and an adverse target is
-    clamped to the 12% ROI hard cap.
+    clamped to the 7.5% ROI hard cap.
     """
     target = float(target_roi_pct)
     if target < 0:
@@ -539,7 +547,7 @@ class PositionGuardianState:
     last_action: str = "HOLD"
     last_action_ts: float = 0.0
     last_reason: str = ""
-    badge: str = "🛡️ Active Tracking | Anti-Hunt SL: 8%→10% ROI"
+    badge: str = "🛡️ Active Tracking | Anti-Hunt SL: 6.5%→7.5% ROI"
     status: str = "ACTIVE_TRACKING"
     ai_last_ts: float = 0.0
     ai_last_action: str = ""
@@ -567,10 +575,10 @@ def evaluate_position(
             action="PROTECT",
             reason=(
                 f"naked live position (SL={position.current_sl:.8g}, "
-                f"TPs={position.tp_count}); attaching 8% ROI SL + TP1/TP2"
+                f"TPs={position.tp_count}); attaching 6.5% ROI SL + TP1/TP2"
             ),
             sl_roi_pct=-INITIAL_SL_ROI * 100.0,
-            badge="🛡️ Protected | Native SL 8% + TP1/TP2 attached",
+            badge="🛡️ Protected | Native SL 6.5% + TP1/TP2 attached",
             severity="warning",
         )
 
@@ -595,7 +603,7 @@ def evaluate_position(
                 severity="warning",
                 ai_used=bool(ai_action),
             )
-        if roi <= -10.0:
+        if roi <= -7.5:
             return GuardianDecision(
                 action="CLOSE",
                 reason=f"{flip_reason}; drawdown {roi:+.2f}% beyond recovery envelope",
@@ -630,7 +638,7 @@ def evaluate_position(
         target = ANTI_HUNT_TARGET_ROI
         return GuardianDecision(
             action="WIDEN_SL",
-            reason=f"{flip_reason}; letting 10% anti-hunt SL catch the bounce",
+            reason=f"{flip_reason}; letting the 7.5% anti-hunt SL catch the bounce",
             sl_roi_pct=target,
             sl_price=safe_sl_price(
                 entry_price=position.entry_price,
@@ -640,7 +648,7 @@ def evaluate_position(
                 mark_price=position.mark_price,
                 tick_size=position.tick_size,
             ),
-            badge="⚠️ Regime Flip | Anti-hunt SL 10% ROI",
+            badge="⚠️ Regime Flip | Anti-hunt SL 7.5% ROI",
             severity="warning",
             ai_used=bool(ai_action),
         )
@@ -706,7 +714,7 @@ def evaluate_position(
                             f"{hunt_reason}; SL already widened to {sl_roi:+.2f}% ROI "
                             f"(hard cap {MAX_DYNAMIC_SL_ROI:.0%})"
                         ),
-                        badge="🛡️ Anti-Hunt Active | SL 10% ROI",
+                        badge="🛡️ Anti-Hunt Active | SL 7.5% ROI",
                         severity="warning",
                         ai_used=bool(ai_action),
                     )
@@ -724,7 +732,7 @@ def evaluate_position(
                     mark_price=position.mark_price,
                     tick_size=position.tick_size,
                 ),
-                badge=f"🛡️ Anti-Hunt Active | SL 8%→{abs(target):.0f}% ROI",
+                badge=f"🛡️ Anti-Hunt Active | SL 6.5%→{abs(target):.1f}% ROI",
                 severity="warning",
                 ai_used=bool(ai_action),
             )
@@ -757,8 +765,8 @@ def evaluate_position(
             severity="warning",
         )
 
-    # 5. Recovered from the widened envelope -> restore the tighter 8% SL.
-    #    Only touch a stop that is inside the guardian's 10%-12% widened band;
+    # 5. Recovered from the widened envelope -> restore the tighter 6.5% SL.
+    #    Only touch a stop that is inside the guardian's 6.5%-7.5% widened band;
     #    a pre-existing venue/system stop (e.g. the legacy 15% ROI bracket) is
     #    left alone rather than silently tightened under the position.
     if (
@@ -782,13 +790,13 @@ def evaluate_position(
                 mark_price=position.mark_price,
                 tick_size=position.tick_size,
             ),
-            badge="🛡️ Active Tracking | Anti-Hunt SL restored 8% ROI",
+            badge="🛡️ Active Tracking | Anti-Hunt SL restored 6.5% ROI",
         )
 
     return GuardianDecision(
         action="HOLD",
         reason=f"ROI {roi:+.2f}% within normal envelope",
-        badge="🛡️ Active Tracking | Anti-Hunt SL: 8%→10% ROI",
+        badge="🛡️ Active Tracking | Anti-Hunt SL: 6.5%→7.5% ROI",
     )
 
 
@@ -953,7 +961,7 @@ class GuardianAI:
                 model=str(getattr(self.settings, "deepseek_model", "") or "deepseek-chat"),
                 temperature=0.0,
                 max_tokens=220,
-                timeout=float(getattr(self.settings, "deepseek_timeout", 15.0) or 15.0),
+                timeout=12.0,
                 max_retries=0,
             )
         except Exception as exc:
@@ -961,6 +969,11 @@ class GuardianAI:
             self._failed = True
             return None
         return self._llm
+
+    def get_chat_model(self) -> Any | None:
+        """Expose the official DeepSeek ChatOpenAI client to the graph node."""
+        return self._get_llm()
+
 
     async def confirm(
         self,
@@ -985,7 +998,7 @@ STOP-HUNT EVIDENCE: {hunt_reason or 'none'}
 REGIME-FLIP EVIDENCE: {flip_reason or 'none'}
 
 Choose:
-- WIDEN_SL_TO_10_ROI: wick is a low-conviction liquidity sweep and HTF trend still agrees; widen SL to 10% ROI (never >12%).
+- WIDEN_SL_TO_10_ROI: wick is a low-conviction liquidity sweep and HTF trend still agrees; widen SL to the 7.5% ROI hard cap (legacy action name).
 - HOLD_SL: keep current SL and let it work.
 - EXIT_ON_BOUNCE: structure truly failed; close now.
 
@@ -1016,10 +1029,10 @@ def resolve_guardian_state_path() -> Path:
     env = os.getenv("LIVE_GUARDIAN_STATE_PATH", "").strip()
     if env:
         return Path(env)
-    container_dir = Path("/app/data")
-    if container_dir.exists() and os.access(container_dir, os.W_OK):
-        return container_dir / "live_guardian_state.json"
-    return Path("data/live_guardian_state.json")
+    for candidate in (Path("/app/logs"), Path("logs")):
+        if candidate.exists() and os.access(candidate, os.W_OK):
+            return candidate / "live_guardian_state.json"
+    return Path("logs/live_guardian_state.json")
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -1030,7 +1043,12 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 class LivePositionGuardian:
-    """Always-on 3s live-position guardian orchestrator."""
+    """Always-on 3s live-position guardian orchestrator.
+
+    The decision brain is the LangGraph ``StateGraph`` in
+    :mod:`graph.guardian_graph`; this class only owns the fast tick loop,
+    per-position bookkeeping and state publication.
+    """
 
     def __init__(
         self,
@@ -1041,10 +1059,15 @@ class LivePositionGuardian:
         state_path: Path | str | None = None,
         tick_seconds: float = GUARDIAN_TICK_SECONDS,
         clock: Callable[[], float] = time.time,
+        checkpoint_db: str | Path | None = None,
+        use_memory_checkpointer: bool = False,
+        graph_runner: Any | None = None,
     ):
         self.settings = settings or get_settings()
         self.gateway = gateway or ReceiverGateway(self.settings)
-        self.ai = ai or GuardianAI(self.settings)
+        # ``ai=None`` means deterministic-only (the LangGraph fallback path).
+        # Production passes an explicit GuardianAI instance.
+        self.ai = ai
         self.state_path = Path(state_path) if state_path else resolve_guardian_state_path()
         self.tick_seconds = max(1.0, float(tick_seconds))
         self.clock = clock
@@ -1056,14 +1079,43 @@ class LivePositionGuardian:
         self.last_tick_summary: dict[str, Any] = {}
         self._tick_lock = asyncio.Lock()
 
+        if graph_runner is not None:
+            self.graph = graph_runner
+        else:
+            from graph.guardian_graph import GuardianGraphRunner
+
+            llm = None
+            if ai is not None:
+                getter = getattr(ai, "get_chat_model", None)
+                if callable(getter):
+                    try:
+                        llm = getter()
+                    except Exception:
+                        llm = None
+                if llm is None:
+                    llm = getattr(ai, "_llm", None)
+            self.graph = GuardianGraphRunner(
+                gateway=self.gateway,
+                settings=self.settings,
+                telegram_service=getattr(self.gateway, "telegram_service", None),
+                state_path=self.state_path,
+                llm=llm,
+                ai_enabled=ai is not None,
+                on_action=self._on_graph_action,
+                checkpoint_db=checkpoint_db
+                or getattr(self.settings, "guardian_checkpoint_db", None),
+                use_memory=use_memory_checkpointer,
+            )
+
     # -- lifecycle -----------------------------------------------------
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
             return
+        await self.graph.start()
         self._stop.clear()
         self._task = asyncio.create_task(self._loop(), name="live-position-guardian")
         logger.info(
-            "LIVE_GUARDIAN_START | tick=%.1fs | state=%s",
+            "LIVE_GUARDIAN_START | langgraph=guardian_state_graph | tick=%.1fs | state=%s",
             self.tick_seconds,
             self.state_path,
         )
@@ -1074,6 +1126,12 @@ class LivePositionGuardian:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+        close = getattr(self.graph, "close", None)
+        if callable(close):
+            try:
+                await close()
+            except Exception:
+                pass
         close = getattr(self.gateway, "close", None)
         if callable(close):
             try:
@@ -1122,123 +1180,48 @@ class LivePositionGuardian:
                     state = self._states.get(key) or PositionGuardianState()
                     state.peak_roi_pct = max(state.peak_roi_pct, pos.roi_pct)
 
-                    decision = evaluate_position(
-                        pos,
-                        state=state,
-                        snap5=None,
-                        snap15=None,
-                        now_ts=now,
+                    # AI cooldown: deterministic fallback still runs inside the
+                    # graph when the LLM budget is in cooldown, so the position
+                    # is never left unprotected.
+                    ai_allowed = (now - state.ai_last_ts) >= AI_COOLDOWN_SECONDS
+                    initial_state: dict[str, Any] = {
+                        "position": dict(raw),
+                        "thread_key": f"guardian:{pos.broker}:{pos.symbol}:{pos.side}",
+                        "errors": [],
+                        "ai_allowed": ai_allowed,
+                    }
+                    result = await self.graph.ainvoke(
+                        initial_state,
+                        thread_key=f"guardian:{pos.broker}:{pos.symbol}:{pos.side}",
                     )
-                    snap5: TimeframeSnapshot | None = None
-                    snap15: TimeframeSnapshot | None = None
 
-                    # Naked positions are protected immediately; only spend
-                    # candle/LLM work when the position already has protection.
-                    if decision.action != "PROTECT":
-                        symbol = ccxt_symbol(pos.symbol, pos.broker)
-                        raw_1m, raw_5m, raw_15m = await asyncio.gather(
-                            self.gateway.fetch_ohlcv(symbol, "1m", 90),
-                            self.gateway.fetch_ohlcv(symbol, "5m", 120),
-                            self.gateway.fetch_ohlcv(symbol, "15m", 120),
-                            return_exceptions=True,
-                        )
-                        snap5 = build_timeframe_snapshot(
-                            raw_5m if isinstance(raw_5m, list) else [], "5m"
-                        )
-                        snap15 = build_timeframe_snapshot(
-                            raw_15m if isinstance(raw_15m, list) else [], "15m"
-                        )
-                        hunt, hunt_reason = detect_stop_hunt(pos.side, snap5, snap15)
-                        flip, flip_reason = detect_regime_flip(pos.side, snap5, snap15)
+                    for err in result.get("errors") or []:
+                        errors.append(f"{pos.broker}:{pos.symbol}: {err}")
 
-                        ai_action: str | None = None
-                        needs_ai = (
-                            pos.roi_pct <= DANGER_AI_ROI or flip
-                        ) and (now - state.ai_last_ts) >= AI_COOLDOWN_SECONDS
-                        if needs_ai:
-                            try:
-                                ai_action = await self.ai.confirm(
-                                    pos,
-                                    snap5=snap5,
-                                    snap15=snap15,
-                                    hunt_reason=hunt_reason,
-                                    flip_reason=flip_reason,
-                                )
-                            except Exception as exc:
-                                logger.warning("guardian AI escalation failed: %s", exc)
-                                ai_action = None
-                            state.ai_last_ts = now
-                            if ai_action:
-                                state.ai_last_action = ai_action
+                    row = result.get("action_row") or {}
+                    if row and row.get("ok"):
+                        actions.append(row)
 
-                        decision = evaluate_position(
-                            pos,
-                            snap5=snap5,
-                            snap15=snap15,
-                            state=state,
-                            ai_action=ai_action,
-                            now_ts=now,
-                        )
-
-                    result: dict[str, Any] = {"ok": False, "skipped": True}
-                    if decision.action != "HOLD":
-                        result = await self.gateway.apply_action(
-                            pos,
-                            decision.action,
-                            sl_roi_pct=decision.sl_roi_pct,
-                            reason=decision.reason,
-                        )
-                        action_row = {
-                            "ts": datetime.now(timezone.utc).isoformat(),
-                            "time_ms": int(now * 1000),
-                            "broker": pos.broker,
-                            "symbol": pos.symbol,
-                            "side": pos.side,
-                            "roi_pct": round(pos.roi_pct, 4),
-                            "action": decision.action,
-                            "old_sl": round(pos.current_sl, 8),
-                            "new_sl": round(decision.sl_price, 8)
-                            if decision.sl_price
-                            else None,
-                            "sl_roi_pct": decision.sl_roi_pct,
-                            "reason": decision.reason,
-                            "ok": bool(result.get("ok", True)),
-                        }
-                        actions.append(action_row)
-                        self._recent_actions.append(action_row)
-                        self._recent_actions = self._recent_actions[-50:]
-                        logger.info(
-                            "LIVE_GUARDIAN | %s | %s | ROI=%+.2f%% | Action=%s | "
-                            "OldSL=%.8g -> NewSL=%.8g | Reason=%s",
-                            pos.broker,
-                            pos.symbol,
-                            pos.roi_pct,
-                            decision.action,
-                            pos.current_sl,
-                            decision.sl_price or pos.current_sl,
-                            decision.reason,
-                        )
-                        if decision.action in SL_ADJUST_ACTIONS:
-                            should_alert = (
-                                state.last_action != decision.action
-                                or (now - state.last_action_ts) >= 15.0
-                            )
-                            if should_alert:
-                                await self._alert(pos, decision)
-
-                        state.last_action = decision.action
+                    canonical = str(
+                        row.get("action") or result.get("action") or "NO_ACTION"
+                    )
+                    if row and row.get("ok"):
+                        state.last_action = canonical
                         state.last_action_ts = now
-                        state.last_reason = decision.reason
-                        state.widened = bool(
-                            decision.sl_roi_pct is not None
-                            and decision.sl_roi_pct <= ANTI_HUNT_TARGET_ROI + 0.1
-                        )
-                    elif state.last_action_ts <= 0:
-                        state.last_action = "HOLD"
-                        state.last_reason = decision.reason
+                        state.last_reason = str(row.get("reason") or "")
+                        state.widened = canonical == "WIDEN_SL_TO_10_ROI"
+                    elif canonical in {"HOLD_SL", "NO_ACTION"} and state.last_action_ts <= 0:
+                        state.last_action = canonical
+                        state.last_reason = str(result.get("reasoning") or "")
 
-                    state.badge = decision.badge or state.badge
-                    state.status = _status_for(decision, state)
+                    if str(result.get("zone") or "") == "DANGER":
+                        if ai_allowed:
+                            state.ai_last_ts = now
+                        if result.get("ai_used"):
+                            state.ai_last_action = canonical
+
+                    state.badge = str(result.get("badge") or state.badge)
+                    state.status = _status_for_result(result, state)
                     self._states[key] = state
                 except asyncio.CancelledError:
                     raise
@@ -1263,18 +1246,56 @@ class LivePositionGuardian:
             self.last_tick_summary = summary
             return summary
 
-    async def _alert(self, pos: LivePosition, decision: GuardianDecision) -> None:
-        arrow = "8%→10% ROI" if decision.action == "WIDEN_SL" else decision.action
-        text = (
-            f"🛡️ <b>Live Guardian</b> | {pos.broker.upper()} {pos.symbol} {pos.side}\n"
-            f"ROI: <b>{pos.roi_pct:+.2f}%</b> | Action: <b>{decision.action}</b> ({arrow})\n"
+    def _on_graph_action(self, row: dict[str, Any]) -> None:
+        """Persist one executed action immediately (before the next tick)."""
+        self._recent_actions.append(row)
+        self._recent_actions = self._recent_actions[-50:]
+        key = f"{row.get('broker')}:{row.get('symbol')}:{row.get('side')}"
+        state = self._states.get(key)
+        if state is None:
+            state = PositionGuardianState()
+            self._states[key] = state
+        state.last_action = str(row.get("action") or state.last_action)
+        state.last_action_ts = self.clock()
+        state.last_reason = str(row.get("reason") or "")
+        state.badge = str(row.get("badge") or state.badge)
+        state.status = str(row.get("status") or state.status)
+        state.widened = str(row.get("action") or "") == "WIDEN_SL_TO_10_ROI"
+        try:
+            _atomic_write_json(
+                self.state_path,
+                self._build_state_payload(errors=[], seen=set(self._states)),
+            )
+        except Exception as exc:
+            logger.warning("guardian immediate state write failed: %s", exc)
+        logger.info(
+            "LIVE_GUARDIAN_ACTION | %s | %s | %s | ROI=%+.2f%% | "
+            "OldSL=%.8g (%.2f%% ROI) -> NewSL=%s (%.2f%% ROI) | %s",
+            row.get("broker"),
+            row.get("symbol"),
+            row.get("action"),
+            float(row.get("roi_pct") or 0.0),
+            float(row.get("old_sl") or 0.0),
+            float(row.get("old_sl_roi_pct") or 0.0),
+            row.get("new_sl"),
+            float(row.get("new_sl_roi_pct") or 0.0),
+            row.get("reason"),
         )
-        if decision.sl_price is not None:
-            text += f"SL: {pos.current_sl:.8g} → {decision.sl_price:.8g}\n"
-        text += f"Reason: {decision.reason}"
-        await self.gateway.send_telegram(text)
 
     async def _publish(self, *, seen: set[str], errors: list[str]) -> None:
+        payload = self._build_state_payload(errors=errors, seen=seen)
+        try:
+            _atomic_write_json(self.state_path, payload)
+        except Exception as exc:
+            logger.warning("guardian local state write failed: %s", exc)
+        try:
+            await self.gateway.publish_state(payload)
+        except Exception as exc:
+            logger.debug("guardian remote state publish failed: %s", exc)
+
+    def _build_state_payload(
+        self, *, errors: list[str], seen: set[str]
+    ) -> dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat()
         positions_payload: dict[str, Any] = {}
         for key in seen:
@@ -1292,24 +1313,17 @@ class LivePositionGuardian:
                 else None,
                 "widened": state.widened,
             }
-        payload = {
+        return {
             "schema": 1,
             "updated_at": now_iso,
             "tick_seconds": self.tick_seconds,
-            "anti_hunt_sl": "8%→10% ROI",
+            "anti_hunt_sl": "6.5%→7.5% ROI",
             "max_dynamic_sl_roi": MAX_DYNAMIC_SL_ROI,
+            "brain": "langgraph-guardian",
             "positions": positions_payload,
             "recent_actions": self._recent_actions[-20:],
             "errors": errors,
         }
-        try:
-            _atomic_write_json(self.state_path, payload)
-        except Exception as exc:
-            logger.warning("guardian local state write failed: %s", exc)
-        try:
-            await self.gateway.publish_state(payload)
-        except Exception as exc:
-            logger.debug("guardian remote state publish failed: %s", exc)
 
 
 def _status_for(decision: GuardianDecision, state: PositionGuardianState) -> str:
@@ -1324,6 +1338,25 @@ def _status_for(decision: GuardianDecision, state: PositionGuardianState) -> str
     if state.widened:
         return "ANTI_HUNT"
     return "ACTIVE_TRACKING"
+
+
+def _status_for_result(result: dict[str, Any], state: PositionGuardianState) -> str:
+    """Map a LangGraph guardian result onto the panel badge status."""
+    action = str(result.get("action") or "NO_ACTION")
+    if action in {"ATTACH_MISSING_SL", "WIDEN_SL_TO_10_ROI"}:
+        return "ANTI_HUNT"
+    if action == "RATCHET_PROFIT_SL":
+        return "PROFIT_LOCK"
+    if action in {"TIGHTEN_TO_BREAKEVEN", "EXIT_ON_BOUNCE"}:
+        return "REGIME_FLIP"
+    if action == "RESTORE_SL_TO_8_ROI":
+        return "ACTIVE_TRACKING"
+    if action == "HOLD_SL" and str(result.get("zone") or "") == "DANGER":
+        return "ANTI_HUNT" if state.widened else "ACTIVE_TRACKING"
+    if state.widened:
+        return "ANTI_HUNT"
+    return "ACTIVE_TRACKING"
+
 
 
 # ---------------------------------------------------------------------------
@@ -1347,7 +1380,11 @@ async def get_live_position_guardian(
             market_service=market_service,
             telegram_service=telegram_service,
         )
-        _guardian = LivePositionGuardian(settings=cfg, gateway=gateway)
+        ai_enabled = str(
+            os.getenv("LIVE_GUARDIAN_AI_ENABLED", "true")
+        ).strip().lower() not in {"0", "false", "no", "off"}
+        guardian_ai = GuardianAI(cfg) if ai_enabled else None
+        _guardian = LivePositionGuardian(settings=cfg, gateway=gateway, ai=guardian_ai)
     return _guardian
 
 

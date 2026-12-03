@@ -24,6 +24,82 @@ JSON_CHUNK_BODY_MAX = 3600
 AUDIT_SERVICE_NAME = "breakout_langgraph_engine"
 
 
+def _fmt_price(value: Any) -> str:
+    """Compact exchange-price formatting used by guardian alerts."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if number == 0:
+        return "0.0"
+    if number.is_integer():
+        return f"{number:.1f}"
+    return f"{number:.8g}"
+
+
+def _fmt_roi(value: Any) -> str:
+    try:
+        return f"{float(value):+.1f}% ROI"
+    except (TypeError, ValueError):
+        return "n/a ROI"
+
+
+def format_guardian_action_message(
+    *,
+    broker: str,
+    symbol: str,
+    side: str,
+    unrealized_roi: float,
+    entry_price: float,
+    mark_price: float,
+    action: str,
+    old_sl_price: float | None,
+    old_sl_roi: float | None,
+    new_sl_price: float | None,
+    new_sl_roi: float | None,
+    reasoning: str,
+    confidence: float,
+    timestamp_utc: str | None = None,
+) -> str:
+    """Render the mandatory structured LIVE-position action alert.
+
+    The returned string is Telegram HTML (``parse_mode=HTML``), with every
+    dynamic value escaped so a broker/LLM string can never break formatting.
+    """
+    esc = html.escape
+    broker_txt = esc(str(broker or "").upper())
+    symbol_txt = esc(str(symbol or "").upper())
+    side_txt = esc(str(side or "").upper())
+    action_txt = esc(str(action or "").upper())
+    reason_txt = esc(str(reasoning or "n/a"))
+    ts = str(timestamp_utc or datetime.now(timezone.utc).isoformat())
+    try:
+        conf = max(0.0, min(1.0, float(confidence)))
+    except (TypeError, ValueError):
+        conf = 0.0
+
+    if str(action or "").upper() == "EXIT_ON_BOUNCE":
+        new_sl_txt = "CLOSED (reduce-only)"
+        new_roi_txt = "n/a"
+    else:
+        new_sl_txt = _fmt_price(new_sl_price) if new_sl_price else "n/a"
+        new_roi_txt = _fmt_roi(new_sl_roi) if new_sl_roi is not None else "n/a"
+    old_sl_txt = _fmt_price(old_sl_price) if old_sl_price else "none"
+    old_roi_txt = _fmt_roi(old_sl_roi) if old_sl_roi is not None else "n/a"
+
+    return (
+        "🛡️ LangGraph Live Position Guardian | Action Executed\n"
+        f"• Broker & Pair: {broker_txt} (LIVE) | {symbol_txt} ({side_txt})\n"
+        f"• Current ROI: {float(unrealized_roi):+.2f}% | "
+        f"Entry: {esc(_fmt_price(entry_price))} | Mark: {esc(_fmt_price(mark_price))}\n"
+        f"• Action Taken: {action_txt}\n"
+        f"• Stop-Loss Update: {esc(old_sl_txt)} ({esc(old_roi_txt)}) "
+        f"➡️ {esc(new_sl_txt)} ({esc(new_roi_txt)})\n"
+        f"• LangGraph AI Reason: {reason_txt} (Conf: {conf:.2f})\n"
+        f"• Timestamp (UTC): {esc(ts)}"
+    )
+
+
 def _write_telegram_audit_row(
     db_path: str,
     *,
@@ -353,6 +429,59 @@ class TelegramService:
             return sent
         except Exception as e:
             logger.warning(f"send_position_opened failed (non-blocking): {e}")
+            return False
+
+    async def send_guardian_action(
+        self,
+        *,
+        broker: str,
+        symbol: str,
+        side: str,
+        unrealized_roi: float,
+        entry_price: float,
+        mark_price: float,
+        action: str,
+        old_sl_price: float | None,
+        old_sl_roi: float | None,
+        new_sl_price: float | None,
+        new_sl_roi: float | None,
+        reasoning: str,
+        confidence: float,
+        timestamp_utc: str | None = None,
+    ) -> bool:
+        """Send + audit every LangGraph guardian action on a LIVE position.
+
+        Unlike ``send_position_opened`` this is **not deduplicated per position
+        epoch**: every executed SL update / exit must produce an operator
+        message.  ``send_html_messages`` writes the row to the shared
+        ``telegram_logs`` audit table (direct SQLite or
+        ``/internal/telegram-audit``).
+        """
+        try:
+            text = format_guardian_action_message(
+                broker=broker,
+                symbol=symbol,
+                side=side,
+                unrealized_roi=unrealized_roi,
+                entry_price=entry_price,
+                mark_price=mark_price,
+                action=action,
+                old_sl_price=old_sl_price,
+                old_sl_roi=old_sl_roi,
+                new_sl_price=new_sl_price,
+                new_sl_roi=new_sl_roi,
+                reasoning=reasoning,
+                confidence=confidence,
+                timestamp_utc=timestamp_utc,
+            )
+            return await self.send_html_messages(
+                [text],
+                symbol=str(symbol or "").upper() or None,
+                side=str(side or "").upper() or None,
+                order_id=f"guardian:{str(broker or '').lower()}:{str(symbol or '').upper()}:{str(side or '').upper()}",
+            )
+        except Exception as e:
+            logger.warning(f"send_guardian_action failed (non-blocking): {e}")
             return False
 
 
