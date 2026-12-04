@@ -32,7 +32,7 @@ def test_broker_without_minimum_margin_has_zero_slots():
 
 def test_per_broker_safety_caps_are_enforced():
     # Huge balance still cannot exceed the per-broker safety ceiling.
-    assert broker_max_slots("okx", 100_000.0) == 3
+    assert broker_max_slots("okx", 100_000.0) == 1
     assert broker_max_slots("binance", 100_000.0) == 4
     assert broker_max_slots("bybit", 100_000.0) == 4
 

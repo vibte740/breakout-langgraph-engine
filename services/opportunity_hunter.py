@@ -313,7 +313,7 @@ class OpportunityHunter:
                     live_symbol_brokers.setdefault(sym_key, set()).add(broker)
             self._open_count = open_count
             deficit = {
-                broker: max(0, self._target_per_broker(broker, open_count=count) - count)
+                broker: max(0, self._target_per_broker(broker) - count)
                 for broker, count in broker_counts.items()
             }
             balances = getattr(self.gateway, "last_balances", None) or {}
@@ -345,11 +345,7 @@ class OpportunityHunter:
                     "supervisor_log": sup_log,
                 }
 
-            from services.capacity import MIN_OPEN_POSITIONS
-
-            # Treat any state below MIN_OPEN_POSITIONS (5, targeting 6) as under-allocated
-            # so multi-candidate scanning & dispatch immediately fills open headroom.
-            is_flat = open_count < MIN_OPEN_POSITIONS
+            is_flat = open_count == 0
             candidates = await self._eligible_candidates()
             opened: list[dict[str, Any]] = []
             max_scan = int(
@@ -700,8 +696,8 @@ class OpportunityHunter:
                 "supervisor_log": sup_log,
             }
 
-    def _target_per_broker(self, broker: str | None = None, *, open_count: int = 0) -> int:
-        """Dynamic total slots = open_count + floor(available * 0.85 / min_margin), capped per broker."""
+    def _target_per_broker(self, broker: str | None = None) -> int:
+        """Dynamic slots from free USDT: floor(available * 0.85 / min_margin)."""
         key = str(broker or "").strip().lower()
         if not key:
             from services.capacity import GLOBAL_MAX_POSITIONS
@@ -712,26 +708,26 @@ class OpportunityHunter:
         if isinstance(bal, dict):
             try:
                 available = float(
-                    bal.get("available") or bal.get("free") or bal.get("available_usdt") or 0.0
+                    bal.get("available") or bal.get("equity") or bal.get("total") or 0.0
                 )
             except (TypeError, ValueError):
                 available = 0.0
             if available > 0:
-                from services.capacity import broker_target_total_slots
+                from services.capacity import broker_max_slots
 
-                return broker_target_total_slots(
+                return broker_max_slots(
                     key,
                     available,
-                    open_count=open_count,
                     max_total_margin_pct=float(
                         getattr(self.settings, "max_total_margin_pct", 0.85) or 0.85
                     ),
                 )
-        # No balance snapshot yet: fall back to configured target so the first scan can run.
+        # No balance snapshot yet: fall back to the configured target so the
+        # first scan can run; the receiver still enforces the margin floor.
         if key == "okx":
-            return max(3, int(getattr(self.settings, "okx_max_open_positions", 3) or 3))
+            return max(1, int(getattr(self.settings, "okx_max_open_positions", 15) or 15))
         return max(
-            2,
+            1,
             int(getattr(self.settings, "target_positions_per_broker", 2) or 2),
         )
 
