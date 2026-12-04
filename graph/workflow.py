@@ -93,6 +93,134 @@ def _route_after_execute(state: CoinMonitorState) -> Literal["continue", "end"]:
     return "end"
 
 
+async def trading_intelligence_core_workflow_node(state: CoinMonitorState) -> dict[str, Any]:
+    """Run every qualified LIVE trade through the 5-agent Trading Intelligence Core.
+
+    DEMO practice cycles short-circuit with zero LLM tokens (``SKIP_LLM_FOR_DEMO = True``).
+    """
+    settings = get_settings()
+    if not bool(getattr(settings, "intelligence_core_enabled", True)):
+        return {}
+
+    mode = str(state.get("mode") or "LIVE").strip().upper()
+    origin = str(state.get("origin") or "").strip().lower()
+    if (mode == "DEMO" or origin == "lg_demo_trainer") and bool(
+        getattr(settings, "skip_llm_for_demo", True)
+    ):
+        return {}
+
+    ai_decisions = dict(state.get("ai_decisions") or {})
+    breakout_signals = dict(state.get("breakout_signals") or {})
+    market_data_dict = state.get("market_data") or {}
+    approved_syms = [
+        sym
+        for sym, dec in ai_decisions.items()
+        if dec is not None
+        and getattr(dec, "action", "") == "approve"
+        and breakout_signals.get(sym) is not None
+        and getattr(breakout_signals.get(sym), "confirmed", False)
+    ]
+    if not approved_syms:
+        return {}
+
+    from graph.intelligence_core_graph import (
+        build_market_snapshot,
+        get_intelligence_core_runner,
+        run_deterministic_prefilter,
+    )
+
+    runner = await get_intelligence_core_runner(settings=settings)
+    broker = str(state.get("exchange") or "binance").lower()
+    avail_margin = float(state.get("live_available_usdt") or 25.0)
+    updated_decisions = dict(ai_decisions)
+    updated_signals = dict(breakout_signals)
+
+    for sym in approved_syms:
+        sig = updated_signals[sym]
+        md = market_data_dict.get(sym)
+        snap = build_market_snapshot(md, sig)
+        prefilter = run_deterministic_prefilter(
+            symbol=sym,
+            side=str(sig.direction).upper(),
+            market_snapshot=snap,
+            settings=settings,
+        )
+        if not prefilter.get("passed"):
+            dec = updated_decisions[sym]
+            dec.action = "reject"
+            dec.reasoning = f"prefilter_reject: {', '.join(prefilter.get('reasons') or [])}"
+            continue
+
+        try:
+            intel_res = await runner.ainvoke(
+                {
+                    "symbol": sym,
+                    "broker": broker,
+                    "mode": "LIVE",
+                    "candidate_side": str(sig.direction).upper(),
+                    "entry_price": float(getattr(sig, "entry_price", 0.0) or 0.0),
+                    "market_snapshot": snap,
+                    "open_positions": [],
+                    "available_margin_usdt": avail_margin,
+                    "proposed_sl_roi": float(getattr(settings, "sl_roi_pct", 0.088) or 0.088),
+                    "proposed_tp1_roi": float(getattr(settings, "tp1_roi_pct", 0.12) or 0.12),
+                }
+            )
+        except Exception as exc:
+            logger.warning("Trading Intelligence Core error for %s (non-blocking): %s", sym, exc)
+            continue
+
+        core = intel_res.get("core_decision") or {}
+        final_dec = str(core.get("final_decision") or "SKIP").upper()
+        dec = updated_decisions[sym]
+        if final_dec == "SKIP":
+            dec.action = "reject"
+            dec.confidence = float(core.get("confidence") or dec.confidence)
+            dec.reasoning = f"INTELLIGENCE_CORE_SKIP: {core.get('core_reasoning') or 'skipped'}"
+        else:
+            dec.action = "approve"
+            dec.confidence = float(core.get("confidence") or dec.confidence)
+            dec.reasoning = f"INTELLIGENCE_CORE_{final_dec}: {core.get('core_reasoning') or 'approved'}"
+            sig.setup_type = str(core.get("strategy_mode") or sig.setup_type)
+            entry = float(getattr(sig, "entry_price", 0.0) or 0.0)
+            lev = max(1, int(core.get("leverage") or 5))
+            sl_roi = float(core.get("sl_roi") or 0.0)
+            tp1_roi = float(core.get("tp1_roi") or 0.0)
+            if entry > 0 and sl_roi > 0 and tp1_roi > 0:
+                levels = compute_roi_levels(
+                    entry_price=entry,
+                    direction=sig.direction,
+                    leverage=lev,
+                    sl_roi_pct=sl_roi,
+                    tp1_roi_pct=tp1_roi,
+                    tp2_roi_pct=max(tp1_roi * 1.35, float(getattr(settings, "tp2_roi_pct", 0.12) or 0.12)),
+                )
+                sig.stop_loss = float(levels["stop_loss"])
+                sig.take_profit_1 = float(levels["take_profit_1"])
+                sig.take_profit = float(levels["take_profit_1"])
+
+        try:
+            from services.telegram_service import get_telegram_service
+
+            tg = await get_telegram_service()
+            await tg.send_intelligence_core_verdict(
+                broker=broker,
+                symbol=sym,
+                market_report=intel_res.get("market_report") or {},
+                strategy_report=intel_res.get("strategy_report") or {},
+                backtest_report=intel_res.get("backtest_report") or {},
+                risk_report=intel_res.get("risk_report") or {},
+                core_decision=core,
+            )
+        except Exception as tg_err:
+            logger.debug("Intelligence Core Telegram hint skipped: %s", tg_err)
+
+    return {
+        "ai_decisions": updated_decisions,
+        "breakout_signals": updated_signals,
+    }
+
+
 def create_breakout_workflow() -> StateGraph:
     """Build the LangGraph StateGraph for mtf regime-momentum trading."""
     
@@ -103,6 +231,7 @@ def create_breakout_workflow() -> StateGraph:
     workflow.add_node("fetch_market_data", fetch_market_data_node)
     workflow.add_node("evaluate_breakout", evaluate_breakout_node)
     workflow.add_node("ai_gatekeeper", ai_gatekeeper_node)
+    workflow.add_node("trading_intelligence_core", trading_intelligence_core_workflow_node)
     workflow.add_node("execute_trade", execute_trade_node)
     
     # Define edges
@@ -131,8 +260,9 @@ def create_breakout_workflow() -> StateGraph:
         },
     )
     
-    # AI gatekeeper -> execute trade
-    workflow.add_edge("ai_gatekeeper", "execute_trade")
+    # AI gatekeeper -> 5-agent Trading Intelligence Core (LIVE only) -> execute trade
+    workflow.add_edge("ai_gatekeeper", "trading_intelligence_core")
+    workflow.add_edge("trading_intelligence_core", "execute_trade")
     
     # Execute trade -> end (single cycle)
     workflow.add_conditional_edges(
@@ -433,6 +563,7 @@ class BreakoutEngine:
         self_improver = None
         demo_lab = None
         master_controller = None
+        status_heartbeat = None
         if str(os.getenv("LIVE_GUARDIAN_ENABLED", "true")).strip().lower() in {
             "1",
             "true",
@@ -547,6 +678,23 @@ class BreakoutEngine:
         except Exception as ctrl_err:
             master_controller = None
             logger.warning(f"MASTER_CONTROLLER_START_FAILED: {ctrl_err}")
+
+        # Periodic non-blocking Telegram Status Heartbeat (15-30m pulse).
+        if bool(getattr(settings, "telegram_heartbeat_enabled", True)):
+            try:
+                from services.status_heartbeat import StatusHeartbeatService
+                from services.telegram_service import get_telegram_service
+
+                hb_tg = await get_telegram_service()
+                status_heartbeat = StatusHeartbeatService(
+                    settings=settings,
+                    telegram_service=hb_tg,
+                    monitored_coins_provider=lambda: len(candidates),
+                )
+                await status_heartbeat.start()
+            except Exception as hb_err:
+                status_heartbeat = None
+                logger.warning(f"STATUS_HEARTBEAT_START_FAILED: {hb_err}")
 
         async def _write_status(
             cycle_num: int,
@@ -889,6 +1037,11 @@ class BreakoutEngine:
                     await master_controller.stop()
                 except Exception as ctrl_stop_err:
                     logger.warning(f"MASTER_CONTROLLER_STOP_FAILED: {ctrl_stop_err}")
+            if status_heartbeat is not None:
+                try:
+                    await status_heartbeat.stop()
+                except Exception as hb_stop_err:
+                    logger.warning(f"STATUS_HEARTBEAT_STOP_FAILED: {hb_stop_err}")
 
         logger.info(f"Continuous monitoring stopped after {cycles} cycles")
     
@@ -931,6 +1084,11 @@ class BreakoutEngine:
             await close_telegram_service()
         except Exception as e:
             logger.warning(f"Error closing telegram service: {e}")
+        try:
+            from graph.intelligence_core_graph import close_intelligence_core_runner
+            await close_intelligence_core_runner()
+        except Exception as e:
+            logger.warning(f"Error closing intelligence core runner: {e}")
         if self._exit_stack is not None:
             await self._exit_stack.aclose()
             self._exit_stack = None

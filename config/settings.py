@@ -8,7 +8,13 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from services.llm_service import (
+    CORE_DECISION_MAX_TOKENS,
+    CORE_DECISION_MODEL,
+    CORE_DECISION_TIMEOUT_SECONDS,
     DEFAULT_DEEPSEEK_MODEL,
+    SUBAGENT_MAX_TOKENS,
+    SUBAGENT_MODEL,
+    SUBAGENT_TIMEOUT_SECONDS,
     resolve_deepseek_model,
 )
 
@@ -72,6 +78,47 @@ class Settings(BaseSettings):
     )
     deepseek_timeout: float = Field(
         default=15.0, description="DeepSeek request timeout (seconds)"
+    )
+    # Two-tier Trading Intelligence Core model routing
+    subagent_model: str = Field(
+        default=SUBAGENT_MODEL,
+        description="Specialist sub-agent model (deepseek-chat)",
+    )
+    core_decision_model: str = Field(
+        default=CORE_DECISION_MODEL,
+        description="Central Trading Intelligence Core arbiter model (deepseek-reasoner / DeepSeek Pro)",
+    )
+    subagent_max_tokens: int = Field(
+        default=SUBAGENT_MAX_TOKENS,
+        description="Max output tokens for each specialist sub-agent (deepseek-chat)",
+    )
+    core_decision_max_tokens: int = Field(
+        default=CORE_DECISION_MAX_TOKENS,
+        description="Max output tokens for the Trading Intelligence Core (deepseek-reasoner)",
+    )
+    subagent_timeout_seconds: float = Field(
+        default=SUBAGENT_TIMEOUT_SECONDS,
+        description="Timeout guard in seconds for specialist sub-agents (12s)",
+    )
+    core_decision_timeout_seconds: float = Field(
+        default=CORE_DECISION_TIMEOUT_SECONDS,
+        description="Timeout guard in seconds for Trading Intelligence Core (20s)",
+    )
+    intelligence_core_enabled: bool = Field(
+        default=True,
+        description="Enable the 5-agent LangGraph Trading Intelligence Core for qualified LIVE trades",
+    )
+    intelligence_core_checkpoint_db: str = Field(
+        default="data/intelligence_core_checkpoints.sqlite",
+        description="SQLite checkpoint database for the 5-agent Trading Intelligence Core StateGraph",
+    )
+    telegram_heartbeat_enabled: bool = Field(
+        default=True,
+        description="Enable periodic non-blocking Telegram status heartbeat",
+    )
+    telegram_heartbeat_interval_seconds: float = Field(
+        default=1200.0,
+        description="Periodic Telegram status heartbeat interval in seconds (default 20 min / 1200s)",
     )
 
     # Webhook Configuration
@@ -402,8 +449,19 @@ class Settings(BaseSettings):
         self.deepseek_model = resolve_deepseek_model(
             self.deepseek_api_base, self.deepseek_model or DEFAULT_DEEPSEEK_MODEL
         )
+        # Lock two-tier Intelligence Core routing to official DeepSeek models.
+        self.subagent_model = SUBAGENT_MODEL
+        self.core_decision_model = CORE_DECISION_MODEL
         if self.deepseek_timeout <= 0:
             self.deepseek_timeout = 15.0
+        if self.subagent_timeout_seconds <= 0:
+            self.subagent_timeout_seconds = SUBAGENT_TIMEOUT_SECONDS
+        if self.core_decision_timeout_seconds <= 0:
+            self.core_decision_timeout_seconds = CORE_DECISION_TIMEOUT_SECONDS
+        if self.subagent_max_tokens <= 0:
+            self.subagent_max_tokens = SUBAGENT_MAX_TOKENS
+        if self.core_decision_max_tokens <= 0:
+            self.core_decision_max_tokens = CORE_DECISION_MAX_TOKENS
         return self
 
     @model_validator(mode="after")

@@ -501,6 +501,110 @@ class OpportunityHunter:
                         continue
                 except Exception as psl_exc:
                     logger.debug("hunter post_sl gate skipped: %s", psl_exc)
+                # 5-AGENT TRADING INTELLIGENCE CORE (LIVE only; DEMO stays zero-token)
+                if bool(getattr(self.settings, "intelligence_core_enabled", True)):
+                    try:
+                        from graph.intelligence_core_graph import (
+                            build_market_snapshot,
+                            get_intelligence_core_runner,
+                            run_deterministic_prefilter,
+                        )
+                        from services.roi_levels import compute_roi_levels
+
+                        sym_ticker = str(
+                            getattr(cand, "perp_ticker", "") or getattr(signal, "symbol", "")
+                        )
+                        snap = build_market_snapshot(market_data, signal)
+                        prefilter = run_deterministic_prefilter(
+                            symbol=sym_ticker,
+                            side=str(signal.direction).upper(),
+                            market_snapshot=snap,
+                            rag_summary=rag if isinstance(rag, dict) else None,
+                            settings=self.settings,
+                        )
+                        if not prefilter.get("passed"):
+                            logger.info(
+                                "HUNTER_SKIP | %s | %s | PREFILTER_REJECT | %s",
+                                broker.upper(),
+                                sym_ticker,
+                                prefilter.get("reasons"),
+                            )
+                            continue
+
+                        runner = await get_intelligence_core_runner(settings=self.settings)
+                        broker_bal = (balances or {}).get(broker) if isinstance(balances, dict) else {}
+                        avail_margin = _f(
+                            (broker_bal or {}).get("available_usdt")
+                            or (broker_bal or {}).get("free")
+                            or (broker_bal or {}).get("available"),
+                            25.0,
+                        )
+                        intel_res = await runner.ainvoke(
+                            {
+                                "symbol": sym_ticker,
+                                "broker": broker,
+                                "mode": "LIVE",
+                                "candidate_side": str(signal.direction).upper(),
+                                "entry_price": float(getattr(signal, "entry_price", 0.0) or 0.0),
+                                "market_snapshot": snap,
+                                "open_positions": list(live_positions or []),
+                                "available_margin_usdt": avail_margin,
+                                "proposed_sl_roi": float(
+                                    getattr(self.settings, "sl_roi_pct", 0.088) or 0.088
+                                ),
+                                "proposed_tp1_roi": float(
+                                    getattr(self.settings, "tp1_roi_pct", 0.12) or 0.12
+                                ),
+                                "rag_override": rag if isinstance(rag, dict) else {},
+                            }
+                        )
+                        core = intel_res.get("core_decision") or {}
+                        final_dec = str(core.get("final_decision") or "SKIP").upper()
+                        tg = getattr(self, "telegram_service", None) or getattr(
+                            self.gateway, "telegram_service", None
+                        )
+                        if tg is not None and hasattr(tg, "send_intelligence_core_verdict"):
+                            asyncio.create_task(
+                                tg.send_intelligence_core_verdict(
+                                    broker=broker,
+                                    symbol=sym_ticker,
+                                    market_report=intel_res.get("market_report") or {},
+                                    strategy_report=intel_res.get("strategy_report") or {},
+                                    backtest_report=intel_res.get("backtest_report") or {},
+                                    risk_report=intel_res.get("risk_report") or {},
+                                    core_decision=core,
+                                )
+                            )
+                        if final_dec == "SKIP":
+                            logger.info(
+                                "HUNTER_SKIP | %s | %s | INTELLIGENCE_CORE_SKIP | %s",
+                                broker.upper(),
+                                sym_ticker,
+                                core.get("core_reasoning"),
+                            )
+                            continue
+                        signal.setup_type = str(core.get("strategy_mode") or signal.setup_type)
+                        entry = float(getattr(signal, "entry_price", 0.0) or 0.0)
+                        lev = max(1, int(core.get("leverage") or 5))
+                        sl_roi = float(core.get("sl_roi") or 0.0)
+                        tp1_roi = float(core.get("tp1_roi") or 0.0)
+                        if entry > 0 and sl_roi > 0 and tp1_roi > 0:
+                            levels = compute_roi_levels(
+                                entry_price=entry,
+                                direction=signal.direction,
+                                leverage=lev,
+                                sl_roi_pct=sl_roi,
+                                tp1_roi_pct=tp1_roi,
+                                tp2_roi_pct=max(
+                                    tp1_roi * 1.35,
+                                    float(getattr(self.settings, "tp2_roi_pct", 0.12) or 0.12),
+                                ),
+                            )
+                            signal.stop_loss = float(levels["stop_loss"])
+                            signal.take_profit_1 = float(levels["take_profit_1"])
+                            signal.take_profit = float(levels["take_profit_1"])
+                    except Exception as intel_err:
+                        logger.debug("hunter intelligence_core gate skipped: %s", intel_err)
                 result = await self._execute_with_retry(
                     cand, signal, market_data, is_flat=is_flat
                 )

@@ -18,9 +18,18 @@ from typing import Any
 
 DEFAULT_DEEPSEEK_API_BASE = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
-# Single locked model for every LLM call in the application. Any configured or
-# inherited value is overridden so no node can bill a different model.
+# Single locked model for legacy/routine LLM calls in the application.
 LOCKED_DEEPSEEK_MODEL = "deepseek-chat"
+# Two-tier Multi-Agent Trading Intelligence Core routing:
+# - Sub-agent tier: fast, low-cost structured analysis (150 tokens, 12s timeout)
+# - Core decision tier: central final arbiter synthesis (200 tokens, 20s timeout)
+SUBAGENT_MODEL = "deepseek-chat"
+CORE_DECISION_MODEL = "deepseek-reasoner"
+SUBAGENT_MAX_TOKENS = 150
+CORE_DECISION_MAX_TOKENS = 200
+SUBAGENT_TIMEOUT_SECONDS = 12.0
+CORE_DECISION_TIMEOUT_SECONDS = 20.0
+ALLOWED_DEEPSEEK_MODELS = frozenset({SUBAGENT_MODEL, CORE_DECISION_MODEL})
 LLM_MODE = "DETERMINISTIC_FIRST_EMERGENCY_ONLY"
 
 # Token budget policy: DEMO never touches DeepSeek; LIVE gatekeeper replies are
@@ -187,13 +196,24 @@ class GuardedChatModel:
 def resolve_deepseek_model(
     api_base: str | None = None, requested: str | None = None
 ) -> str:
-    """Return the one permitted model.
+    """Return the one permitted legacy/routine model.
 
-    ``deepseek-chat`` is enforced unconditionally: the requested model and the
-    endpoint are intentionally ignored so a stale env/config value can never
-    route a call to a different (or more expensive) model.
+    ``deepseek-chat`` is enforced unconditionally for legacy callers so a stale
+    env/config value can never route routine calls to an unexpected model.
     """
     return LOCKED_DEEPSEEK_MODEL
+
+
+def resolve_tier_model(tier: str = "subagent") -> str:
+    """Resolve the DeepSeek model for a two-tier Intelligence Core role.
+
+    - ``subagent`` -> ``deepseek-chat`` (Market, Strategy, Backtest, Risk Auditor)
+    - ``core`` / ``reasoner`` / ``pro`` -> ``deepseek-reasoner`` (Trading Intelligence Core)
+    """
+    normalized = str(tier or "subagent").strip().lower()
+    if normalized in {"core", "core_decision", "reasoner", "pro", "deepseek-reasoner"}:
+        return CORE_DECISION_MODEL
+    return SUBAGENT_MODEL
 
 
 def build_chat_model(
@@ -201,16 +221,19 @@ def build_chat_model(
     api_key: str,
     api_base: str | None = None,
     model: str | None = None,
+    tier: str | None = None,
     max_tokens: int = GATEKEEPER_MAX_TOKENS,
     timeout: float = 15.0,
     client_cls: Any | None = None,
 ) -> Any:
-    """Build the shared, cost-capped ``ChatOpenAI`` client.
+    """Build a cost-capped ``ChatOpenAI`` client against the official DeepSeek API.
 
-    Centralising construction guarantees every LangGraph node uses
-    ``deepseek-chat`` on the official endpoint with a hard token cap, even if a
-    stale config/env value slips in. Real clients are wrapped in the daily
-    budget guard; injected test fakes are returned unwrapped.
+    Centralising construction guarantees every LangGraph node uses an allowed
+    DeepSeek model on the official endpoint with a hard token cap and daily
+    SQLite circuit breaker (``GuardedChatModel``). Legacy callers (``tier=None``)
+    remain locked to ``deepseek-chat``; ``tier="core"`` routes exclusively to
+    ``deepseek-reasoner`` (DeepSeek Pro). Injected test fakes are returned
+    unwrapped.
     """
     real_cls: Any | None = None
     try:
@@ -221,18 +244,87 @@ def build_chat_model(
     effective_cls = client_cls or real_cls
     if effective_cls is None:
         raise RuntimeError("ChatOpenAI is unavailable")
-    inner = effective_cls(
-        api_key=api_key,
-        base_url=DEFAULT_DEEPSEEK_API_BASE,
-        model=LOCKED_DEEPSEEK_MODEL,
-        temperature=0.0,
-        max_tokens=max(1, int(max_tokens)),
-        timeout=float(timeout),
-        max_retries=0,
-    )
+
+    resolved_model = resolve_tier_model(tier) if tier is not None else LOCKED_DEEPSEEK_MODEL
+    resolved_base = (api_base or DEFAULT_DEEPSEEK_API_BASE).strip().rstrip("/") or DEFAULT_DEEPSEEK_API_BASE
+    if "deepseek.com" not in resolved_base.lower():
+        resolved_base = DEFAULT_DEEPSEEK_API_BASE
+
+    kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "base_url": resolved_base,
+        "model": resolved_model,
+        "max_tokens": max(1, int(max_tokens)),
+        "timeout": float(timeout),
+        "max_retries": 0,
+    }
+    if resolved_model != CORE_DECISION_MODEL:
+        kwargs["temperature"] = 0.0
+
+    inner = effective_cls(**kwargs)
     if real_cls is not None and effective_cls is real_cls:
         return GuardedChatModel(inner, max_tokens=int(max_tokens))
     return inner
+
+
+def build_subagent_model(
+    *,
+    api_key: str,
+    api_base: str | None = None,
+    max_tokens: int = SUBAGENT_MAX_TOKENS,
+    timeout: float = SUBAGENT_TIMEOUT_SECONDS,
+    client_cls: Any | None = None,
+) -> Any:
+    """Build the specialist sub-agent client (``deepseek-chat``, 150 tok, 12s)."""
+    return build_chat_model(
+        api_key=api_key,
+        api_base=api_base,
+        tier="subagent",
+        max_tokens=max_tokens,
+        timeout=timeout,
+        client_cls=client_cls,
+    )
+
+
+def build_core_decision_model(
+    *,
+    api_key: str,
+    api_base: str | None = None,
+    max_tokens: int = CORE_DECISION_MAX_TOKENS,
+    timeout: float = CORE_DECISION_TIMEOUT_SECONDS,
+    client_cls: Any | None = None,
+) -> Any:
+    """Build the central decision core client (``deepseek-reasoner``, 200 tok, 20s)."""
+    return build_chat_model(
+        api_key=api_key,
+        api_base=api_base,
+        tier="core",
+        max_tokens=max_tokens,
+        timeout=timeout,
+        client_cls=client_cls,
+    )
+
+
+def extract_response_text(response: Any) -> str:
+    """Extract clean text from a LangChain/OpenAI/DeepSeek response object."""
+    if response is None:
+        return ""
+    if isinstance(response, str):
+        return response.strip()
+    raw_content = getattr(response, "content", None)
+    if isinstance(raw_content, list):
+        text = "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in raw_content
+        ).strip()
+    else:
+        text = str(raw_content or "").strip()
+    if text:
+        return text
+    additional = getattr(response, "additional_kwargs", None)
+    if isinstance(additional, dict):
+        return str(additional.get("reasoning_content") or "").strip()
+    return ""
 
 
 def format_rag_bullets(context: str | None, *, limit: int = 3, max_chars: int = 420) -> str:

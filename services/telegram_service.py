@@ -100,6 +100,128 @@ def format_guardian_action_message(
     )
 
 
+def format_intelligence_core_verdict_message(
+    *,
+    broker: str,
+    symbol: str,
+    market_report: dict[str, Any],
+    strategy_report: dict[str, Any],
+    backtest_report: dict[str, Any],
+    risk_report: dict[str, Any],
+    core_decision: dict[str, Any],
+    timestamp_utc: str | None = None,
+) -> str:
+    """Render a concise HTML Telegram summary of all 4 sub-agents + Trading Intelligence Core."""
+    esc = html.escape
+    ts = str(timestamp_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
+    final_dec = str(core_decision.get("final_decision") or "SKIP").upper()
+    icon = "🟢" if final_dec == "EXECUTE_LONG" else ("🔴" if final_dec == "EXECUTE_SHORT" else "⚪")
+    wr = float(backtest_report.get("historical_win_rate") or 0.0) * 100.0
+    exp = float(backtest_report.get("expectancy_score") or 0.0)
+    sl_pct = float(core_decision.get("sl_roi") or 0.0) * 100.0
+    tp1_pct = float(core_decision.get("tp1_roi") or 0.0) * 100.0
+    margin = float(core_decision.get("margin_usdt") or 0.0)
+    lev = int(core_decision.get("leverage") or 5)
+    conf = float(core_decision.get("confidence") or 0.0)
+
+    return (
+        f"{icon} <b>Trading Intelligence Core</b> | {esc(str(broker or '').upper())} | {esc(str(symbol or '').upper())}\n"
+        f"• <b>Final:</b> {esc(final_dec)} ({esc(str(core_decision.get('strategy_mode') or 'TREND_FOLLOW'))}) | "
+        f"Margin: ${margin:.2f} @ {lev}x | SL: {sl_pct:.1f}% / TP1: {tp1_pct:.1f}% | Conf: {conf:.2f}\n"
+        f"• <b>Market Agent:</b> {esc(str(market_report.get('regime') or '?'))} "
+        f"({esc(str(market_report.get('directional_bias') or '?'))}, liq={esc(str(market_report.get('liquidity_quality') or '?'))})\n"
+        f"• <b>Strategy Agent:</b> {esc(str(strategy_report.get('recommended_setup') or '?'))} "
+        f"via {esc(str(strategy_report.get('entry_trigger_type') or '?'))}\n"
+        f"• <b>Backtest/RAG:</b> WR {wr:.0f}% | Exp {exp:+.3f} | "
+        f"W/L {int(backtest_report.get('similar_wins') or 0)}/{int(backtest_report.get('similar_losses') or 0)}\n"
+        f"• <b>Risk Auditor:</b> {esc(str(risk_report.get('clearance') or '?'))} "
+        f"(${float(risk_report.get('approved_margin_usdt') or 0.0):.2f})\n"
+        f"• <b>Core Reason:</b> {esc(str(core_decision.get('core_reasoning') or 'n/a')[:220])}\n"
+        f"• <i>{esc(ts)}</i>"
+    )
+
+
+def format_trade_closed_hint_message(
+    *,
+    broker: str,
+    symbol: str,
+    side: str,
+    exit_reason: str,
+    net_pnl: float,
+    roi_pct: float,
+    qdrant_ingested: bool = True,
+    learned_rules: int = 0,
+    policy_updated: bool = False,
+    timestamp_utc: str | None = None,
+) -> str:
+    """Render a concise Telegram hint when a LIVE position closes + Qdrant/policy updates."""
+    esc = html.escape
+    ts = str(timestamp_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
+    icon = "✅" if float(net_pnl) >= 0 else "🛑"
+    return (
+        f"{icon} <b>Position Closed &amp; Qdrant Updated</b>\n"
+        f"• <b>Pair:</b> {esc(str(broker or '').upper())} | {esc(str(symbol or '').upper())} ({esc(str(side or '').upper())})\n"
+        f"• <b>Exit:</b> {esc(str(exit_reason or 'CLOSE').upper())} | "
+        f"Net PnL: {float(net_pnl):+.4f} USDT ({float(roi_pct):+.2f}% ROI)\n"
+        f"• <b>Memory &amp; Learning:</b> Qdrant={'synced' if qdrant_ingested else 'skipped'} | "
+        f"New Lessons={int(learned_rules)} | Policy Updated={'YES' if policy_updated else 'NO'}\n"
+        f"• <i>{esc(ts)}</i>"
+    )
+
+
+def format_strategy_switch_hint_message(
+    *,
+    trigger: str,
+    strategy_mode: str,
+    allowed_sides: list[str],
+    reason: str,
+    timestamp_utc: str | None = None,
+) -> str:
+    """Render a concise Telegram hint when Self-Improvement / Supervisor updates strategy policy."""
+    esc = html.escape
+    ts = str(timestamp_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
+    sides_txt = ", ".join(str(s).upper() for s in (allowed_sides or [])) or "NONE"
+    return (
+        f"🧠 <b>Strategy / Policy Updated</b>\n"
+        f"• <b>Trigger:</b> {esc(str(trigger or 'self_improvement'))}\n"
+        f"• <b>Mode:</b> {esc(str(strategy_mode or 'ACTIVE'))} | <b>Allowed Sides:</b> {esc(sides_txt)}\n"
+        f"• <b>Summary:</b> {esc(str(reason or 'policy hot-reloaded')[:240])}\n"
+        f"• <i>{esc(ts)}</i>"
+    )
+
+
+def format_status_heartbeat_message(
+    *,
+    engine_status: str,
+    active_sessions: list[str],
+    monitored_coins: int,
+    open_positions_count: int,
+    positions_by_broker: dict[str, int],
+    unrealized_pnl_usdt: float,
+    llm_calls_today: int = 0,
+    llm_max_calls: int = 30,
+    llm_cost_usd: float = 0.0,
+    llm_max_cost_usd: float = 0.25,
+    timestamp_utc: str | None = None,
+) -> str:
+    """Render the periodic non-blocking Telegram status heartbeat."""
+    esc = html.escape
+    ts = str(timestamp_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
+    sessions_txt = ", ".join(active_sessions) if active_sessions else "OFF_PEAK"
+    broker_txt = ", ".join(
+        f"{str(k).upper()}:{int(v)}" for k, v in sorted((positions_by_broker or {}).items())
+    ) or "NONE"
+    return (
+        f"💓 <b>Trading Engine Heartbeat</b> | {esc(str(engine_status or 'ALIVE').upper())}\n"
+        f"• <b>Sessions (UTC):</b> {esc(sessions_txt)} | <b>Monitored Coins:</b> {int(monitored_coins)}\n"
+        f"• <b>Open LIVE Positions:</b> {int(open_positions_count)} ({esc(broker_txt)})\n"
+        f"• <b>Unrealized PnL:</b> {float(unrealized_pnl_usdt):+.2f} USDT\n"
+        f"• <b>Daily LLM Budget:</b> {int(llm_calls_today)}/{int(llm_max_calls)} calls "
+        f"(${float(llm_cost_usd):.3f}/${float(llm_max_cost_usd):.2f})\n"
+        f"• <i>{esc(ts)}</i>"
+    )
+
+
 def _write_telegram_audit_row(
     db_path: str,
     *,
@@ -482,6 +604,156 @@ class TelegramService:
             )
         except Exception as e:
             logger.warning(f"send_guardian_action failed (non-blocking): {e}")
+            return False
+
+
+    async def send_intelligence_core_verdict(
+        self,
+        *,
+        broker: str,
+        symbol: str,
+        market_report: dict[str, Any],
+        strategy_report: dict[str, Any],
+        backtest_report: dict[str, Any],
+        risk_report: dict[str, Any],
+        core_decision: dict[str, Any],
+        timestamp_utc: str | None = None,
+    ) -> bool:
+        """Send + audit a concise 5-agent Trading Intelligence Core verdict hint."""
+        try:
+            text = format_intelligence_core_verdict_message(
+                broker=broker,
+                symbol=symbol,
+                market_report=market_report,
+                strategy_report=strategy_report,
+                backtest_report=backtest_report,
+                risk_report=risk_report,
+                core_decision=core_decision,
+                timestamp_utc=timestamp_utc,
+            )
+            final_dec = str(core_decision.get("final_decision") or "SKIP").upper()
+            side = "LONG" if "LONG" in final_dec else ("SHORT" if "SHORT" in final_dec else "SKIP")
+            return await self.send_html_messages(
+                [text],
+                symbol=str(symbol or "").upper() or None,
+                side=side,
+                order_id=f"intel_core:{str(broker or '').lower()}:{str(symbol or '').upper()}:{final_dec}",
+            )
+        except Exception as e:
+            logger.warning(f"send_intelligence_core_verdict failed (non-blocking): {e}")
+            return False
+
+    async def send_trade_closed_hint(
+        self,
+        *,
+        broker: str,
+        symbol: str,
+        side: str,
+        exit_reason: str,
+        net_pnl: float,
+        roi_pct: float,
+        qdrant_ingested: bool = True,
+        learned_rules: int = 0,
+        policy_updated: bool = False,
+        dedup_id: str | None = None,
+        timestamp_utc: str | None = None,
+    ) -> bool:
+        """Send + audit a concise Telegram hint on position close + Qdrant learning."""
+        try:
+            key = f"closed:{dedup_id or f'{broker}:{symbol}:{side}:{exit_reason}:{net_pnl:.4f}'}"
+            if self._already_sent(key):
+                return False
+            text = format_trade_closed_hint_message(
+                broker=broker,
+                symbol=symbol,
+                side=side,
+                exit_reason=exit_reason,
+                net_pnl=net_pnl,
+                roi_pct=roi_pct,
+                qdrant_ingested=qdrant_ingested,
+                learned_rules=learned_rules,
+                policy_updated=policy_updated,
+                timestamp_utc=timestamp_utc,
+            )
+            sent = await self.send_html_messages(
+                [text],
+                symbol=str(symbol or "").upper() or None,
+                side=str(side or "").upper() or None,
+                order_id=key,
+            )
+            if sent:
+                self._mark_sent(key)
+            return sent
+        except Exception as e:
+            logger.warning(f"send_trade_closed_hint failed (non-blocking): {e}")
+            return False
+
+    async def send_strategy_switch_hint(
+        self,
+        *,
+        trigger: str,
+        strategy_mode: str,
+        allowed_sides: list[str],
+        reason: str,
+        timestamp_utc: str | None = None,
+    ) -> bool:
+        """Send + audit a concise Telegram hint on strategy/policy change."""
+        try:
+            text = format_strategy_switch_hint_message(
+                trigger=trigger,
+                strategy_mode=strategy_mode,
+                allowed_sides=allowed_sides,
+                reason=reason,
+                timestamp_utc=timestamp_utc,
+            )
+            return await self.send_html_messages(
+                [text],
+                symbol="POLICY",
+                side="UPDATE",
+                order_id=f"policy_switch:{str(trigger or 'self_improve')}:{str(strategy_mode or 'ACTIVE')}",
+            )
+        except Exception as e:
+            logger.warning(f"send_strategy_switch_hint failed (non-blocking): {e}")
+            return False
+
+    async def send_status_heartbeat(
+        self,
+        *,
+        engine_status: str,
+        active_sessions: list[str],
+        monitored_coins: int,
+        open_positions_count: int,
+        positions_by_broker: dict[str, int],
+        unrealized_pnl_usdt: float,
+        llm_calls_today: int = 0,
+        llm_max_calls: int = 30,
+        llm_cost_usd: float = 0.0,
+        llm_max_cost_usd: float = 0.25,
+        timestamp_utc: str | None = None,
+    ) -> bool:
+        """Send + audit a periodic Telegram status heartbeat."""
+        try:
+            text = format_status_heartbeat_message(
+                engine_status=engine_status,
+                active_sessions=active_sessions,
+                monitored_coins=monitored_coins,
+                open_positions_count=open_positions_count,
+                positions_by_broker=positions_by_broker,
+                unrealized_pnl_usdt=unrealized_pnl_usdt,
+                llm_calls_today=llm_calls_today,
+                llm_max_calls=llm_max_calls,
+                llm_cost_usd=llm_cost_usd,
+                llm_max_cost_usd=llm_max_cost_usd,
+                timestamp_utc=timestamp_utc,
+            )
+            return await self.send_html_messages(
+                [text],
+                symbol="HEARTBEAT",
+                side="STATUS",
+                order_id=f"heartbeat:{datetime.now(timezone.utc).strftime('%Y%m%d%H%M')}",
+            )
+        except Exception as e:
+            logger.warning(f"send_status_heartbeat failed (non-blocking): {e}")
             return False
 
 

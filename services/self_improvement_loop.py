@@ -203,6 +203,8 @@ class SelfImprovementLoop:
                     )
                     # Ingest every closed trade (LIVE + DEMO) into Qdrant at zero
                     # LLM cost; only a LIVE close may trigger the DeepSeek graph.
+                    recent_closed: list[dict[str, Any]] = []
+                    qdrant_synced = False
                     try:
                         from services.qdrant_rag_memory import get_qdrant_rag_memory
 
@@ -214,15 +216,20 @@ class SelfImprovementLoop:
                         await asyncio.to_thread(
                             lambda: [rag.upsert_trade(t) for t in recent_closed]
                         )
+                        qdrant_synced = True
                     except Exception as sync_err:
                         logger.debug("close-trigger Qdrant sync skipped: %s", sync_err)
                     # Immediate Post-SL forensic learning: extract a rule, store
                     # it in Qdrant + policy, and lock the losing (symbol, side).
+                    learned = 0
                     try:
                         from services.post_sl_agent import get_post_sl_agent
 
-                        learned = await get_post_sl_agent(self.settings).learn_from_closed(
-                            recent_closed
+                        learned = int(
+                            await get_post_sl_agent(self.settings).learn_from_closed(
+                                recent_closed
+                            )
+                            or 0
                         )
                         if learned:
                             logger.info(
@@ -231,7 +238,63 @@ class SelfImprovementLoop:
                     except Exception as psl_err:
                         logger.debug("post_sl learn skipped: %s", psl_err)
                     if closed_live:
-                        await self.run_once("live_position_closed")
+                        si_result = await self.run_once("live_position_closed")
+                        policy_updated = bool((si_result or {}).get("policy_updated"))
+                        tg = self.telegram_service
+                        if tg is not None and hasattr(tg, "send_trade_closed_hint"):
+                            for key in sorted(closed_live):
+                                parts = str(key).split(":")
+                                c_broker = parts[0] if len(parts) > 0 else "live"
+                                c_sym = parts[1] if len(parts) > 1 else str(key)
+                                c_side = parts[2] if len(parts) > 2 else "UNKNOWN"
+                                matched = next(
+                                    (
+                                        t
+                                        for t in recent_closed
+                                        if str(t.get("symbol") or "").upper() == c_sym.upper()
+                                    ),
+                                    {},
+                                )
+                                try:
+                                    await tg.send_trade_closed_hint(
+                                        broker=c_broker,
+                                        symbol=c_sym,
+                                        side=c_side,
+                                        exit_reason=str(matched.get("exit_reason") or "CLOSED"),
+                                        net_pnl=float(
+                                            matched.get(
+                                                "net_realized_pnl",
+                                                matched.get("net_pnl", 0.0),
+                                            )
+                                            or 0.0
+                                        ),
+                                        roi_pct=float(matched.get("roi_pct") or 0.0),
+                                        qdrant_ingested=qdrant_synced,
+                                        learned_rules=learned,
+                                        policy_updated=policy_updated,
+                                        dedup_id=str(
+                                            matched.get("trade_id")
+                                            or matched.get("exit_order_id")
+                                            or f"{key}:{int(time.time() // 60)}"
+                                        ),
+                                    )
+                                except Exception as tg_err:
+                                    logger.debug("trade_closed_hint skipped: %s", tg_err)
+                        if policy_updated and tg is not None and hasattr(tg, "send_strategy_switch_hint"):
+                            try:
+                                policy_now = load_policy()
+                                await tg.send_strategy_switch_hint(
+                                    trigger="live_position_closed",
+                                    strategy_mode=str(policy_now.get("strategy_mode") or "ACTIVE"),
+                                    allowed_sides=list(policy_now.get("allowed_sides") or []),
+                                    reason=str(
+                                        (si_result or {}).get("summary")
+                                        or (si_result or {}).get("reason")
+                                        or "policy hot-reloaded after live close"
+                                    ),
+                                )
+                            except Exception as tg_err:
+                                logger.debug("strategy_switch_hint skipped: %s", tg_err)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
