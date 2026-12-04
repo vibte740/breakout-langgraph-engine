@@ -756,6 +756,141 @@ class TelegramService:
             logger.warning(f"send_status_heartbeat failed (non-blocking): {e}")
             return False
 
+    async def send_learned_lesson(
+        self,
+        *,
+        source: str,
+        narrative: str,
+        symbol: str = "",
+        side: str = "",
+        net_pnl: float | None = None,
+        stats_summary: str = "",
+        rule_applied: str = "",
+        dedup_id: str | None = None,
+        timestamp_utc: str | None = None,
+    ) -> bool:
+        """Send + audit a Telegram alert whenever a new lesson is learned from trades."""
+        try:
+            key = f"lesson:{dedup_id or f'{source}:{symbol}:{side}:{narrative[:80]}'}"
+            if self._already_sent(key):
+                return False
+            text = format_learned_lesson_message(
+                source=source,
+                narrative=narrative,
+                symbol=symbol,
+                side=side,
+                net_pnl=net_pnl,
+                stats_summary=stats_summary,
+                rule_applied=rule_applied,
+                timestamp_utc=timestamp_utc,
+            )
+            sent = await self.send_html_messages(
+                [text],
+                symbol=str(symbol or "LESSON").upper(),
+                side=str(side or "LEARNED").upper(),
+                order_id=key[:120],
+            )
+            if sent:
+                self._mark_sent(key)
+            return sent
+        except Exception as e:
+            logger.warning(f"send_learned_lesson failed (non-blocking): {e}")
+            return False
+
+    async def send_learned_lessons_digest(
+        self,
+        *,
+        lessons: list[dict[str, Any]],
+        trigger: str = "scheduled",
+        scanned_trades: int = 0,
+        dedup_id: str | None = None,
+        timestamp_utc: str | None = None,
+    ) -> bool:
+        """Send a grouped Telegram digest when >3 new lessons are learned in one scan."""
+        if not lessons:
+            return False
+        try:
+            key = f"lesson_digest:{dedup_id or datetime.now(timezone.utc).strftime('%Y%m%d%H%M')}"
+            if self._already_sent(key):
+                return False
+            text = format_learned_lessons_digest(
+                lessons=lessons,
+                trigger=trigger,
+                scanned_trades=scanned_trades,
+                timestamp_utc=timestamp_utc,
+            )
+            sent = await self.send_html_messages(
+                [text],
+                symbol="LESSONS",
+                side="DIGEST",
+                order_id=key[:120],
+            )
+            if sent:
+                self._mark_sent(key)
+            return sent
+        except Exception as e:
+            logger.warning(f"send_learned_lessons_digest failed (non-blocking): {e}")
+            return False
+
+
+def format_learned_lesson_message(
+    *,
+    source: str,
+    narrative: str,
+    symbol: str = "",
+    side: str = "",
+    net_pnl: float | None = None,
+    stats_summary: str = "",
+    rule_applied: str = "",
+    timestamp_utc: str | None = None,
+) -> str:
+    """Format a single newly learned trade lesson as Telegram HTML."""
+    ts = timestamp_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    src_label = html.escape(str(source or "Older Trades Audit"))
+    lines = [f"📚 <b>New Lesson Learned — {src_label}</b>"]
+    if symbol:
+        sym_str = html.escape(str(symbol).upper())
+        side_str = f" ({html.escape(str(side).upper())})" if side else ""
+        lines.append(f"• <b>Asset:</b> <code>{sym_str}</code>{side_str}")
+    if net_pnl is not None:
+        lines.append(f"• <b>Net PnL:</b> <code>{float(net_pnl):+.2f} USDT</code>")
+    if stats_summary:
+        lines.append(f"• <b>Evidence:</b> {html.escape(str(stats_summary))}")
+    lines.append(f"• <b>Lesson:</b> {html.escape(str(narrative or '').strip()[:500])}")
+    if rule_applied:
+        lines.append(f"• <b>Guard / Rule:</b> <code>{html.escape(str(rule_applied)[:220])}</code>")
+    lines.append(f"• <b>Time:</b> {html.escape(ts)}")
+    return "\n".join(lines)
+
+
+def format_learned_lessons_digest(
+    *,
+    lessons: list[dict[str, Any]],
+    trigger: str = "scheduled",
+    scanned_trades: int = 0,
+    timestamp_utc: str | None = None,
+) -> str:
+    """Format multiple newly learned lessons into a single concise Telegram HTML digest."""
+    ts = timestamp_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    header = (
+        f"📚 <b>New Lessons Learned ({len(lessons)}) — {html.escape(str(trigger))}</b>\n"
+        f"<i>Scanned {int(scanned_trades)} older closed trades • {html.escape(ts)}</i>"
+    )
+    items: list[str] = [header]
+    for idx, lesson in enumerate(lessons[:10], start=1):
+        sym = str(lesson.get("symbol") or "").upper()
+        side = str(lesson.get("side") or "").upper()
+        prefix = f"<code>{html.escape(sym)}</code> {html.escape(side)} — " if sym else ""
+        text = html.escape(str(lesson.get("narrative") or lesson.get("reason") or "").strip()[:220])
+        rule = str(lesson.get("rule_applied") or "").strip()
+        line = f"\n<b>{idx}.</b> {prefix}{text}"
+        if rule:
+            line += f"\n    ↳ Guard: <code>{html.escape(rule[:120])}</code>"
+        items.append(line)
+    if len(lessons) > 10:
+        items.append(f"\n<i>…and {len(lessons) - 10} more new lessons recorded in memory.</i>")
+    return "\n".join(items)
+
 
 _telegram_service: TelegramService | None = None
 

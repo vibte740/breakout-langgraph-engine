@@ -239,6 +239,22 @@ class PostSLAgent:
             "POST_SL_LEARNED | symbol=%s side=%s flags=%s same_side=%d",
             trade.get("symbol"), side, flags, self._same_side_sl[side],
         )
+        # 5. Immediate Telegram notification for newly learned lesson (deduplicated).
+        try:
+            from services.lesson_notifier import get_lesson_notifier
+
+            await get_lesson_notifier(settings=self.settings).notify_lesson(
+                {
+                    "source": "Post-SL Forensic",
+                    "symbol": str(trade.get("symbol") or symbol),
+                    "side": side,
+                    "net_pnl": rule["net_pnl"],
+                    "narrative": narrative,
+                    "rule_applied": ", ".join(flags) if flags else "post_sl_rule",
+                }
+            )
+        except Exception as notify_exc:
+            logger.debug("post_sl lesson Telegram notification skipped: %s", notify_exc)
         return True
 
     async def _deepseek_narrative(

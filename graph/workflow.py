@@ -723,6 +723,24 @@ class BreakoutEngine:
                 self_improver = None
                 logger.warning(f"SELF_IMPROVEMENT_START_FAILED: {si_err}")
 
+        # Scheduled & real-time Telegram notifier for newly learned lessons from older trades.
+        lesson_notifier = None
+        if bool(getattr(settings, "lesson_notifier_enabled", True)):
+            try:
+                from services.lesson_notifier import get_lesson_notifier
+                from services.telegram_service import get_telegram_service
+
+                ln_tg = await get_telegram_service()
+                lesson_notifier = get_lesson_notifier(
+                    settings=settings,
+                    gateway=getattr(guardian, "gateway", None),
+                    telegram_service=ln_tg,
+                )
+                await lesson_notifier.start()
+            except Exception as ln_err:
+                lesson_notifier = None
+                logger.warning(f"LESSON_NOTIFIER_START_FAILED: {ln_err}")
+
         # 24/7 1:1 Live-Realistic Demo Practice & Qdrant RAG Training Lab.
         if bool(getattr(settings, "demo_training_lab_enabled", True)):
             try:
@@ -1128,6 +1146,11 @@ class BreakoutEngine:
                     await self_improver.stop()
                 except Exception as si_stop_err:
                     logger.warning(f"SELF_IMPROVEMENT_STOP_FAILED: {si_stop_err}")
+            if lesson_notifier is not None:
+                try:
+                    await lesson_notifier.stop()
+                except Exception as ln_stop_err:
+                    logger.warning(f"LESSON_NOTIFIER_STOP_FAILED: {ln_stop_err}")
             if demo_lab is not None:
                 try:
                     await demo_lab.stop()

@@ -852,6 +852,28 @@ Return EXACT JSON only:
                 notified = bool(await telegram_service.send_html_messages([text]))
             except Exception as exc:
                 logger.warning("self-improvement Telegram failed: %s", exc)
+
+        # Notify Telegram for any newly learned self-improvement lesson even if no policy field mutated.
+        if entry.get("diagnosis_summary"):
+            try:
+                from services.lesson_notifier import get_lesson_notifier
+
+                lesson_sent = await get_lesson_notifier(
+                    telegram_service=telegram_service
+                ).notify_lesson(
+                    {
+                        "source": "Self-Improvement Audit",
+                        "symbol": "",
+                        "side": "",
+                        "net_pnl": None,
+                        "stats_summary": f"Trigger={entry['trigger']}, Failures={', '.join(entry['failures']) or 'none'}",
+                        "narrative": str(entry["diagnosis_summary"]),
+                        "rule_applied": str(entry.get("expected_impact") or "policy_review")[:160],
+                    }
+                )
+                notified = notified or bool(lesson_sent)
+            except Exception as ln_exc:
+                logger.debug("self-improvement lesson notifier skipped: %s", ln_exc)
         return {
             "changes": changes,
             "applied_path": str(path),

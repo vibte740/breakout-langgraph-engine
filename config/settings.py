@@ -285,6 +285,22 @@ class Settings(BaseSettings):
         default=14400.0,
         description="Emergency LLM diagnosis cadence (4 hours)",
     )
+    lesson_notifier_enabled: bool = Field(
+        default=True,
+        description="Enable scheduled & real-time Telegram notifications for newly learned trade lessons",
+    )
+    lesson_notify_interval_seconds: float = Field(
+        default=3600.0,
+        description="Recurring schedule interval (seconds) to mine older trades for newly learned lessons",
+    )
+    lesson_notify_lookback_trades: int = Field(
+        default=100,
+        description="Number of older closed trades scanned per scheduled lesson audit",
+    )
+    lesson_notify_max_per_tick: int = Field(
+        default=5,
+        description="Max individual Telegram lesson messages per tick before grouping into a digest",
+    )
     webhook_cooldown_seconds: int = Field(default=900, description="Per-symbol cooldown between webhook dispatches (any direction)")
     use_closed_candles: bool = Field(default=True, description="Evaluate only fully closed candles (excludes forming candle)")
     default_leverage: int = Field(default=5, description="Default perpetual leverage (5x isolated, hard capped)")
