@@ -310,13 +310,10 @@ class CoinUniverseService:
                 continue
 
             base_asset, perp_ccxt, perp_ticker = norm
-            from services.risk_guards import evaluate_symbol_prefilter
-
-            pf_res = evaluate_symbol_prefilter(perp_ticker)
-            if not pf_res["approved"] or is_low_cap_memecoin(perp_ticker):
+            if is_low_cap_memecoin(perp_ticker):
                 rejected_count += 1
                 logger.info(
-                    f"Rejected {perp_ticker} ({item['source']}): {pf_res['reason'] if not pf_res['approved'] else 'low-cap/memecoin blocklist'}"
+                    f"Rejected {perp_ticker} ({item['source']}): low-cap/memecoin blocklist"
                 )
                 continue
 
@@ -481,9 +478,7 @@ class CoinUniverseService:
                 base_asset, perp_ccxt, perp_ticker = norm
                 if perp_ccxt in skip:
                     continue
-                from services.risk_guards import evaluate_symbol_prefilter
-
-                if not evaluate_symbol_prefilter(perp_ticker)["approved"] or is_low_cap_memecoin(perp_ticker):
+                if is_low_cap_memecoin(perp_ticker):
                     continue
                 try:
                     quote_vol = float(tk.get("quoteVolume") or 0.0)

@@ -9,7 +9,10 @@ All live routes are constrained to:
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import threading
 from typing import Iterable
 
 HARD_MAX_LEVERAGE = 5
@@ -391,51 +394,29 @@ def check_lightweight_fluctuation(
 
 
 # ---------------------------------------------------------------------------
-# Fast Purely In-Memory Trade Execution Pre-Filter Node (< 0.05ms, zero I/O)
+# Fast Purely In-Memory UTC+3 Hour-of-Day & Rolling Hourly Loss Guardrail
 # ---------------------------------------------------------------------------
 
-SYMBOL_BLACKLISTED_HARD = "SYMBOL_BLACKLISTED_HARD"
-SYMBOL_BLACKLISTED_SECONDARY = "SYMBOL_BLACKLISTED_SECONDARY"
+SYMBOL_HOUR_BLOCKLISTED = "SYMBOL_HOUR_BLOCKLISTED"
+UTC3_TZ = timezone(timedelta(hours=3))
 
-HARD_BLACKLIST: frozenset[str] = frozenset(
-    {
-        "INIT",
-        "XRP",
-        "WLD",
-        "ADA",
-        "ONDO",
-        "AVAX",
-        "DOGE",
-        "FIL",
-        "ETC",
-        "BTC",
-        "ZEC",
-        "SKY",
-        "1000PEPE",
-        "PEPE",  # OKX alias for 1000PEPE
-        "ARB",
-    }
-)
+# Per-symbol blocked UTC+3 hours (0-23). Healthy hours stay open for trading
+# (e.g., XRP at 15:00 UTC+3, HYPE at 02:00 UTC+3).
+DEFAULT_SYMBOL_BLOCKED_HOURS_UTC3: dict[str, frozenset[int]] = {
+    "INIT": frozenset({22}),
+    "PIEVERSE": frozenset({18, 19, 20}),
+    "XRP": frozenset({1, 17}),
+    "FIL": frozenset({23, 0}),
+    "HYPE": frozenset({8, 16, 17}),
+    "AVAX": frozenset({0, 16, 18}),
+}
 
-SECONDARY_BLACKLIST: frozenset[str] = frozenset(
-    {
-        "TRX",
-        "SEI",
-        "LIT",
-        "BTW",
-        "VVV",
-        "BNB",
-        "BLUR",
-        "MNT",
-        "JUP",
-        "AAVE",
-        "NEAR",
-        "QNT",
-        "MORPHO",
-        "JST",
-        "XAU",
-    }
-)
+DEFAULT_HOURLY_MAX_LOSSES = 2
+DEFAULT_HOURLY_MIN_NET_PNL = -3.0
+
+_HOURLY_LOSS_LOCK = threading.Lock()
+# Maps base_asset -> list of (utc_timestamp_seconds, net_pnl, exit_reason)
+_HOURLY_OUTCOMES: dict[str, list[tuple[float, float, str]]] = {}
 
 
 def normalize_base_asset(symbol: str | None) -> str:
@@ -466,31 +447,189 @@ def normalize_base_asset(symbol: str | None) -> str:
     return raw
 
 
+def _parse_hour_tokens(spec: str) -> frozenset[int]:
+    hours: set[int] = set()
+    for part in str(spec or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a_raw, b_raw = tok.split("-", 1)
+            try:
+                a, b = int(a_raw.strip()), int(b_raw.strip())
+            except ValueError:
+                continue
+            if 0 <= a <= 23 and 0 <= b <= 23:
+                if a <= b:
+                    hours.update(range(a, b + 1))
+                else:
+                    hours.update(range(a, 24))
+                    hours.update(range(0, b + 1))
+        else:
+            try:
+                h = int(tok)
+            except ValueError:
+                continue
+            if 0 <= h <= 23:
+                hours.add(h)
+    return frozenset(hours)
+
+
+def parse_symbol_blocked_hours_utc3(spec: str | None = None) -> dict[str, frozenset[int]]:
+    """Parse ``SYMBOL_BLOCKED_HOURS_UTC3`` env (JSON or ``SYM:1,17;SYM2:18-20``) over defaults."""
+    merged: dict[str, frozenset[int]] = dict(DEFAULT_SYMBOL_BLOCKED_HOURS_UTC3)
+    raw = str(
+        os.getenv("SYMBOL_BLOCKED_HOURS_UTC3", "") if spec is None else spec
+    ).strip()
+    if not raw:
+        return merged
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                for sym, val in obj.items():
+                    base = normalize_base_asset(sym)
+                    if not base:
+                        continue
+                    if isinstance(val, list):
+                        hrs = frozenset(int(h) for h in val if 0 <= int(h) <= 23)
+                    else:
+                        hrs = _parse_hour_tokens(str(val))
+                    merged[base] = hrs
+                return merged
+        except Exception:
+            return merged
+    for entry in raw.split(";"):
+        entry = entry.strip()
+        if not entry or ":" not in entry:
+            continue
+        sym_raw, hrs_raw = entry.split(":", 1)
+        base = normalize_base_asset(sym_raw)
+        if base:
+            merged[base] = _parse_hour_tokens(hrs_raw)
+    return merged
+
+
+def _remaining_minutes_for_window(now_utc3: datetime, blocked_hours: frozenset[int]) -> tuple[int, str]:
+    """Return ``(remaining_minutes, window_label)`` until the contiguous blocked window ends."""
+    start_h = now_utc3.hour
+    end_h = start_h
+    checked = 0
+    while ((end_h + 1) % 24) in blocked_hours and checked < 24:
+        end_h = (end_h + 1) % 24
+        checked += 1
+    end_boundary_h = (end_h + 1) % 24
+    extra_hours = checked
+    remaining_min = max(1, (60 - now_utc3.minute) + extra_hours * 60)
+    window_label = f"{start_h:02d}:00-{end_boundary_h:02d}:00 UTC+3"
+    return remaining_min, window_label
+
+
+def record_symbol_trade_outcome(
+    symbol: str | None,
+    net_pnl: float,
+    exit_reason: str = "",
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    """Record a closed trade outcome in memory for the rolling hourly loss/SL standby guard."""
+    base = normalize_base_asset(symbol)
+    if not base:
+        return
+    current = now_utc or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    ts = current.timestamp()
+    cutoff = ts - 7200.0
+    with _HOURLY_LOSS_LOCK:
+        rows = [r for r in _HOURLY_OUTCOMES.get(base, []) if r[0] >= cutoff]
+        rows.append((ts, float(net_pnl), str(exit_reason or "").upper()))
+        _HOURLY_OUTCOMES[base] = rows[-50:]
+
+
+def clear_hourly_loss_tracker() -> None:
+    """Clear the in-memory rolling hourly loss tracker (used in tests)."""
+    with _HOURLY_LOSS_LOCK:
+        _HOURLY_OUTCOMES.clear()
+
+
 def evaluate_symbol_prefilter(
     symbol: str | None,
     *,
+    now_utc: datetime | None = None,
+    blocked_hours_map: dict[str, frozenset[int]] | None = None,
     allow_secondary_override: bool = False,
 ) -> dict[str, object]:
-    """Purely in-memory trade execution pre-filter node.
+    """Purely in-memory UTC+3 Hour-of-Day & Rolling Hourly Loss/SL Symbol Guardrail.
 
-    Returns ``{"approved": bool, "normalized_symbol": "<BASE>", "reason": "<CODE>"}``
-    without modifying leverage, position size, or SL/TP levels.
+    Never permanently bans a symbol 24/7; blocks only during configured UTC+3 bad
+    hours or for the remainder of the current UTC+3 hour after an hourly loss/SL
+    cluster. Never modifies leverage, position size, or SL/TP levels.
     """
+    _ = allow_secondary_override  # retained for call-site signature compatibility
     base = normalize_base_asset(symbol)
-    if base in HARD_BLACKLIST:
+    current = now_utc or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    now_utc3 = current.astimezone(UTC3_TZ)
+    hour_utc3 = now_utc3.hour
+
+    if not base:
+        return {
+            "approved": True,
+            "normalized_symbol": "",
+            "reason": "OK",
+            "hour_utc3": hour_utc3,
+            "remaining_minutes": 0,
+            "window": "",
+        }
+
+    # 1. Per-symbol UTC+3 hour-of-day guardrail
+    rules = blocked_hours_map if blocked_hours_map is not None else parse_symbol_blocked_hours_utc3()
+    blocked_hours = rules.get(base, frozenset())
+    if hour_utc3 in blocked_hours:
+        rem_min, win_label = _remaining_minutes_for_window(now_utc3, blocked_hours)
         return {
             "approved": False,
             "normalized_symbol": base,
-            "reason": SYMBOL_BLACKLISTED_HARD,
+            "reason": SYMBOL_HOUR_BLOCKLISTED,
+            "hour_utc3": hour_utc3,
+            "remaining_minutes": rem_min,
+            "window": win_label,
         }
-    if base in SECONDARY_BLACKLIST and not allow_secondary_override:
-        return {
-            "approved": False,
-            "normalized_symbol": base,
-            "reason": SYMBOL_BLACKLISTED_SECONDARY,
-        }
+
+    # 2. Rolling hourly loss / SL standby guard (for the remainder of the current UTC+3 hour)
+    hour_start_utc3 = now_utc3.replace(minute=0, second=0, microsecond=0)
+    hour_start_ts = hour_start_utc3.timestamp()
+    cur_ts = current.timestamp()
+    max_losses = int(os.getenv("SYMBOL_HOURLY_MAX_LOSSES", str(DEFAULT_HOURLY_MAX_LOSSES)) or DEFAULT_HOURLY_MAX_LOSSES)
+    min_net_pnl = float(os.getenv("SYMBOL_HOURLY_MIN_NET_PNL", str(DEFAULT_HOURLY_MIN_NET_PNL)) or DEFAULT_HOURLY_MIN_NET_PNL)
+
+    with _HOURLY_LOSS_LOCK:
+        rows = [
+            r for r in _HOURLY_OUTCOMES.get(base, [])
+            if hour_start_ts <= r[0] <= cur_ts
+        ]
+    if rows:
+        loss_count = sum(1 for _, pnl, er in rows if pnl < 0.0 or er == "SL")
+        net_sum = sum(pnl for _, pnl, _ in rows)
+        if loss_count >= max_losses or net_sum <= min_net_pnl:
+            rem_min = max(1, 60 - now_utc3.minute)
+            win_label = f"{hour_utc3:02d}:00-{(hour_utc3 + 1) % 24:02d}:00 UTC+3 (hourly_loss_standby)"
+            return {
+                "approved": False,
+                "normalized_symbol": base,
+                "reason": SYMBOL_HOUR_BLOCKLISTED,
+                "hour_utc3": hour_utc3,
+                "remaining_minutes": rem_min,
+                "window": win_label,
+            }
+
     return {
         "approved": True,
         "normalized_symbol": base,
         "reason": "OK",
+        "hour_utc3": hour_utc3,
+        "remaining_minutes": 0,
+        "window": "",
     }

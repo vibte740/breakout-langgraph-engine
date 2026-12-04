@@ -151,6 +151,13 @@ class PostSLAgent:
                 continue
             exit_reason = str(trade.get("exit_reason") or "").upper()
             net_pnl = _f(trade.get("net_realized_pnl") or trade.get("net_pnl"))
+            if exit_reason == "SL" or net_pnl < 0:
+                try:
+                    from services.risk_guards import record_symbol_trade_outcome
+
+                    record_symbol_trade_outcome(trade.get("symbol"), net_pnl, exit_reason)
+                except Exception:
+                    pass
             if exit_reason != "SL" and net_pnl >= 0:
                 continue
             if await self._post_mortem(trade):

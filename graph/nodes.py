@@ -1236,9 +1236,12 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         pf_res = evaluate_symbol_prefilter(symbol)
         if not pf_res["approved"]:
             logger.info(
-                "PREFILTER_REJECT | %s | %s | reason=%s",
+                "SYMBOL_HOUR_BLOCKLISTED | broker=%s | symbol=%s | hour_utc3=%02d:00 | remaining_min=%s | window=%s | reason=%s",
                 str(exchange_name).upper(),
                 pf_res["normalized_symbol"],
+                int(pf_res.get("hour_utc3") or 0),
+                pf_res.get("remaining_minutes", 0),
+                pf_res.get("window", ""),
                 pf_res["reason"],
             )
             trade_decisions[symbol] = None

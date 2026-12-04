@@ -862,9 +862,12 @@ class OpportunityHunter:
         pf_res = evaluate_symbol_prefilter(pf_sym)
         if not pf_res["approved"]:
             logger.info(
-                "PREFILTER_REJECT | %s | %s | reason=%s",
+                "SYMBOL_HOUR_BLOCKLISTED | broker=%s | symbol=%s | hour_utc3=%02d:00 | remaining_min=%s | window=%s | reason=%s",
                 str(getattr(candidate, "exchange", "") or "UNKNOWN").upper(),
                 pf_res["normalized_symbol"],
+                int(pf_res.get("hour_utc3") or 0),
+                pf_res.get("remaining_minutes", 0),
+                pf_res.get("window", ""),
                 pf_res["reason"],
             )
             return None
@@ -1449,9 +1452,12 @@ class OpportunityHunter:
         pf_res = evaluate_symbol_prefilter(pf_sym)
         if not pf_res["approved"]:
             logger.info(
-                "PREFILTER_REJECT | %s | %s | reason=%s",
+                "SYMBOL_HOUR_BLOCKLISTED | broker=%s | symbol=%s | hour_utc3=%02d:00 | remaining_min=%s | window=%s | reason=%s",
                 str(getattr(candidate, "exchange", "") or "UNKNOWN").upper(),
                 pf_res["normalized_symbol"],
+                int(pf_res.get("hour_utc3") or 0),
+                pf_res.get("remaining_minutes", 0),
+                pf_res.get("window", ""),
                 pf_res["reason"],
             )
             return {"ok": False, "error": str(pf_res["reason"])}
