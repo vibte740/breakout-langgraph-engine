@@ -24,7 +24,7 @@ LOCKED_DEEPSEEK_MODEL = "deepseek-chat"
 # - Sub-agent tier: fast, low-cost structured analysis (150 tokens, 12s timeout)
 # - Core decision tier: central final arbiter synthesis (200 tokens, 20s timeout)
 SUBAGENT_MODEL = "deepseek-chat"
-CORE_DECISION_MODEL = "deepseek-reasoner"
+CORE_DECISION_MODEL = "deepseek/deepseek/deepseek-v4.1-flash"
 SUBAGENT_MAX_TOKENS = 150
 CORE_DECISION_MAX_TOKENS = 200
 SUBAGENT_TIMEOUT_SECONDS = 12.0
@@ -208,10 +208,19 @@ def resolve_tier_model(tier: str = "subagent") -> str:
     """Resolve the DeepSeek model for a two-tier Intelligence Core role.
 
     - ``subagent`` -> ``deepseek-chat`` (Market, Strategy, Backtest, Risk Auditor)
-    - ``core`` / ``reasoner`` / ``pro`` -> ``deepseek-reasoner`` (Trading Intelligence Core)
+    - ``core`` / ``supervisor`` / ``head`` -> ``deepseek/deepseek/deepseek-v4.1-flash`` (Trading Intelligence Core)
     """
     normalized = str(tier or "subagent").strip().lower()
-    if normalized in {"core", "core_decision", "reasoner", "pro", "deepseek-reasoner"}:
+    if normalized in {
+        "core",
+        "core_decision",
+        "supervisor",
+        "head",
+        "reasoner",
+        "pro",
+        "deepseek-reasoner",
+        CORE_DECISION_MODEL.lower(),
+    }:
         return CORE_DECISION_MODEL
     return SUBAGENT_MODEL
 
@@ -245,7 +254,16 @@ def build_chat_model(
     if effective_cls is None:
         raise RuntimeError("ChatOpenAI is unavailable")
 
-    resolved_model = resolve_tier_model(tier) if tier is not None else LOCKED_DEEPSEEK_MODEL
+    if tier is not None:
+        resolved_model = (
+            str(model).strip()
+            if str(tier).strip().lower() in {"core", "core_decision", "supervisor", "head"}
+            and model
+            and str(model).strip()
+            else resolve_tier_model(tier)
+        )
+    else:
+        resolved_model = LOCKED_DEEPSEEK_MODEL
     resolved_base = (api_base or DEFAULT_DEEPSEEK_API_BASE).strip().rstrip("/") or DEFAULT_DEEPSEEK_API_BASE
     if "deepseek.com" not in resolved_base.lower():
         resolved_base = DEFAULT_DEEPSEEK_API_BASE
@@ -258,7 +276,7 @@ def build_chat_model(
         "timeout": float(timeout),
         "max_retries": 0,
     }
-    if resolved_model != CORE_DECISION_MODEL:
+    if resolved_model != "deepseek-reasoner":
         kwargs["temperature"] = 0.0
 
     inner = effective_cls(**kwargs)
@@ -290,14 +308,16 @@ def build_core_decision_model(
     *,
     api_key: str,
     api_base: str | None = None,
+    model: str | None = None,
     max_tokens: int = CORE_DECISION_MAX_TOKENS,
     timeout: float = CORE_DECISION_TIMEOUT_SECONDS,
     client_cls: Any | None = None,
 ) -> Any:
-    """Build the central decision core client (``deepseek-reasoner``, 200 tok, 20s)."""
+    """Build the central decision core client (``deepseek/deepseek/deepseek-v4.1-flash``, 200 tok, 20s)."""
     return build_chat_model(
         api_key=api_key,
         api_base=api_base,
+        model=model or CORE_DECISION_MODEL,
         tier="core",
         max_tokens=max_tokens,
         timeout=timeout,

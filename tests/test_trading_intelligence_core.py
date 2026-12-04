@@ -126,13 +126,13 @@ def test_two_tier_model_routing_config():
     assert sub.max_tokens == SUBAGENT_MAX_TOKENS == 150
     assert sub.timeout == SUBAGENT_TIMEOUT_SECONDS == 12.0
 
-    assert core.model == CORE_DECISION_MODEL == "deepseek-reasoner"
+    assert core.model == CORE_DECISION_MODEL == "deepseek/deepseek/deepseek-v4.1-flash"
     assert core.max_tokens == CORE_DECISION_MAX_TOKENS == 200
     assert core.timeout == CORE_DECISION_TIMEOUT_SECONDS == 20.0
 
     cfg = Settings(_env_file=None, deepseek_api_key="test-key")
     assert cfg.subagent_model == "deepseek-chat"
-    assert cfg.core_decision_model == "deepseek-reasoner"
+    assert cfg.core_decision_model == "deepseek/deepseek/deepseek-v4.1-flash"
     assert cfg.subagent_max_tokens == 150
     assert cfg.core_decision_max_tokens == 200
     assert cfg.subagent_timeout_seconds == 12.0
@@ -268,7 +268,7 @@ async def test_five_agent_stategraph_routes_subagents_to_chat_and_core_to_reason
     trace_by_agent = {t["agent"]: t for t in res["agent_trace"]}
     for name in ("market_agent", "strategy_agent", "backtest_agent", "risk_auditor"):
         assert trace_by_agent[name]["model"] == "deepseek-chat"
-    assert trace_by_agent["trading_intelligence_core"]["model"] == "deepseek-reasoner"
+    assert trace_by_agent["trading_intelligence_core"]["model"] == "deepseek/deepseek/deepseek-v4.1-flash"
 
     # Verify binding decision schema
     core = res["core_decision"]

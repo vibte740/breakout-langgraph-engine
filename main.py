@@ -83,6 +83,8 @@ class EngineRunner:
         logging.info(f"Settings: exchange={get_settings().exchange_id}, "
                      f"market={get_settings().exchange_market_type}, "
                      f"model={get_settings().deepseek_model}, "
+                     f"subagent_model={get_settings().subagent_model}, "
+                     f"supervisor_head_model={get_settings().core_decision_model}, "
                      f"tick_interval={get_settings().tick_trigger_interval_seconds}s")
 
         # Liveness heartbeat & recovery notification on restart

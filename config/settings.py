@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     )
     core_decision_model: str = Field(
         default=CORE_DECISION_MODEL,
-        description="Central Trading Intelligence Core arbiter model (deepseek-reasoner / DeepSeek Pro)",
+        description="Central Trading Intelligence Core supervisor/head model (deepseek/deepseek/deepseek-v4.1-flash)",
     )
     subagent_max_tokens: int = Field(
         default=SUBAGENT_MAX_TOKENS,
@@ -449,9 +449,9 @@ class Settings(BaseSettings):
         self.deepseek_model = resolve_deepseek_model(
             self.deepseek_api_base, self.deepseek_model or DEFAULT_DEEPSEEK_MODEL
         )
-        # Lock two-tier Intelligence Core routing to official DeepSeek models.
+        # Lock sub-agent routing to deepseek-chat; honor CORE_DECISION_MODEL env override for supervisor head.
         self.subagent_model = SUBAGENT_MODEL
-        self.core_decision_model = CORE_DECISION_MODEL
+        self.core_decision_model = (self.core_decision_model or CORE_DECISION_MODEL).strip() or CORE_DECISION_MODEL
         if self.deepseek_timeout <= 0:
             self.deepseek_timeout = 15.0
         if self.subagent_timeout_seconds <= 0:

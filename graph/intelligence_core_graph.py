@@ -783,6 +783,8 @@ def create_intelligence_core_graph(
             timeout=float(getattr(cfg, "subagent_timeout_seconds", SUBAGENT_TIMEOUT_SECONDS) or SUBAGENT_TIMEOUT_SECONDS),
         )
 
+    core_model_name = str(getattr(cfg, "core_decision_model", CORE_DECISION_MODEL) or CORE_DECISION_MODEL).strip()
+
     def _get_core_llm() -> Any:
         if core_llm_factory is not None:
             return core_llm_factory()
@@ -792,6 +794,7 @@ def create_intelligence_core_graph(
         return build_core_decision_model(
             api_key=api_key,
             api_base=getattr(cfg, "deepseek_api_base", None),
+            model=core_model_name,
             max_tokens=int(getattr(cfg, "core_decision_max_tokens", CORE_DECISION_MAX_TOKENS) or CORE_DECISION_MAX_TOKENS),
             timeout=float(getattr(cfg, "core_decision_timeout_seconds", CORE_DECISION_TIMEOUT_SECONDS) or CORE_DECISION_TIMEOUT_SECONDS),
         )
@@ -1050,7 +1053,7 @@ def create_intelligence_core_graph(
             "agent_trace": [
                 {
                     "agent": "trading_intelligence_core",
-                    "model": CORE_DECISION_MODEL,
+                    "model": core_model_name,
                     "verdict": decision["final_decision"],
                     "fallback": decision["fallback"],
                 }
