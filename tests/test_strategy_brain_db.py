@@ -4,7 +4,10 @@ from pathlib import Path
 from services.strategy_brain_db import (
     DEFAULT_BASELINE_STRATEGY_ID,
     PULSE15_STRATEGY_ID,
+    STRATEGY_B_ID,
+    TIMED_POSITIVE_PNL_EXIT,
     StrategyBrainDB,
+    evaluate_timed_positive_pnl_exit,
 )
 
 
@@ -114,3 +117,67 @@ def test_stop_and_switch_isolates_metrics_audits_and_handles_transient_error(tmp
     assert fallback_snap["from_fallback"] is True
     assert fallback_snap["active_strategy_id"] == "strategy_b"
     assert brain.is_strategy_allowed_for_entry("strategy_a")[0] is False
+
+
+def test_strategy_b_timed_positive_pnl_exit_dual_condition_and_switch(tmp_path: Path):
+    db_file = tmp_path / "strategy_brain.sqlite"
+    brain = StrategyBrainDB(db_path=db_file)
+
+    # Switch cleanly from baseline to strategy_b
+    snap = brain.stop_and_switch_strategy(
+        DEFAULT_BASELINE_STRATEGY_ID,
+        STRATEGY_B_ID,
+        reason="Activate strategy_b with Timed Positive-PnL Exit Guard",
+    )
+    assert snap["active_strategy_id"] == STRATEGY_B_ID
+    assert snap["strategies"][STRATEGY_B_ID]["status"] == "ACTIVE"
+    assert snap["strategies"][DEFAULT_BASELINE_STRATEGY_ID]["status"] == "STOPPED"
+    cfg = snap["active_strategy"]["config"]
+    assert cfg["timed_positive_exit_enabled"] is True
+
+    # 1. Dual condition met: elapsed >= 45m AND pnl > 0 (>= 0.05 USDT) -> triggers TIMED_POSITIVE_PNL_EXIT
+    res_trigger = evaluate_timed_positive_pnl_exit(
+        strategy_config=cfg,
+        elapsed_minutes=46.0,
+        pnl_usdt=0.55,
+        broker="BINANCE",
+        symbol="SOLUSDT",
+        strategy_id=STRATEGY_B_ID,
+    )
+    assert res_trigger["triggered"] is True
+    assert res_trigger["exit_reason"] == TIMED_POSITIVE_PNL_EXIT
+    assert res_trigger["reduce_only"] is True
+    assert res_trigger["cancel_leftover_orders"] is True
+
+    # 2. Time met BUT pnl <= 0 -> MUST NOT trigger TIMED_POSITIVE_PNL_EXIT
+    res_neg = evaluate_timed_positive_pnl_exit(
+        strategy_config=cfg,
+        elapsed_minutes=60.0,
+        pnl_usdt=-0.40,
+        broker="BINANCE",
+        symbol="SOLUSDT",
+        strategy_id=STRATEGY_B_ID,
+    )
+    assert res_neg["triggered"] is False
+    assert res_neg["exit_reason"] is None
+
+    res_zero = evaluate_timed_positive_pnl_exit(
+        strategy_config=cfg,
+        elapsed_minutes=60.0,
+        pnl_usdt=0.0,
+        broker="BINANCE",
+        symbol="SOLUSDT",
+        strategy_id=STRATEGY_B_ID,
+    )
+    assert res_zero["triggered"] is False
+
+    # 3. PnL positive BEFORE time threshold -> MUST NOT trigger early (let trade run to TP)
+    res_early = evaluate_timed_positive_pnl_exit(
+        strategy_config=cfg,
+        elapsed_minutes=20.0,
+        pnl_usdt=0.65,
+        broker="BINANCE",
+        symbol="SOLUSDT",
+        strategy_id=STRATEGY_B_ID,
+    )
+    assert res_early["triggered"] is False

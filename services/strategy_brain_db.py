@@ -35,6 +35,8 @@ VALID_STRATEGY_STATUSES = frozenset({"ACTIVE", "STANDBY", "STOPPED"})
 
 DEFAULT_BASELINE_STRATEGY_ID = "strategy_baseline"
 PULSE15_STRATEGY_ID = "pulse15_scalp_guard"
+STRATEGY_B_ID = "strategy_b"
+TIMED_POSITIVE_PNL_EXIT = "TIMED_POSITIVE_PNL_EXIT"
 
 
 def now_utc3_iso(now_utc: datetime | None = None) -> str:
@@ -93,6 +95,89 @@ def default_pulse15_config() -> dict[str, Any]:
             "strategy_agent": {"timeframe": "15m", "require_htf_bias": True},
             "guardian_agent": {"enforce_timers": True, "enforce_choch_guard": True},
         },
+    }
+
+
+def default_strategy_b_config() -> dict[str, Any]:
+    """Default configuration payload for ``strategy_b`` with Timed Positive-PnL Exit Guard."""
+    cfg = default_pulse15_config()
+    cfg.update(
+        {
+            "strategy_id": STRATEGY_B_ID,
+            "timed_positive_exit_enabled": True,
+            "timed_positive_max_minutes": 45.0,
+            "timed_positive_max_bars": 3,
+            "timed_positive_min_pnl_usdt": 0.05,
+        }
+    )
+    return cfg
+
+
+def evaluate_timed_positive_pnl_exit(
+    *,
+    strategy_config: dict[str, Any] | None,
+    elapsed_minutes: float,
+    pnl_usdt: float,
+    bars_in_trade: int = 0,
+    broker: str = "",
+    symbol: str = "",
+    strategy_id: str = STRATEGY_B_ID,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Evaluate dual-condition Timed Positive-PnL Exit (elapsed time AND positive PnL).
+
+    Safety rules:
+      * If time threshold is met BUT ``pnl_usdt <= 0`` (or ``< min_pnl_usdt``), do NOT trigger.
+      * If ``pnl_usdt > 0`` BEFORE time threshold is met, do NOT trigger (let trade run to TP).
+    """
+    cfg = strategy_config if isinstance(strategy_config, dict) else {}
+    ts = now_utc3_iso(now_utc)
+    if not bool(cfg.get("timed_positive_exit_enabled", False)):
+        return {
+            "triggered": False,
+            "exit_reason": None,
+            "elapsed_minutes": float(elapsed_minutes),
+            "pnl_usdt": float(pnl_usdt),
+            "timestamp_utc3": ts,
+        }
+
+    max_min = float(cfg.get("timed_positive_max_minutes", 45.0) or 45.0)
+    max_bars = int(cfg.get("timed_positive_max_bars", 0) or 0)
+    min_pnl = max(0.0, float(cfg.get("timed_positive_min_pnl_usdt", 0.05) or 0.0))
+
+    time_reached = (float(elapsed_minutes) >= max_min) or (
+        max_bars > 0 and int(bars_in_trade) >= max_bars
+    )
+    pnl_val = float(pnl_usdt)
+    pnl_positive = (pnl_val > 0.0) and (pnl_val >= min_pnl)
+
+    if time_reached and pnl_positive:
+        logger.info(
+            "TIMED_POSITIVE_EXIT | Strategy={} | {} | {} | Held={:.1f}m | PnL=+{:.4f} USDT | ts={}",
+            strategy_id,
+            str(broker or "LIVE").upper(),
+            str(symbol or ""),
+            float(elapsed_minutes),
+            pnl_val,
+            ts,
+        )
+        return {
+            "triggered": True,
+            "exit_reason": TIMED_POSITIVE_PNL_EXIT,
+            "strategy_id": strategy_id,
+            "elapsed_minutes": round(float(elapsed_minutes), 2),
+            "pnl_usdt": round(pnl_val, 6),
+            "reduce_only": True,
+            "cancel_leftover_orders": True,
+            "timestamp_utc3": ts,
+        }
+
+    return {
+        "triggered": False,
+        "exit_reason": None,
+        "elapsed_minutes": round(float(elapsed_minutes), 2),
+        "pnl_usdt": round(pnl_val, 6),
+        "timestamp_utc3": ts,
     }
 
 
@@ -305,7 +390,7 @@ class StrategyBrainDB:
                             ts,
                         ),
                     )
-                # Always ensure pulse15_scalp_guard is registered (non-destructive if already present)
+                # Always ensure pulse15_scalp_guard & strategy_b are registered (non-destructive)
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO strategies (
@@ -316,6 +401,19 @@ class StrategyBrainDB:
                         PULSE15_STRATEGY_ID,
                         "Pulse15_Scalp_Guard",
                         json.dumps(default_pulse15_config(), sort_keys=True),
+                        ts,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO strategies (
+                        strategy_id, display_name, status, config_json, is_ab_candidate, updated_at_utc3
+                    ) VALUES (?, ?, 'STANDBY', ?, 1, ?)
+                    """,
+                    (
+                        STRATEGY_B_ID,
+                        "Strategy B (Timed Positive-PnL Guard)",
+                        json.dumps(default_strategy_b_config(), sort_keys=True),
                         ts,
                     ),
                 )

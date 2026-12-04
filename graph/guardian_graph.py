@@ -74,6 +74,7 @@ ACTION_RATCHET_PROFIT = "RATCHET_PROFIT_SL"
 ACTION_EXIT = "EXIT_ON_BOUNCE"
 ACTION_REGIME_FLIP_EXIT = "REGIME_FLIP_HARD_EXIT"
 ACTION_PROFIT_TAKE_NO_TP = "PROFIT_TAKE_NO_TP_FALLBACK"
+ACTION_TIMED_POSITIVE_EXIT = "TIMED_POSITIVE_PNL_EXIT"
 ACTION_HOLD = "HOLD_SL"
 ACTION_NONE = "NO_ACTION"
 
@@ -95,6 +96,7 @@ GUARDIAN_ACTIONS = (
     ACTION_EXIT,
     ACTION_REGIME_FLIP_EXIT,
     ACTION_PROFIT_TAKE_NO_TP,
+    ACTION_TIMED_POSITIVE_EXIT,
 )
 
 # Router wording aliases accepted from operators / older state.
@@ -114,6 +116,7 @@ ACTION_ALIASES: dict[str, str] = {
     "EXIT_ON_BOUNCE": ACTION_EXIT,
     "REGIME_FLIP_HARD_EXIT": ACTION_REGIME_FLIP_EXIT,
     "PROFIT_TAKE_NO_TP_FALLBACK": ACTION_PROFIT_TAKE_NO_TP,
+    "TIMED_POSITIVE_PNL_EXIT": ACTION_TIMED_POSITIVE_EXIT,
     "CLOSE": ACTION_EXIT,
     "HOLD": ACTION_HOLD,
     "HOLD_SL": ACTION_HOLD,
@@ -139,6 +142,7 @@ RECEIVER_ACTION: dict[str, str] = {
     ACTION_TIGHTEN_LOSS_SL: "TIGHTEN_SL",
     ACTION_RATCHET_PROFIT: "TIGHTEN_SL",
     ACTION_EXIT: "EXIT_ON_BOUNCE",
+    ACTION_TIMED_POSITIVE_EXIT: "EXIT_ON_BOUNCE",
 }
 
 INITIAL_SL_ROI_FRACTION = 0.088
@@ -456,7 +460,7 @@ def clamp_target_sl_roi(value: Any) -> float:
 
 def _signed_percent(action: str, target_fraction: float | None) -> float | None:
     """Translate a canonical action + magnitude into a signed ROI percentage."""
-    if action in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_HOLD, ACTION_NONE}:
+    if action in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT, ACTION_HOLD, ACTION_NONE}:
         return None
     if target_fraction is None:
         return None
@@ -523,6 +527,8 @@ def _badge_for(action: str, state: GuardianState) -> str:
         return f"🚨 Regime Flip Hard Exit | Closing at {roi:+.2f}% ROI"
     if action == ACTION_PROFIT_TAKE_NO_TP:
         return f"💰 Profit Take Fallback | No TP attached at {roi:+.2f}% ROI"
+    if action == ACTION_TIMED_POSITIVE_EXIT:
+        return f"⏱️ Timed Positive-PnL Exit | Locking profit at {roi:+.2f}% ROI"
     if action == ACTION_FLIP_POSITION:
         return "🔄 Regime Flip Reversal | Atomic position flip"
     if action == ACTION_EXIT:
@@ -1324,6 +1330,53 @@ def create_guardian_graph(
                 "badge": _badge_for(action, {**state, "target_sl_roi": INITIAL_SL_ROI_FRACTION}),
             }
 
+        # 1b. Strategy Brain Timed Positive-PnL Exit Guard (dual AND: elapsed >= threshold AND pnl > 0)
+        try:
+            from services.strategy_brain_db import (
+                evaluate_timed_positive_pnl_exit,
+                get_strategy_brain_db,
+            )
+
+            _brain_snap = get_strategy_brain_db().get_brain_snapshot()
+            _active_sid = str(_brain_snap.get("active_strategy_id") or "")
+            _active_cfg = ((_brain_snap.get("active_strategy") or {}).get("config")) or {}
+            if _active_cfg.get("timed_positive_exit_enabled"):
+                _pos_dict = state.get("position") if isinstance(state.get("position"), dict) else {}
+                _elapsed_min = max(0.0, _f(state.get("position_age_seconds"), 0.0) / 60.0)
+                _raw_pnl = _pos_dict.get("unrealized_pnl")
+                if _raw_pnl is None:
+                    _raw_pnl = state.get("unrealized_pnl")
+                if _raw_pnl is not None:
+                    _pnl_usdt = _f(_raw_pnl, 0.0)
+                else:
+                    _margin_est = _f(_pos_dict.get("margin_usdt") or _active_cfg.get("margin_usdt"), 20.0)
+                    _pnl_usdt = (roi / 100.0) * _margin_est
+                _tpe = evaluate_timed_positive_pnl_exit(
+                    strategy_config=_active_cfg,
+                    elapsed_minutes=_elapsed_min,
+                    pnl_usdt=_pnl_usdt,
+                    broker=str(state.get("broker") or _pos_dict.get("broker") or ""),
+                    symbol=str(state.get("symbol") or _pos_dict.get("symbol") or ""),
+                    strategy_id=_active_sid or "strategy_b",
+                )
+                if _tpe.get("triggered"):
+                    return {
+                        "zone": "TIMED_POSITIVE_PNL_EXIT",
+                        "route": "execute",
+                        "needs_ai": False,
+                        "action": ACTION_TIMED_POSITIVE_EXIT,
+                        "target_sl_roi": None,
+                        "confidence": 1.0,
+                        "reasoning": (
+                            f"TIMED_POSITIVE_PNL_EXIT | Strategy={_active_sid or 'strategy_b'} | "
+                            f"Held={_elapsed_min:.1f}m | PnL=+{_pnl_usdt:.4f} USDT"
+                        ),
+                        "regime_flip_confirmed": flip,
+                        "badge": _badge_for(ACTION_TIMED_POSITIVE_EXIT, state),
+                    }
+        except Exception:
+            pass
+
         # 2. Profit ratchet at +8.5% ROI: trail the exchange SL to +4.0% ROI.
         if roi >= PROFIT_LOCK_TRIGGER_ROI:
             action = ACTION_RATCHET_PROFIT
@@ -1708,7 +1761,7 @@ Respond with EXACT JSON only:
 
         new_sl_price: float | None = None
         computed_sl_price: float | None = None
-        if action not in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP} and signed_pct is not None:
+        if action not in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT} and signed_pct is not None:
             computed_sl_price = safe_sl_price(
                 entry_price=pos.entry_price,
                 side=pos.side,
@@ -1824,7 +1877,7 @@ Respond with EXACT JSON only:
             "status": "PROFIT_LOCK"
             if action == ACTION_RATCHET_PROFIT
             else "PROFIT_LOCK"
-            if action == ACTION_PROFIT_TAKE_NO_TP
+            if action in {ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT}
             else "REGIME_FLIP"
             if action in {ACTION_TIGHTEN_BREAKEVEN, ACTION_EXIT, ACTION_REGIME_FLIP_EXIT}
             else "ANTI_HUNT"

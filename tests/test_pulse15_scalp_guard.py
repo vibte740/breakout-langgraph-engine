@@ -249,3 +249,38 @@ def test_pulse15_loads_from_strategy_brain_db(tmp_path):
     assert strat.cfg.margin_usdt == 20.0
     assert strat.cfg.tp1_roi == 0.09
     assert strat.cfg.tp2_roi == 0.15
+
+
+def test_pulse15_timed_positive_pnl_exit_rule():
+    from services.pulse15_scalp_guard import EXIT_TIMED_POSITIVE_PNL
+    from services.strategy_brain_db import default_strategy_b_config
+
+    strat = Pulse15ScalpGuardStrategy(default_strategy_b_config())
+    # Both time >= 45m AND pnl > 0 -> TIMED_POSITIVE_PNL_EXIT
+    res_hit = strat.evaluate_exit(
+        symbol="SOLUSDT",
+        side="LONG",
+        entry_price=100.0,
+        current_price=100.6,  # +3.0% ROI at 5x -> +$0.60 USDT on $20 margin
+        current_sl_price=98.8,
+        bars_in_trade=3,
+        minutes_in_trade=45.0,
+        unrealized_pnl_usdt=0.60,
+    )
+    assert res_hit["action"] == "CLOSE_FULL"
+    assert res_hit["exit_reason"] == EXIT_TIMED_POSITIVE_PNL
+    assert res_hit["reduce_only"] is True
+    assert res_hit["cancel_leftover_orders"] is True
+
+    # Time >= 45m BUT pnl <= 0 -> does NOT trigger TIMED_POSITIVE_PNL_EXIT
+    res_neg = strat.evaluate_exit(
+        symbol="SOLUSDT",
+        side="LONG",
+        entry_price=100.0,
+        current_price=99.6,
+        current_sl_price=98.8,
+        bars_in_trade=3,
+        minutes_in_trade=45.0,
+        unrealized_pnl_usdt=-0.40,
+    )
+    assert res_neg["exit_reason"] != EXIT_TIMED_POSITIVE_PNL

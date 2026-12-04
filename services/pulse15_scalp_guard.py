@@ -31,6 +31,7 @@ EXIT_TRAILING_STOP = "TRAILING_STOP"
 EXIT_TIMER_STAGNATION = "TIMER_STAGNATION"
 EXIT_TIMER_MAX_DURATION = "TIMER_MAX_DURATION"
 EXIT_CHOCH_REVERSAL = "CHOCH_REVERSAL"
+EXIT_TIMED_POSITIVE_PNL = "TIMED_POSITIVE_PNL_EXIT"
 
 ALL_EXIT_REASONS = frozenset(
     {
@@ -42,6 +43,7 @@ ALL_EXIT_REASONS = frozenset(
         EXIT_TIMER_STAGNATION,
         EXIT_TIMER_MAX_DURATION,
         EXIT_CHOCH_REVERSAL,
+        EXIT_TIMED_POSITIVE_PNL,
     }
 )
 
@@ -109,6 +111,11 @@ class Pulse15Config:
 
     choch_require_close: bool = True
     choch_cut_drawdown_roi: float = -0.015
+
+    timed_positive_exit_enabled: bool = False
+    timed_positive_max_minutes: float = 45.0
+    timed_positive_max_bars: int = 3
+    timed_positive_min_pnl_usdt: float = 0.05
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "Pulse15Config":
@@ -391,6 +398,7 @@ class Pulse15ScalpGuardStrategy:
         peak_roi: float = 0.0,
         bars_in_trade: int = 0,
         minutes_in_trade: float = 0.0,
+        unrealized_pnl_usdt: float | None = None,
         opposing_choch_detected: bool = False,
         is_candle_close: bool = True,
         now_utc: datetime | None = None,
@@ -471,6 +479,38 @@ class Pulse15ScalpGuardStrategy:
                 "roi": round(roi, 5),
                 "timestamp_utc3": ts,
             }
+
+        # 3b. Timed Positive-PnL Exit Guard (dual AND condition: time >= threshold AND pnl > 0)
+        if self.cfg.timed_positive_exit_enabled:
+            est_pnl = (
+                float(unrealized_pnl_usdt)
+                if unrealized_pnl_usdt is not None
+                else (roi * float(self.cfg.margin_usdt))
+            )
+            time_reached = (
+                float(minutes_in_trade) >= float(self.cfg.timed_positive_max_minutes)
+                or (int(self.cfg.timed_positive_max_bars) > 0 and int(bars_in_trade) >= int(self.cfg.timed_positive_max_bars))
+            )
+            if time_reached and est_pnl > 0.0 and est_pnl >= float(self.cfg.timed_positive_min_pnl_usdt):
+                logger.info(
+                    "TIMED_POSITIVE_EXIT | Strategy={} | LIVE | {} | Held={:.1f}m | PnL=+{:.4f} USDT | ts={}",
+                    self.strategy_id,
+                    symbol,
+                    float(minutes_in_trade),
+                    est_pnl,
+                    ts,
+                )
+                return {
+                    "action": "CLOSE_FULL",
+                    "close_pct": 1.0,
+                    "exit_reason": EXIT_TIMED_POSITIVE_PNL,
+                    "order_type": "MARKET" if self.cfg.allow_market_fallback else "LIMIT",
+                    "reduce_only": True,
+                    "cancel_leftover_orders": True,
+                    "roi": round(roi, 5),
+                    "pnl_usdt": round(est_pnl, 6),
+                    "timestamp_utc3": ts,
+                }
 
         # 4. Hard Max Trade Duration cap (8 bars / 120 min)
         if (
