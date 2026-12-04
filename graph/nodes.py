@@ -383,6 +383,36 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             breakout_signals[symbol] = None
             errors[symbol] = BLOCKED_BLACKLIST_REASON
             continue
+
+        from services.volatility_guard import (
+            BLOCKED_WHIPSAW_REASON,
+            evaluate_whipsaw_and_stop_hunt,
+            is_whipsaw_quarantined,
+            log_whipsaw_block,
+            quarantine_whipsaw_symbol,
+        )
+
+        q_hit, q_rec = is_whipsaw_quarantined(symbol)
+        if q_hit:
+            q_reason = str((q_rec or {}).get("reason") or BLOCKED_WHIPSAW_REASON)
+            log_whipsaw_block(
+                symbol,
+                broker=str(state.get("exchange", "") or settings.exchange_id),
+                side="EVAL",
+                wick_ratio=float((q_rec or {}).get("wick_ratio") or 0.0),
+                flip_rate=float((q_rec or {}).get("flip_rate") or 0.0),
+                reason=q_reason,
+                log=logger,
+            )
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="evaluate",
+                reason=q_reason,
+            )
+            breakout_signals[symbol] = None
+            errors[symbol] = q_reason
+            continue
         market_data = market_data_dict.get(symbol)
         status_reason = "no_market_data"
         status_direction = ""
@@ -445,6 +475,37 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                     signal = None
             except Exception as cb_err:
                 logger.debug(f"Circuit breaker check skipped for {symbol}: {cb_err}")
+
+        # Hard high-fluctuation / anti-whipsaw / short stop-hunt guard before LLM/execution.
+        if signal and market_data and getattr(market_data, "ohlcv", None):
+            ws_res = evaluate_whipsaw_and_stop_hunt(
+                market_data.ohlcv,
+                side=str(signal.direction).upper(),
+                stop_loss=float(getattr(signal, "stop_loss", 0.0) or 0.0),
+                current_atr_pct=float(getattr(market_data, "atr_pct", 0.0) or 0.0) or None,
+            )
+            if not ws_res.allowed:
+                status_reason = ws_res.reason
+                log_whipsaw_block(
+                    symbol,
+                    broker=str(state.get("exchange", "") or settings.exchange_id),
+                    side=str(signal.direction).upper(),
+                    wick_ratio=ws_res.wick_ratio,
+                    flip_rate=ws_res.flip_rate,
+                    reason=ws_res.reason,
+                    log=logger,
+                )
+                if ws_res.reason == BLOCKED_WHIPSAW_REASON:
+                    quarantine_whipsaw_symbol(
+                        symbol,
+                        reason=ws_res.reason,
+                        wick_ratio=ws_res.wick_ratio,
+                        flip_rate=ws_res.flip_rate,
+                        broker=str(state.get("exchange", "") or settings.exchange_id),
+                        side=str(signal.direction).upper(),
+                    )
+                errors[symbol] = ws_res.reason
+                signal = None
 
         # Session/funding guard runs before any LLM call or execution.
         if signal and not session_ok:
@@ -1305,6 +1366,62 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             }
             errors[symbol] = BLOCKED_BLACKLIST_REASON
             continue
+
+        # Hard whipsaw quarantine & candle anti-whipsaw / short stop-hunt backstop.
+        from services.volatility_guard import (
+            BLOCKED_WHIPSAW_REASON,
+            evaluate_whipsaw_and_stop_hunt,
+            is_whipsaw_quarantined,
+            log_whipsaw_block,
+            quarantine_whipsaw_symbol,
+        )
+
+        q_hit, q_rec = is_whipsaw_quarantined(symbol)
+        if q_hit:
+            q_reason = str((q_rec or {}).get("reason") or BLOCKED_WHIPSAW_REASON)
+            log_whipsaw_block(
+                symbol,
+                broker=exchange_name,
+                side=str(getattr(signal, "direction", "") or ""),
+                wick_ratio=float((q_rec or {}).get("wick_ratio") or 0.0),
+                flip_rate=float((q_rec or {}).get("flip_rate") or 0.0),
+                reason=q_reason,
+                log=logger,
+            )
+            trade_decisions[symbol] = None
+            execution_results[symbol] = {"success": False, "error": q_reason}
+            errors[symbol] = q_reason
+            continue
+        if market_data is not None and getattr(market_data, "ohlcv", None):
+            ws_exec = evaluate_whipsaw_and_stop_hunt(
+                market_data.ohlcv,
+                side=str(getattr(signal, "direction", "") or ""),
+                stop_loss=float(getattr(signal, "stop_loss", 0.0) or 0.0),
+                current_atr_pct=float(getattr(market_data, "atr_pct", 0.0) or 0.0) or None,
+            )
+            if not ws_exec.allowed:
+                log_whipsaw_block(
+                    symbol,
+                    broker=exchange_name,
+                    side=str(getattr(signal, "direction", "") or ""),
+                    wick_ratio=ws_exec.wick_ratio,
+                    flip_rate=ws_exec.flip_rate,
+                    reason=ws_exec.reason,
+                    log=logger,
+                )
+                if ws_exec.reason == BLOCKED_WHIPSAW_REASON:
+                    quarantine_whipsaw_symbol(
+                        symbol,
+                        reason=ws_exec.reason,
+                        wick_ratio=ws_exec.wick_ratio,
+                        flip_rate=ws_exec.flip_rate,
+                        broker=exchange_name,
+                        side=str(getattr(signal, "direction", "") or ""),
+                    )
+                trade_decisions[symbol] = None
+                execution_results[symbol] = {"success": False, "error": ws_exec.reason}
+                errors[symbol] = ws_exec.reason
+                continue
 
         exec_mc = float(
             getattr(signal, "market_cap_usd", 0.0)

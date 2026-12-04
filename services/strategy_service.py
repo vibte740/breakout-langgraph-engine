@@ -533,6 +533,19 @@ class StrategyService:
             _mark("no_market_data")
             return None
 
+        if getattr(market_data, "ohlcv", None):
+            from services.volatility_guard import evaluate_whipsaw_and_stop_hunt
+
+            ws_pre = evaluate_whipsaw_and_stop_hunt(market_data.ohlcv)
+            if not ws_pre.allowed:
+                _mark(
+                    ws_pre.reason,
+                    wick_ratio=ws_pre.wick_ratio,
+                    flip_rate=ws_pre.flip_rate,
+                    detail=ws_pre.detail,
+                )
+                return None
+
         close15 = float(
             market_data.closed_candle_close_15m or market_data.current_price or 0.0
         )
@@ -746,6 +759,25 @@ class StrategyService:
         signal.breakout_candle_low = close15
         signal.breakout_candle_close_ts = close_ts
         signal.breakout_detected_at = time.time()
+        if getattr(market_data, "ohlcv", None):
+            from services.volatility_guard import evaluate_whipsaw_and_stop_hunt
+
+            ws_post = evaluate_whipsaw_and_stop_hunt(
+                market_data.ohlcv,
+                side=direction,
+                stop_loss=float(signal.stop_loss or 0.0),
+                current_atr_pct=float(getattr(market_data, "atr_pct", 0.0) or 0.0) or None,
+            )
+            if not ws_post.allowed:
+                _mark(
+                    ws_post.reason,
+                    direction=direction,
+                    wick_ratio=ws_post.wick_ratio,
+                    flip_rate=ws_post.flip_rate,
+                    detail=ws_post.detail,
+                )
+                return None
+
         _mark(
             "mtf_regime_momentum_signal",
             direction=direction,
@@ -770,6 +802,17 @@ class StrategyService:
           - not be exhausted (> 1.8 * ATR(5m) or > 1.0% single-bar range).
         Live price must still be beyond the breakout level (no re-entry/bounce).
         """
+        if getattr(market_data, "ohlcv", None):
+            from services.volatility_guard import evaluate_whipsaw_and_stop_hunt
+
+            ws_brk = evaluate_whipsaw_and_stop_hunt(market_data.ohlcv)
+            if not ws_brk.allowed:
+                if diagnostics is not None:
+                    diagnostics["reason"] = ws_brk.reason
+                    diagnostics["wick_ratio"] = ws_brk.wick_ratio
+                    diagnostics["flip_rate"] = ws_brk.flip_rate
+                return None
+
         current_price = market_data.current_price
         donchian_high = market_data.donchian_high
         donchian_low = market_data.donchian_low

@@ -943,6 +943,26 @@ class OpportunityHunter:
                 log=logger,
             )
             return None
+        from services.volatility_guard import (
+            BLOCKED_WHIPSAW_REASON,
+            evaluate_whipsaw_and_stop_hunt,
+            is_whipsaw_quarantined,
+            log_whipsaw_block,
+            quarantine_whipsaw_symbol,
+        )
+
+        q_hit, q_rec = is_whipsaw_quarantined(cand_sym)
+        if q_hit:
+            log_whipsaw_block(
+                cand_sym,
+                broker=cand_broker,
+                side="SCAN",
+                wick_ratio=float((q_rec or {}).get("wick_ratio") or 0.0),
+                flip_rate=float((q_rec or {}).get("flip_rate") or 0.0),
+                reason=str((q_rec or {}).get("reason") or BLOCKED_WHIPSAW_REASON),
+                log=logger,
+            )
+            return None
         cand_cap = getattr(candidate, "market_cap_usd", None)
         if cand_cap is not None:
             cap_ok, cap_reason = is_market_cap_eligible(cand_cap)
@@ -1251,6 +1271,35 @@ class OpportunityHunter:
             pass
         blended_rr = levels.tp1_roi_pct / max(levels.sl_roi_pct, 1e-9)
         if blended_rr < min_rr:
+            return None
+
+        # Hard high-fluctuation / anti-whipsaw / short stop-hunt gate on closed 5m bars.
+        closed_raw5 = raw5[:-1] if len(raw5) > 25 else raw5
+        ws_h = evaluate_whipsaw_and_stop_hunt(
+            closed_raw5,
+            side=direction,
+            stop_loss=float(levels.sl_price or 0.0),
+            current_atr_pct=float(getattr(snap5, "atr_pct", 0.0) or 0.0) or None,
+        )
+        if not ws_h.allowed:
+            log_whipsaw_block(
+                ticker,
+                broker=cand_broker,
+                side=direction,
+                wick_ratio=ws_h.wick_ratio,
+                flip_rate=ws_h.flip_rate,
+                reason=ws_h.reason,
+                log=logger,
+            )
+            if ws_h.reason == BLOCKED_WHIPSAW_REASON:
+                quarantine_whipsaw_symbol(
+                    ticker,
+                    reason=ws_h.reason,
+                    wick_ratio=ws_h.wick_ratio,
+                    flip_rate=ws_h.flip_rate,
+                    broker=cand_broker,
+                    side=direction,
+                )
             return None
         from services.coin_universe_service import (
             classify_coin_tier,

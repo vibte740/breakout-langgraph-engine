@@ -400,3 +400,52 @@ def log_blacklist_block(
     )
     (log or logger).warning(msg)
     return msg
+
+
+def add_to_permanent_blacklist(symbol: str | None, *, reason: str = "repeat_whipsaw") -> bool:
+    """Atomically append a repeat-whipsaw coin to ``data/coin_blacklist.json``."""
+    compact, base = normalize_symbol_for_blacklist(symbol)
+    if not base and not compact:
+        return False
+    path = resolve_blacklist_path()
+    try:
+        if path.exists():
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            payload = {
+                "version": 1,
+                "reason": BLOCKED_BLACKLIST_REASON,
+                "base_assets": sorted(DEFAULT_BLACKLISTED_BASE_ASSETS),
+                "exact_symbols": sorted(DEFAULT_BLACKLISTED_EXACT_SYMBOLS),
+            }
+        if not isinstance(payload, dict):
+            payload = {}
+        bases = [str(x).strip().upper() for x in (payload.get("base_assets") or []) if x]
+        exacts = [str(x).strip().upper() for x in (payload.get("exact_symbols") or []) if x]
+        changed = False
+        if base and base not in bases:
+            bases.append(base)
+            changed = True
+        ticker = compact if compact.endswith("USDT") else (f"{base}USDT" if base else compact)
+        if ticker and ticker not in exacts:
+            exacts.append(ticker)
+            changed = True
+        if changed or not path.exists():
+            payload["base_assets"] = bases
+            payload["exact_symbols"] = exacts
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+            with _LOCK:
+                _CACHE["mtime"] = -1.0
+            logger.warning(
+                "BLACKLIST_AUTO_PROMOTE | Symbol=%s | Base=%s | Reason=%s",
+                ticker,
+                base,
+                reason,
+            )
+        return True
+    except Exception as exc:
+        logger.warning("add_to_permanent_blacklist failed for %s: %s", symbol, exc)
+        return False

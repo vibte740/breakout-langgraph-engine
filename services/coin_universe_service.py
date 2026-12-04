@@ -455,6 +455,22 @@ class CoinUniverseService:
                 )
                 continue
 
+            from services.volatility_guard import is_whipsaw_quarantined, log_whipsaw_block
+
+            q_hit, q_rec = is_whipsaw_quarantined(perp_ticker)
+            if q_hit:
+                rejected_count += 1
+                log_whipsaw_block(
+                    perp_ticker,
+                    broker=str(item.get("exchange") or "ALL"),
+                    side="SCAN",
+                    wick_ratio=float((q_rec or {}).get("wick_ratio") or 0.0),
+                    flip_rate=float((q_rec or {}).get("flip_rate") or 0.0),
+                    reason=str((q_rec or {}).get("reason") or "BLOCKED_HIGH_FLUCTUATION_WHIPSAW"),
+                    log=logger,
+                )
+                continue
+
             cap = self.market_cap_provider.get_market_cap(base_asset)
             cap_ok, cap_reason = is_market_cap_eligible(cap, min_market_cap_usd=min_cap)
             if not cap_ok:
@@ -629,6 +645,10 @@ class CoinUniverseService:
                         source="live_market_discovery",
                         log=logger,
                     )
+                    continue
+                from services.volatility_guard import is_whipsaw_quarantined
+
+                if is_whipsaw_quarantined(perp_ticker)[0]:
                     continue
                 try:
                     quote_vol = float(tk.get("quoteVolume") or 0.0)

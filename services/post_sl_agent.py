@@ -229,8 +229,34 @@ class PostSLAgent:
         self._rules = self._rules[-200:]
         self._append_policy_rule(rule)
 
-        # 3. (symbol, side) 15-minute lockout.
+        # 3. (symbol, side) 15-minute lockout + 6h whipsaw quarantine on high-wick SL.
         self._symbol_side_lockout[f"{symbol}:{side}"] = time.time() + POST_SL_LOCKOUT_SECONDS
+        try:
+            exit_wick_ratio = _f(
+                trade.get("wick_ratio")
+                or regime.get("wick_ratio")
+                or trade.get("upper_wick_ratio")
+                or regime.get("upper_wick_ratio"),
+                0.0,
+            )
+            if str(trade.get("exit_reason") or "").upper() == "SL" and (
+                exit_wick_ratio > 0.45 or bool(trade.get("whipsaw_sl"))
+            ):
+                from services.volatility_guard import (
+                    BLOCKED_WHIPSAW_REASON,
+                    quarantine_whipsaw_symbol,
+                )
+
+                quarantine_whipsaw_symbol(
+                    trade.get("symbol") or symbol,
+                    reason=BLOCKED_WHIPSAW_REASON,
+                    wick_ratio=exit_wick_ratio,
+                    flip_rate=_f(trade.get("flip_rate") or regime.get("flip_rate"), 0.0),
+                    broker=str(trade.get("broker") or ""),
+                    side=side,
+                )
+        except Exception as q_exc:
+            logger.debug("post_sl whipsaw quarantine skipped: %s", q_exc)
 
         # 4. Same-direction loss counter (analytics only; never pauses a side).
         self._same_side_sl[side] = self._same_side_sl.get(side, 0) + 1
