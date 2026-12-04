@@ -1153,6 +1153,25 @@ class OpportunityHunter:
         blended_rr = levels.tp1_roi_pct / max(levels.sl_roi_pct, 1e-9)
         if blended_rr < min_rr:
             return None
+
+        # Fast purely in-memory high-fluctuation / wick-spike entry guard (< 2ms, zero I/O).
+        from services.risk_guards import check_lightweight_fluctuation
+
+        closed_raw5 = raw5[:-1] if len(raw5) > 12 else raw5
+        fluc_ok, fluc_reason = check_lightweight_fluctuation(
+            closed_raw5[-12:],
+            atr=float(getattr(snap5, "atr", 0.0) or 0.0),
+            side=direction,
+            stop_loss=float(levels.sl_price or 0.0),
+        )
+        if not fluc_ok:
+            logger.info(
+                "SKIP_HIGH_FLUCTUATION | %s | %s | reason=%s",
+                ticker,
+                str(direction).upper(),
+                fluc_reason,
+            )
+            return None
         ev_score = score_candidate_ev(
             regime=regime,
             direction=direction,

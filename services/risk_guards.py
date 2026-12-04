@@ -274,3 +274,117 @@ def manual_close_allowed(
 ) -> bool:
     """Manual closes are allowed only after meaningful profit; else let SL/TP exit."""
     return float(net_pnl_usdt) > float(min_profit_usdt)
+
+
+# ---------------------------------------------------------------------------
+# Fast, Purely In-Memory High-Fluctuation & Wick-Spike Entry Guard (< 2ms)
+# ---------------------------------------------------------------------------
+
+LIGHTWEIGHT_MAX_SPREAD_PCT = 0.0005  # 0.05%
+LIGHTWEIGHT_MIN_24H_VOLUME_USD = 20_000_000.0  # $20M
+
+
+def _extract_ohlc(raw: object) -> tuple[float, float, float, float] | None:
+    if raw is None:
+        return None
+    try:
+        if isinstance(raw, (list, tuple)) and len(raw) >= 5:
+            o, h, l, c = float(raw[1]), float(raw[2]), float(raw[3]), float(raw[4])
+        elif isinstance(raw, dict):
+            o = float(raw.get("open") or 0.0)
+            h = float(raw.get("high") or 0.0)
+            l = float(raw.get("low") or 0.0)
+            c = float(raw.get("close") or 0.0)
+        else:
+            o = float(getattr(raw, "open", 0.0) or 0.0)
+            h = float(getattr(raw, "high", 0.0) or 0.0)
+            l = float(getattr(raw, "low", 0.0) or 0.0)
+            c = float(getattr(raw, "close", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if o <= 0.0 or h <= 0.0 or l <= 0.0 or h < l:
+        return None
+    return o, h, l, c
+
+
+def check_lightweight_fluctuation(
+    candles: Iterable[object] | None,
+    *,
+    atr: float = 0.0,
+    side: str = "",
+    stop_loss: float = 0.0,
+    spread_pct: float | None = None,
+    volume_24h_usd: float | None = None,
+) -> tuple[bool, str]:
+    """Purely in-memory (<2ms, zero I/O) high-fluctuation & wick-spike entry filter.
+
+    Returns ``(True, "ok")`` when clean, or ``(False, reason)`` to skip the symbol
+    for the current scan cycle only.
+    """
+    # 1. Spread & liquidity sanity (uses already-loaded fields; zero network calls)
+    if spread_pct is not None:
+        try:
+            if float(spread_pct) > LIGHTWEIGHT_MAX_SPREAD_PCT:
+                return False, "wide_spread_above_0.05pct"
+        except (TypeError, ValueError):
+            pass
+    if volume_24h_usd is not None:
+        try:
+            vol = float(volume_24h_usd)
+            if 0.0 < vol < LIGHTWEIGHT_MIN_24H_VOLUME_USD:
+                return False, "thin_24h_volume_below_20m"
+        except (TypeError, ValueError):
+            pass
+
+    if not candles:
+        return True, "ok"
+
+    bars = [b for b in (_extract_ohlc(c) for c in candles) if b is not None][-12:]
+    if len(bars) < 3:
+        return True, "ok"
+
+    atr_val = float(atr or 0.0)
+    # 2. Extreme fluctuation on last 1-2 closed candles (> 2.2*ATR or > 1.5% single-bar jump)
+    for o, h, l, _ in bars[-2:]:
+        rng = h - l
+        if atr_val > 0.0 and rng > 2.2 * atr_val:
+            return False, "high_fluctuation_wick_chaos"
+        if (rng / o) > 0.015:
+            return False, "high_fluctuation_wick_chaos"
+
+    # 3. Heavy wicks (wick > 0.55 * range on >= 60% of last 10 closed bars)
+    last10 = bars[-10:]
+    valid_bars = 0
+    heavy_wick_bars = 0
+    for o, h, l, c in last10:
+        rng = h - l
+        if rng <= 1e-12:
+            continue
+        valid_bars += 1
+        wick = max(0.0, h - max(o, c)) + max(0.0, min(o, c) - l)
+        if wick > 0.55 * rng:
+            heavy_wick_bars += 1
+    if valid_bars >= 5 and (heavy_wick_bars / valid_bars) >= 0.60:
+        return False, "high_fluctuation_wick_chaos"
+
+    # 4. Opposite-side spike near Entry/SL on last 3 closed candles
+    side_norm = str(side or "").strip().upper()
+    sl_val = float(stop_loss or 0.0)
+    if side_norm in {"SHORT", "SELL"}:
+        for o, h, l, c in bars[-3:]:
+            rng = h - l
+            if rng <= 1e-12:
+                continue
+            upper_wick = max(0.0, h - max(o, c))
+            if upper_wick > 0.50 * rng and (sl_val <= 0.0 or h >= sl_val * 0.997):
+                return False, "opposite_side_spike_near_sl"
+    elif side_norm in {"LONG", "BUY"}:
+        for o, h, l, c in bars[-3:]:
+            rng = h - l
+            if rng <= 1e-12:
+                continue
+            lower_wick = max(0.0, min(o, c) - l)
+            if lower_wick > 0.50 * rng and (sl_val <= 0.0 or l <= sl_val * 1.003):
+                return False, "opposite_side_spike_near_sl"
+
+    return True, "ok"

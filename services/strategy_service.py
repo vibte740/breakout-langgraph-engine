@@ -746,6 +746,25 @@ class StrategyService:
         signal.breakout_candle_low = close15
         signal.breakout_candle_close_ts = close_ts
         signal.breakout_detected_at = time.time()
+        if getattr(market_data, "ohlcv", None):
+            from services.risk_guards import check_lightweight_fluctuation
+
+            fluc_ok, fluc_reason = check_lightweight_fluctuation(
+                market_data.ohlcv[-12:],
+                atr=float(getattr(market_data, "atr", 0.0) or 0.0),
+                side=direction,
+                stop_loss=float(signal.stop_loss or 0.0),
+            )
+            if not fluc_ok:
+                logger.info(
+                    "SKIP_HIGH_FLUCTUATION | %s | %s | reason=%s",
+                    market_data.symbol,
+                    str(direction).upper(),
+                    fluc_reason,
+                )
+                _mark(fluc_reason, direction=direction)
+                return None
+
         _mark(
             "mtf_regime_momentum_signal",
             direction=direction,

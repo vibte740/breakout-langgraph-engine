@@ -396,6 +396,26 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             except Exception as cb_err:
                 logger.debug(f"Circuit breaker check skipped for {symbol}: {cb_err}")
 
+        # Fast purely in-memory high-fluctuation / wick-spike entry guard (< 2ms, zero I/O).
+        if signal and market_data and getattr(market_data, "ohlcv", None):
+            from services.risk_guards import check_lightweight_fluctuation
+
+            fluc_ok, fluc_reason = check_lightweight_fluctuation(
+                market_data.ohlcv[-12:],
+                atr=float(getattr(market_data, "atr", 0.0) or 0.0),
+                side=str(signal.direction).upper(),
+                stop_loss=float(getattr(signal, "stop_loss", 0.0) or 0.0),
+            )
+            if not fluc_ok:
+                status_reason = fluc_reason
+                logger.info(
+                    "SKIP_HIGH_FLUCTUATION | %s | %s | reason=%s",
+                    symbol,
+                    str(signal.direction).upper(),
+                    fluc_reason,
+                )
+                signal = None
+
         # Session/funding guard runs before any LLM call or execution.
         if signal and not session_ok:
             status_reason = session_reason
