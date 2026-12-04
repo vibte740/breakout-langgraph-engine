@@ -211,6 +211,19 @@ def run_deterministic_prefilter(
     warnings: list[str] = []
 
     sym = _norm_symbol(symbol)
+    from services.risk_guards import evaluate_symbol_prefilter
+
+    pf_res = evaluate_symbol_prefilter(symbol or sym)
+    if not pf_res["approved"]:
+        return {
+            "passed": False,
+            "symbol": sym,
+            "side": _norm_side(side),
+            "reasons": [str(pf_res["reason"])],
+            "warnings": [],
+            "stage": "deterministic_prefilter",
+        }
+
     blocked_raw = str(getattr(cfg, "blocked_symbols", "") or "")
     blocked_set = {x.strip().upper() for x in blocked_raw.split(",") if x.strip()}
     if sym and sym in blocked_set:

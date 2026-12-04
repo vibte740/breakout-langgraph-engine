@@ -144,7 +144,7 @@ def test_deterministic_prefilter_blocks_bad_candidates_and_passes_clean():
     state = _valid_live_state()
 
     ok = run_deterministic_prefilter(
-        symbol="BTCUSDT",
+        symbol="SOLUSDT",
         side="LONG",
         market_snapshot=state["market_snapshot"],
         symbol_cooldown_remaining_s=0.0,
@@ -155,7 +155,7 @@ def test_deterministic_prefilter_blocks_bad_candidates_and_passes_clean():
 
     # Cooldown + wide spread + RAG veto must reject deterministically (zero LLM)
     bad = run_deterministic_prefilter(
-        symbol="BTCUSDT",
+        symbol="SOLUSDT",
         side="LONG",
         market_snapshot={**state["market_snapshot"], "spread_pct": 0.005},
         symbol_cooldown_remaining_s=600.0,

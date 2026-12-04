@@ -388,3 +388,109 @@ def check_lightweight_fluctuation(
                 return False, "opposite_side_spike_near_sl"
 
     return True, "ok"
+
+
+# ---------------------------------------------------------------------------
+# Fast Purely In-Memory Trade Execution Pre-Filter Node (< 0.05ms, zero I/O)
+# ---------------------------------------------------------------------------
+
+SYMBOL_BLACKLISTED_HARD = "SYMBOL_BLACKLISTED_HARD"
+SYMBOL_BLACKLISTED_SECONDARY = "SYMBOL_BLACKLISTED_SECONDARY"
+
+HARD_BLACKLIST: frozenset[str] = frozenset(
+    {
+        "INIT",
+        "XRP",
+        "WLD",
+        "ADA",
+        "ONDO",
+        "AVAX",
+        "DOGE",
+        "FIL",
+        "ETC",
+        "BTC",
+        "ZEC",
+        "SKY",
+        "1000PEPE",
+        "PEPE",  # OKX alias for 1000PEPE
+    }
+)
+
+SECONDARY_BLACKLIST: frozenset[str] = frozenset(
+    {
+        "TRX",
+        "ARB",
+        "SEI",
+        "LIT",
+        "BTW",
+        "VVV",
+        "BNB",
+        "BLUR",
+        "MNT",
+        "JUP",
+        "AAVE",
+        "NEAR",
+        "QNT",
+        "MORPHO",
+        "JST",
+        "XAU",
+    }
+)
+
+
+def normalize_base_asset(symbol: str | None) -> str:
+    """Normalize any trading pair to its uppercase base asset (strip -SWAP, USDT, PERP, /)."""
+    raw = str(symbol or "").strip().upper()
+    if not raw:
+        return ""
+    for suffix in (
+        "/USDT:USDT",
+        "-USDT-SWAP",
+        "_USDT_SWAP",
+        "-USDT-PERP",
+        ":USDT",
+        "-SWAP",
+        "SWAP",
+        "-PERP",
+        "PERP",
+        "-USDT",
+        "/USDT",
+        "_USDT",
+        "USDT",
+    ):
+        if raw.endswith(suffix) and len(raw) > len(suffix):
+            raw = raw[: -len(suffix)]
+    raw = raw.replace("/", "").replace("-", "").replace(":", "").replace("_", "").strip()
+    if raw.endswith("USDT") and len(raw) > 4:
+        raw = raw[:-4]
+    return raw
+
+
+def evaluate_symbol_prefilter(
+    symbol: str | None,
+    *,
+    allow_secondary_override: bool = False,
+) -> dict[str, object]:
+    """Purely in-memory trade execution pre-filter node.
+
+    Returns ``{"approved": bool, "normalized_symbol": "<BASE>", "reason": "<CODE>"}``
+    without modifying leverage, position size, or SL/TP levels.
+    """
+    base = normalize_base_asset(symbol)
+    if base in HARD_BLACKLIST:
+        return {
+            "approved": False,
+            "normalized_symbol": base,
+            "reason": SYMBOL_BLACKLISTED_HARD,
+        }
+    if base in SECONDARY_BLACKLIST and not allow_secondary_override:
+        return {
+            "approved": False,
+            "normalized_symbol": base,
+            "reason": SYMBOL_BLACKLISTED_SECONDARY,
+        }
+    return {
+        "approved": True,
+        "normalized_symbol": base,
+        "reason": "OK",
+    }

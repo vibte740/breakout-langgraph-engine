@@ -40,7 +40,7 @@ def _market_data(symbol: str, price: float = 60_050.0) -> MarketData:
 
 def _signal(*, entry: float = 60_050.0, detected_at: float, sl: float = 59_800.0) -> BreakoutSignal:
     return BreakoutSignal(
-        symbol="BTC/USDT:USDT",
+        symbol="SOL/USDT:USDT",
         direction="long",
         entry_price=entry,
         breakout_price=60_000.0,
@@ -175,7 +175,7 @@ def _pos(*, peak: float, armed: bool, opened_at: float | None = None) -> Tracked
     return TrackedPosition(
         thread_id="t",
         exchange="binance",
-        symbol="BTC/USDT:USDT",
+        symbol="SOL/USDT:USDT",
         perp_ticker="BTCUSDT",
         direction="long",
         entry_price=100.0,

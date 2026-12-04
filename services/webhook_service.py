@@ -148,6 +148,20 @@ class WebhookService:
         if not self.settings.webhook_url:
             return {"success": False, "error": "Webhook URL not configured"}
 
+        # Purely in-memory trade execution pre-filter (zero I/O; allows reduce_only closes).
+        is_reduce_only = bool(payload.get("reduce_only")) or str(
+            payload.get("action") or payload.get("side") or ""
+        ).strip().lower() in {"close", "exit", "flatten"}
+        if not is_reduce_only:
+            from services.risk_guards import evaluate_symbol_prefilter
+
+            pf_res = evaluate_symbol_prefilter(
+                str(payload.get("symbol") or payload.get("perp_ticker") or ""),
+                allow_secondary_override=bool(payload.get("override_secondary_blacklist")),
+            )
+            if not pf_res["approved"]:
+                return {"success": False, "error": str(pf_res["reason"])}
+
         # Final policy + Qdrant veto guard for every direct webhook dispatch.
         origin = str(payload.get("origin") or "lg").strip().lower()
         requested_mode = str(payload.get("mode") or "LIVE").strip().upper()

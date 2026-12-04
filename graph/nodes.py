@@ -333,6 +333,19 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
     errors = dict(state.get("errors", {}))
     
     for symbol in symbols:
+        from services.risk_guards import evaluate_symbol_prefilter
+
+        pf_res = evaluate_symbol_prefilter(symbol)
+        if not pf_res["approved"]:
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="evaluate",
+                reason=str(pf_res["reason"]),
+            )
+            breakout_signals[symbol] = None
+            errors[symbol] = str(pf_res["reason"])
+            continue
         market_data = market_data_dict.get(symbol)
         status_reason = "no_market_data"
         status_direction = ""
@@ -666,6 +679,17 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
     strategy = StrategyService()
 
     async def _evaluate(symbol: str, signal: Any) -> tuple[str, AIGatekeeperDecision | None]:
+        from services.risk_guards import evaluate_symbol_prefilter
+
+        pf_res = evaluate_symbol_prefilter(symbol)
+        if not pf_res["approved"]:
+            return symbol, AIGatekeeperDecision(
+                symbol=symbol,
+                action="reject",
+                confidence=1.0,
+                reasoning=str(pf_res["reason"]),
+                risk_factors=[str(pf_res["reason"])],
+            )
         market_data = market_data_dict.get(symbol)
         if not market_data:
             return symbol, None
@@ -1205,6 +1229,21 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         
         if not signal or not signal.confirmed:
             trade_decisions[symbol] = None
+            continue
+
+        from services.risk_guards import evaluate_symbol_prefilter
+
+        pf_res = evaluate_symbol_prefilter(symbol)
+        if not pf_res["approved"]:
+            logger.info(
+                "PREFILTER_REJECT | %s | %s | reason=%s",
+                str(exchange_name).upper(),
+                pf_res["normalized_symbol"],
+                pf_res["reason"],
+            )
+            trade_decisions[symbol] = None
+            execution_results[symbol] = {"success": False, "error": str(pf_res["reason"])}
+            errors[symbol] = str(pf_res["reason"])
             continue
 
         # CENTRAL STRATEGY BRAIN decision is evaluated at the final pre-dispatch

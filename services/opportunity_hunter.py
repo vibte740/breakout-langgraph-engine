@@ -856,6 +856,18 @@ class OpportunityHunter:
         self, candidate: Any, *, aggressive_flat: bool = False
     ) -> tuple[str, Any, Any, float] | None:
         """Evaluate one candidate through Breakout → Pullback → Range (+ 5m aggressive flat fallback)."""
+        from services.risk_guards import evaluate_symbol_prefilter
+
+        pf_sym = str(getattr(candidate, "perp_ticker", "") or getattr(candidate, "perp_ccxt", ""))
+        pf_res = evaluate_symbol_prefilter(pf_sym)
+        if not pf_res["approved"]:
+            logger.info(
+                "PREFILTER_REJECT | %s | %s | reason=%s",
+                str(getattr(candidate, "exchange", "") or "UNKNOWN").upper(),
+                pf_res["normalized_symbol"],
+                pf_res["reason"],
+            )
+            return None
         await self._ensure_services()
         from models.state import BreakoutSignal, MarketData, OHLCV
         from services.live_position_guardian import build_timeframe_snapshot
@@ -1431,6 +1443,18 @@ class OpportunityHunter:
         self, candidate: Any, signal: Any, market_data: Any, *, is_flat: bool = False
     ) -> dict[str, Any]:
         """Execute with error diagnosis, fail-safe ISOLATED margin abort, and one retry."""
+        from services.risk_guards import evaluate_symbol_prefilter
+
+        pf_sym = str(getattr(candidate, "perp_ticker", "") or getattr(signal, "symbol", ""))
+        pf_res = evaluate_symbol_prefilter(pf_sym)
+        if not pf_res["approved"]:
+            logger.info(
+                "PREFILTER_REJECT | %s | %s | reason=%s",
+                str(getattr(candidate, "exchange", "") or "UNKNOWN").upper(),
+                pf_res["normalized_symbol"],
+                pf_res["reason"],
+            )
+            return {"ok": False, "error": str(pf_res["reason"])}
         for attempt in range(2):
             try:
                 raw = await self._execute(candidate, signal, market_data)

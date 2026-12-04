@@ -70,7 +70,7 @@ async def test_webhook_payload_is_always_5x_and_5_to_6_margin():
         return _FakeResponse()
 
     service._post_with_retry = _fake_post  # type: ignore[assignment]
-    await service.send_signal({"symbol": "BTCUSDT", "side": "LONG"})
+    await service.send_signal({"symbol": "SOLUSDT", "side": "LONG"})
 
     assert captured["leverage"] == 5
     assert float(captured["margin_usdt"]) == pytest.approx(6.0)
@@ -96,7 +96,7 @@ async def test_webhook_blocks_mismatched_roi_bracket():
     service._post_with_retry = _fake_post  # type: ignore[assignment]
     result = await service.send_signal(
         {
-            "symbol": "BTCUSDT",
+            "symbol": "SOLUSDT",
             "side": "SHORT",
             "exchange": "okx",
             "origin": "manual",
