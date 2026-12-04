@@ -23,11 +23,11 @@ from services.webhook_service import WebhookService
 
 
 HARD_ASSETS = [
-    "INIT", "XRP", "WLD", "ADA", "ONDO", "AVAX", "DOGE", "FIL", "ETC", "BTC", "ZEC", "SKY", "1000PEPE",
+    "INIT", "XRP", "WLD", "ADA", "ONDO", "AVAX", "DOGE", "FIL", "ETC", "BTC", "ZEC", "SKY", "1000PEPE", "ARB",
 ]
 
 SECONDARY_ASSETS = [
-    "TRX", "ARB", "SEI", "LIT", "BTW", "VVV", "BNB", "BLUR", "MNT", "JUP", "AAVE", "NEAR", "QNT", "MORPHO", "JST", "XAU",
+    "TRX", "SEI", "LIT", "BTW", "VVV", "BNB", "BLUR", "MNT", "JUP", "AAVE", "NEAR", "QNT", "MORPHO", "JST", "XAU",
 ]
 
 APPROVED_ASSETS = ["ETH", "SOL", "LINK", "SUI", "XMR", "APT", "OP", "INJ", "ATOM"]

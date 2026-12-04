@@ -413,13 +413,13 @@ HARD_BLACKLIST: frozenset[str] = frozenset(
         "SKY",
         "1000PEPE",
         "PEPE",  # OKX alias for 1000PEPE
+        "ARB",
     }
 )
 
 SECONDARY_BLACKLIST: frozenset[str] = frozenset(
     {
         "TRX",
-        "ARB",
         "SEI",
         "LIT",
         "BTW",
