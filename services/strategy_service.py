@@ -544,17 +544,27 @@ class StrategyService:
         vwap15 = float(market_data.vwap_15m or 0.0)
         vwap1h = float(market_data.vwap_1h or 0.0)
         adx15 = float(market_data.adx_15m or market_data.adx or 0.0)
-        vol_ratio = float(
-            market_data.volume_ratio_15m or market_data.volume_ratio or 0.0
-        )
-        if min(close15, close1h, ema20_15, ema50_15, ema20_1h, ema50_1h, vwap15, vwap1h) <= 0:
-            _mark(
-                "mtf_regime_data_missing",
-                close_15m=close15,
-                close_1h=close1h,
-                adx_15m=adx15,
+        vol_ratio = float(market_data.volume_ratio_15m or 0.0)
+        if vol_ratio <= 0 and market_data.volume_avg_20 > 0:
+            # MarketData has no ``volume_ratio`` attribute; derive the 5m
+            # multiple from the raw volume fields when the 15m aggregate is
+            # unavailable so we never raise AttributeError mid-cycle.
+            vol_ratio = float(market_data.volume_current) / float(
+                market_data.volume_avg_20
             )
-            return None
+        if min(close15, close1h, ema20_15, ema50_15, ema20_1h, ema50_1h, vwap15, vwap1h) <= 0:
+            # Even if 1h fields are missing, allow the CAPITAL_PROTECTION_STANDBY
+            # multi-setup LONG path whenever 15m close + EMA20/VWAP are present.
+            if close15 > 0 and (ema20_15 > 0 or vwap15 > 0):
+                pass
+            else:
+                _mark(
+                    "mtf_regime_data_missing",
+                    close_15m=close15,
+                    close_1h=close1h,
+                    adx_15m=adx15,
+                )
+                return None
 
         _mark(
             "mtf_regime_evaluated",
@@ -565,6 +575,77 @@ class StrategyService:
             bias_15m=market_data.bias_15m_trend,
             bias_1h=market_data.bias_1h_trend,
         )
+
+        # Multi-setup LONG standby path: in CAPITAL_PROTECTION_STANDBY / LONG-only
+        # mode, do NOT require simultaneous 1d+1h Supertrend + 15m BOS + 1.6x volume.
+        # Approve valid LONG entries when 15m trend is bullish (close > EMA20 or
+        # close > VWAP with 15m RSI in [35, 68]) on either a 5m breakout or a 5m
+        # pullback bounce off EMA20/VWAP.
+        try:
+            from services.strategy_policy import load_policy as _load_strat_policy
+
+            _pol = _load_strat_policy()
+            _standby_long_only = (
+                str(_pol.get("strategy_mode") or "") == "CAPITAL_PROTECTION_STANDBY"
+                or list(_pol.get("allowed_sides") or []) == ["LONG"]
+            )
+        except Exception:
+            _standby_long_only = False
+
+        if _standby_long_only:
+            rsi15 = float(getattr(market_data, "rsi_15m", None) or market_data.rsi or 50.0)
+            last_candle = market_data.ohlcv[-1] if getattr(market_data, "ohlcv", None) else None
+            c5 = float(
+                getattr(last_candle, "close", None)
+                or getattr(market_data, "close_5m", None)
+                or market_data.current_price
+                or close15
+            )
+            o5 = float(getattr(last_candle, "open", None) or getattr(market_data, "open_5m", None) or c5)
+            l5 = float(getattr(last_candle, "low", None) or getattr(market_data, "low_5m", None) or c5)
+            ema20_5 = float(getattr(market_data, "ema_20_5m", None) or market_data.ema_20 or ema20_15)
+            vwap5 = float(getattr(market_data, "vwap_5m", None) or vwap15)
+            bos5 = str(getattr(market_data, "bias_5m_bos", "") or "").lower()
+            swing_hi_5 = float(
+                getattr(market_data, "bias_5m_swing_high", 0.0)
+                or market_data.donchian_high
+                or 0.0
+            )
+            bull_15m_standby = (close15 > ema20_15 or close15 > vwap15) and (35.0 <= rsi15 <= 68.0)
+            is_5m_breakout = bos5 == "bullish" or (swing_hi_5 > 0 and c5 > swing_hi_5)
+            ref_support = max(ema20_5, vwap5) if min(ema20_5, vwap5) > 0 else (ema20_5 or vwap5 or close15)
+            is_5m_pullback_bounce = (
+                ref_support > 0
+                and l5 <= ref_support * 1.006
+                and c5 >= min(ema20_5 or ref_support, vwap5 or ref_support) * 0.998
+                and c5 >= o5
+            )
+            if bull_15m_standby and (is_5m_breakout or is_5m_pullback_bounce):
+                entry = float(market_data.current_price or c5 or close15)
+                if entry > 0:
+                    atr = float(market_data.atr or 0.0) or max(entry * 0.002, 1e-9)
+                    _mark(
+                        "standby_long_multisetup_confirmed",
+                        rsi_15m=rsi15,
+                        setup="5m_breakout" if is_5m_breakout else "5m_pullback_bounce",
+                    )
+                    return BreakoutSignal(
+                        symbol=market_data.symbol,
+                        direction="long",
+                        entry_price=entry,
+                        breakout_price=swing_hi_5 if is_5m_breakout and swing_hi_5 > 0 else ref_support,
+                        breakout_strength=1.0,
+                        volume_ratio=max(vol_ratio, 1.0),
+                        atr=atr,
+                        atr_pct=float(market_data.atr_pct or 0.0),
+                        stop_loss=0.0,
+                        take_profit=0.0,
+                        risk_reward=1.5,
+                        donchian_high=float(market_data.bias_15m_swing_high or entry),
+                        donchian_low=float(market_data.bias_15m_swing_low or entry),
+                        confirmed=True,
+                        setup_type="standby_long_5m_breakout" if is_5m_breakout else "standby_long_5m_pullback_bounce",
+                    )
 
         if adx15 < float(min_adx):
             _mark("regime_adx_below_22", adx_15m=adx15)

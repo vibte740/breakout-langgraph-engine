@@ -76,7 +76,7 @@ For each symbol in universe:
 
 ### 4.4 AI Gatekeeper (Official DeepSeek API)
 **Trigger:** ONLY on mathematically confirmed breakouts  
-**Model:** Configurable (default: `deepseek-chat`; optional `deepseek-reasoner`)
+**Model:** Locked to `deepseek-chat` (all LLM calls)
 **Timeout:** 15s (configurable)
 **Prompt Context:** Symbol, direction, entry, breakout strength (ATR multiples), volume ratio, ATR%, SL/TP, R:R, trend, momentum, RSI, ADX, EMA alignment
 
@@ -139,7 +139,7 @@ For each symbol in universe:
 | `EXCHANGE_MARKET_TYPE` | `swap` | `spot` or `swap` |
 | `DEEPSEEK_API_KEY` | *required* | Official DeepSeek API key |
 | `DEEPSEEK_API_BASE` | `https://api.deepseek.com` | DeepSeek OpenAI-compatible endpoint |
-| `DEEPSEEK_MODEL` | `deepseek-chat` | Model for gatekeeper (`deepseek-reasoner` optional) |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | Locked model for the gatekeeper |
 | `WEBHOOK_URL` | *required* | Trading bot webhook |
 | `WEBHOOK_SECRET` | *required* | HMAC secret |
 | `RISK_PER_TRADE_PCT` | `1.0` | % equity per trade |
@@ -337,7 +337,7 @@ The AI Gatekeeper calls the official DeepSeek API directly through the OpenAI-co
 ChatOpenAI(
     api_key=settings.deepseek_api_key,
     base_url="https://api.deepseek.com",
-    model="deepseek-chat",  # or deepseek-reasoner
+    model="deepseek-chat",  # locked; no other model permitted
     timeout=15.0,
 )
 ```

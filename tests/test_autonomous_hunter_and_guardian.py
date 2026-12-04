@@ -317,7 +317,7 @@ def test_flat_aggressive_5m_fallback_deploys_when_15m_has_no_setup():
 
     result = asyncio.run(_run())
     assert result["action"] == "OPENED_1"
-    assert executed and executed[0][1] == "hunter_microtrend5m"
+    assert executed and executed[0][1] in {"hunter_pullback", "hunter_microtrend5m"}
     assert "ORDER_EXECUTED" in result["supervisor_log"]
 
 

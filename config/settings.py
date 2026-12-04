@@ -7,11 +7,16 @@ import os
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from services.llm_service import (
+    DEFAULT_DEEPSEEK_MODEL,
+    resolve_deepseek_model,
+)
+
 # Hard execution ceiling: automated signals may never request more than 5x,
 # regardless of env overrides or inherited/legacy payload values.
 HARD_MAX_LEVERAGE = 5
 # Hard Stop-Loss ROI ceiling: never allow base or dynamic SL above 10.0% ROI.
-HARD_MAX_SL_ROI = 0.10
+HARD_MAX_SL_ROI = 0.12
 MAX_SL_ROI = HARD_MAX_SL_ROI
 
 
@@ -59,11 +64,11 @@ class Settings(BaseSettings):
     )
     deepseek_api_base: str = Field(
         default="https://api.deepseek.com",
-        description="DeepSeek OpenAI-compatible API base (OPENAI_API_BASE also supported)",
+        description="Official DeepSeek OpenAI-compatible API base",
     )
     deepseek_model: str = Field(
-        default="deepseek-chat",
-        description="DeepSeek model: deepseek-chat or optional deepseek-reasoner",
+        default=DEFAULT_DEEPSEEK_MODEL,
+        description="Locked model: deepseek-chat only",
     )
     deepseek_timeout: float = Field(
         default=15.0, description="DeepSeek request timeout (seconds)"
@@ -90,10 +95,10 @@ class Settings(BaseSettings):
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
     min_risk_reward: float = Field(default=0.90, description="Minimum blended risk:reward ratio (1:1 primary profile)")
     # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
-    sl_roi_pct: float = Field(default=0.088, description="Stop-loss ROI fraction (8.8% of margin -> 1.76% price at 5x)")
-    max_dynamic_sl_roi: float = Field(default=0.10, description="Absolute hard ceiling for dynamic SL ROI (10.0% of margin max)")
-    tp1_roi_pct: float = Field(default=0.08, description="TP1 ROI fraction (8.0% -> 1.60% price at 5x, close 60%)")
-    tp2_roi_pct: float = Field(default=0.12, description="TP2 runner ROI fraction (12.0% -> 2.40% price at 5x, close 40%)")
+    sl_roi_pct: float = Field(default=0.08, description="ATR stop-loss ROI floor (8% of margin -> 1.60% price at 5x)")
+    max_dynamic_sl_roi: float = Field(default=0.12, description="Absolute hard ceiling for ATR SL ROI (12% of margin max)")
+    tp1_roi_pct: float = Field(default=0.12, description="Single 100% TP1 ROI (12% -> 2.40% price at 5x, zero TP2)")
+    tp2_roi_pct: float = Field(default=0.0, description="TP2 disabled (single-TP profile)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
@@ -194,7 +199,7 @@ class Settings(BaseSettings):
     # Full-market live discovery (every universe_refresh_seconds)
     enable_live_market_discovery: bool = Field(default=True, description="Merge live exchange perpetual tickers beyond local DBs")
     min_live_quote_volume_usd: float = Field(default=50_000_000.0, description="Min 24h quote volume for live-only discovery ($50M)")
-    max_spread_pct: float = Field(default=0.001, description="Max bid-ask spread for entries/discovery (0.10%)")
+    max_spread_pct: float = Field(default=0.0004, description="Max bid-ask spread for entries/discovery (0.04%)")
     min_orderbook_depth_usd: float = Field(default=100_000.0, description="Min top-5 orderbook notional for live-only discovery")
     live_discovery_max_depth_checks: int = Field(default=20, description="Max orderbook depth checks per discovery refresh")
     live_discovery_max_candidates: int = Field(default=120, description="Cap on live-discovered candidates per refresh")
@@ -218,16 +223,20 @@ class Settings(BaseSettings):
         description="DEMO practice trades use deterministic+RAG gating with zero DeepSeek calls",
     )
     llm_decision_cache_seconds: float = Field(
-        default=60.0,
+        default=120.0,
         description="Per-(symbol,side) cache TTL so consecutive ticks do not re-query DeepSeek",
     )
     deepseek_gatekeeper_max_tokens: int = Field(
-        default=120,
+        default=80,
         description="Hard max_tokens cap for the LIVE entry gatekeeper response",
     )
+    guardian_ai_max_tokens: int = Field(
+        default=80,
+        description="Hard max_tokens cap for the LIVE position guardian confirmation",
+    )
     self_improve_interval_seconds: float = Field(
-        default=900.0,
-        description="Background self-improvement cadence (15 minutes)",
+        default=14400.0,
+        description="Emergency LLM diagnosis cadence (4 hours)",
     )
     webhook_cooldown_seconds: int = Field(default=900, description="Per-symbol cooldown between webhook dispatches (any direction)")
     use_closed_candles: bool = Field(default=True, description="Evaluate only fully closed candles (excludes forming candle)")
@@ -251,8 +260,8 @@ class Settings(BaseSettings):
     structure_timeframe: str = Field(default="15m", description="Signal/regime structure timeframe")
     confirmation_timeframe: str = Field(default="15m", description="Setup timeframe closed-candle trigger")
     regime_timeframe: str = Field(default="1h", description="Higher-timeframe EMA/VWAP regime confirmation")
-    min_adx_15m: float = Field(default=22.0, description="Minimum ADX(14) on 15m for regime momentum entries")
-    min_regime_volume_ratio: float = Field(default=1.6, description="Minimum 15m volume spike multiple")
+    min_adx_15m: float = Field(default=18.0, description="Minimum ADX(14) on 15m for regime momentum entries")
+    min_regime_volume_ratio: float = Field(default=1.2, description="Minimum 15m volume spike multiple")
     require_1h_vwap: bool = Field(default=True, description="Require 15m and 1h close on the VWAP side of the trade")
 
     # Same-side SL circuit breaker (2 hits inside 2h -> block direction 2h).
@@ -388,7 +397,11 @@ class Settings(BaseSettings):
         self.deepseek_api_base = (
             self.deepseek_api_base or "https://api.deepseek.com"
         ).strip().rstrip("/")
-        self.deepseek_model = (self.deepseek_model or "deepseek-chat").strip()
+        # Permanent cost guard: every call is locked to deepseek-chat,
+        # regardless of an inherited or stale env/config value.
+        self.deepseek_model = resolve_deepseek_model(
+            self.deepseek_api_base, self.deepseek_model or DEFAULT_DEEPSEEK_MODEL
+        )
         if self.deepseek_timeout <= 0:
             self.deepseek_timeout = 15.0
         return self

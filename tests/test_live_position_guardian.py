@@ -106,7 +106,7 @@ def test_roi_and_price_helpers():
     assert price_at_roi_pct(1.0, "SHORT", -10.0, 5) == pytest.approx(1.02)
     assert price_at_roi_pct(1.0, "SHORT", -12.0, 5) == pytest.approx(1.024)
     assert price_at_roi_pct(1.0, "LONG", -10.0, 5) == pytest.approx(0.98)
-    # Adverse stops are hard-capped at the uniform 8.0% ROI cap.
+    # Adverse stops are hard-capped at the 12.0% ROI cap.
     capped = safe_sl_price(
         entry_price=1.0,
         side="SHORT",
@@ -115,8 +115,8 @@ def test_roi_and_price_helpers():
         mark_price=1.01,
         tick_size=0.0001,
     )
-    assert capped == pytest.approx(1.016, abs=0.0002)
-    assert MAX_DYNAMIC_SL_ROI == 0.08
+    assert capped == pytest.approx(1.024, abs=0.0002)
+    assert MAX_DYNAMIC_SL_ROI == 0.12
 
 
 def test_short_stop_hunt_holds_uniform_8pct_sl():
@@ -319,5 +319,6 @@ def test_guardian_tick_widens_stop_hunt_position(tmp_path):
     )
     asyncio.run(guardian.tick())
 
-    # Uniform 8% SL: the stop-hunt is held, not widened, and never closed.
-    assert gateway.actions == []
+    # Clean stop-hunt with intact structure: deterministic widen within the
+    # 12% ATR cap, never a market close.
+    assert gateway.actions and gateway.actions[0]["action"] == "WIDEN_SL"

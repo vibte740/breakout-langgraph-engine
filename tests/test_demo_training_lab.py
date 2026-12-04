@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -211,8 +212,8 @@ async def test_demo_lab_opens_1to1_bidirectional_demo_trades_during_live_standby
         assert payload["mode"] == "DEMO"
         assert payload["origin"] == DEMO_ORIGIN
         assert payload["side"] == "SHORT"  # bidirectional practice even while LIVE blocks SHORT
-        assert 3.8 <= payload["margin_usdt"] <= 4.2
-        assert payload["max_notional_usdt"] <= 21.0
+        assert 5.0 <= payload["margin_usdt"] <= 6.0
+        assert payload["max_notional_usdt"] <= 30.0
         assert payload["size_mode"] == "fixed_margin"
         assert payload["leverage"] == 5
         assert payload["margin_mode"] == "isolated"
@@ -299,6 +300,9 @@ async def test_guardian_manages_demo_positions_identically_to_live(tmp_path):
 async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(tmp_path, monkeypatch):
     policy_path = tmp_path / "live_strategy_policy.json"
     monkeypatch.setenv("LIVE_STRATEGY_POLICY_PATH", str(policy_path))
+    monkeypatch.setenv(
+        "LLM_DIAGNOSIS_STATE_PATH", str(tmp_path / "llm_diag_state.json")
+    )
     monkeypatch.setenv("QDRANT_RAG_ENABLED", "true")
     save_policy(
         {
@@ -402,11 +406,35 @@ async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(
     async def _telemetry():
         return {
             "open_positions": [aligned_long_pos],
-            "closed_trades": [],
+            "closed_trades": [
+                {
+                    "broker": "bybit",
+                    "mode": "live",
+                    "symbol": "BTCUSDT",
+                    "side": "LONG",
+                    "net_realized_pnl": -1.5,
+                    "roi_pct": -4.0,
+                    "exit_reason": "SL",
+                    "time_ms": int(time.time() * 1000),
+                }
+            ],
+            "live_closed_trades": [
+                {
+                    "broker": "bybit",
+                    "mode": "live",
+                    "symbol": "BTCUSDT",
+                    "side": "LONG",
+                    "net_realized_pnl": -1.5,
+                    "roi_pct": -4.0,
+                    "exit_reason": "SL",
+                    "time_ms": int(time.time() * 1000),
+                }
+            ],
             "demo_closed_trades": demo_wins,
         }
 
     runner = SelfImprovementGraphRunner(
+        settings=Settings(_env_file=None),
         telemetry_loader=_telemetry,
         llm=None,
         use_memory=True,
@@ -422,13 +450,13 @@ async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(
 
     # Verify LIVE graduated cleanly out of CAPITAL_PROTECTION_STANDBY while preserving LIVE caps
     updated = load_policy(force=True)
-    assert updated["strategy_mode"] == "TREND_PULLBACK_15M"
+    assert updated["strategy_mode"] == "ACTIVE_LIVE_AND_DEMO"
     assert "LONG" in updated["allowed_sides"]
     assert updated["max_margin_usdt"] <= 6.0
-    assert updated["single_tp_only"] is False
-    assert updated["tp1_roi"] == pytest.approx(0.08)
-    assert updated["tp2_roi"] == pytest.approx(0.12)
-    assert updated["post_close_symbol_cooldown_minutes"] >= 30
+    assert updated["single_tp_only"] is True
+    assert updated["tp1_roi"] == pytest.approx(0.12)
+    assert updated["tp2_roi"] == pytest.approx(0.0)
+    assert updated["post_close_symbol_cooldown_minutes"] >= 15
 
 
 @pytest.mark.asyncio

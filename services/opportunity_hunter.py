@@ -679,7 +679,11 @@ class OpportunityHunter:
                 exchanges=getattr(market_service, "_exchanges", {}),
                 market_service=market_service,
             )
-            from services.risk_guards import DEFAULT_BLOCKED_SYMBOLS, normalize_ticker
+            from services.risk_guards import (
+                DEFAULT_BLOCKED_SYMBOLS,
+                is_low_cap_memecoin,
+                normalize_ticker,
+            )
 
             blocked = {
                 normalize_ticker(sym)
@@ -690,6 +694,7 @@ class OpportunityHunter:
                 cand
                 for cand in raw_candidates
                 if normalize_ticker(getattr(cand, "perp_ticker", "")) not in blocked
+                and not is_low_cap_memecoin(getattr(cand, "perp_ticker", ""))
             ]
             self._candidates_ts = now
         except Exception as exc:
@@ -823,6 +828,73 @@ class OpportunityHunter:
                         "Breakout" if is_bo5 else "Pullback",
                         "long",
                         float(snap5.swing_high if is_bo5 and snap5.swing_high > 0 else sup5),
+                    )
+        if setup is None and snap15 is not None and snap5 is not None:
+            # ACTIVE_LIVE_AND_DEMO bidirectional 15m/5m path: 15m EMA20 OR
+            # VWAP alignment + 5m breakout / pullback, 15m RSI 30-70. No
+            # stacked 1d + 1h Supertrend bottleneck.
+            try:
+                from services.strategy_policy import load_policy as _load_active_policy
+
+                _apol = _load_active_policy()
+                _active_mode = (
+                    str(_apol.get("strategy_mode") or "") == "ACTIVE_LIVE_AND_DEMO"
+                    or not bool(_apol.get("require_htf_ema_vwap_alignment", False))
+                )
+            except Exception:
+                _active_mode = False
+            if _active_mode:
+                rsi15 = float(snap15.rsi or 50.0)
+                rsi_ok = 30.0 <= rsi15 <= 70.0
+                c5 = float(last5.get("close") or snap5.close)
+                o5 = float(last5.get("open") or c5)
+                h5 = float(last5.get("high") or c5)
+                l5 = float(last5.get("low") or c5)
+                bull15 = (snap15.close > snap15.ema20 > 0) or (
+                    vwap15 > 0 and snap15.close > vwap15
+                )
+                bear15 = (snap15.ema20 > 0 and snap15.close < snap15.ema20) or (
+                    vwap15 > 0 and snap15.close < vwap15
+                )
+                bo5 = snap5.bos == "bullish" or (
+                    snap5.swing_high > 0 and c5 > snap5.swing_high
+                )
+                bd5 = snap5.bos == "bearish" or (
+                    snap5.swing_low > 0 and c5 < snap5.swing_low
+                )
+                sup5 = (
+                    max(snap5.ema20, vwap15)
+                    if min(snap5.ema20, vwap15) > 0
+                    else (snap5.ema20 or vwap15 or c5)
+                )
+                res5 = (
+                    min(snap5.ema20, vwap15)
+                    if min(snap5.ema20, vwap15) > 0
+                    else (snap5.ema20 or vwap15 or c5)
+                )
+                pb_long = (
+                    sup5 > 0
+                    and l5 <= sup5 * 1.006
+                    and c5 >= min(snap5.ema20 or sup5, vwap15 or sup5) * 0.998
+                    and c5 >= o5
+                )
+                pb_short = (
+                    res5 > 0
+                    and h5 >= res5 * 0.994
+                    and c5 <= max(snap5.ema20 or res5, vwap15 or res5) * 1.002
+                    and c5 <= o5
+                )
+                if rsi_ok and bull15 and (bo5 or pb_long):
+                    setup = (
+                        "Breakout" if bo5 else "Pullback",
+                        "long",
+                        float(snap5.swing_high if bo5 and snap5.swing_high > 0 else sup5),
+                    )
+                elif rsi_ok and bear15 and (bd5 or pb_short):
+                    setup = (
+                        "Breakout" if bd5 else "Pullback",
+                        "short",
+                        float(snap5.swing_low if bd5 and snap5.swing_low > 0 else res5),
                     )
         if setup is None and aggressive_flat:
             lower_bb5, upper_bb5, _mid_bb5 = self._bollinger(raw5)

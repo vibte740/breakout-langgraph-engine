@@ -69,11 +69,11 @@ INITIAL_SL_ROI = 0.08          # 8.0% ROI = 1.60% price at 5x
 TP1_ROI = 0.12                 # single 100% TP1 = 12.0% ROI
 TP2_ROI = 0.0                  # zero TP2
 ANTI_HUNT_TRIGGER_ROI = -6.0   # enter stop-hunt defence zone
-ANTI_HUNT_TARGET_ROI = -8.0    # uniform 8% SL; widening disabled
-ANTI_HUNT_SECOND_TARGET_ROI = -8.0
-MAX_DYNAMIC_SL_ROI = 0.08      # uniform 8.0% ROI hard cap
+ANTI_HUNT_TARGET_ROI = -12.0   # ATR SL hard cap (8%-12% ROI band)
+ANTI_HUNT_SECOND_TARGET_ROI = -12.0
+MAX_DYNAMIC_SL_ROI = 0.12      # 12.0% ROI hard cap
 MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
-RESTORE_SL_ROI = -8.8          # restore tighter 8% SL once recovered
+RESTORE_SL_ROI = -8.0          # restore tighter 8% SL once recovered
 RESTORE_TRIGGER_ROI = -4.0
 PROFIT_LOCK_TRIGGER_ROI = 8.5
 PROFIT_LOCK_ROI = 4.0
@@ -81,7 +81,7 @@ PROFIT_LOCK_MAX_ROI = 4.0
 BREAKEVEN_ARM_ROI = 5.0
 BREAKEVEN_LOCK_ROI = 0.6
 DANGER_AI_ROI = -6.0
-AI_COOLDOWN_SECONDS = 30.0
+AI_COOLDOWN_SECONDS = 600.0
 SL_ADJUST_ACTIONS = {
     "WIDEN_SL",
     "TIGHTEN_SL",
@@ -938,6 +938,40 @@ class ReceiverGateway:
             )
         return await self._post("/internal/guardian/apply", payload)
 
+    async def flip_position(
+        self,
+        *,
+        broker: str,
+        symbol: str,
+        old_side: str,
+        new_side: str,
+        entry_price: float,
+        mark_price: float,
+        leverage: float,
+        atr_pct_15m: float,
+        mode: str = "live",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Atomically close ``old_side`` and open ``new_side`` on the receiver.
+
+        The receiver owns the exchange adapters; this gateway only forwards the
+        authenticated instruction.  A failed reverse open must leave the account
+        flat, never half-flipped.
+        """
+        payload: dict[str, Any] = {
+            "broker": str(broker or "").strip().lower(),
+            "mode": "demo" if str(mode or "live").strip().lower() == "demo" else "live",
+            "symbol": str(symbol or "").strip().upper(),
+            "old_side": str(old_side or "").strip().upper(),
+            "new_side": str(new_side or "").strip().upper(),
+            "entry_price": float(entry_price or 0.0),
+            "mark_price": float(mark_price or 0.0),
+            "leverage": float(leverage or 5.0),
+            "atr_pct_15m": float(atr_pct_15m or 0.0),
+            "reason": str(reason or "")[:300],
+        }
+        return await self._post("/internal/guardian/flip", payload)
+
     async def list_closed_trades(
         self,
         limit: int = 15,
@@ -998,16 +1032,14 @@ class GuardianAI:
         if not api_key:
             return None
         try:
-            from langchain_openai import ChatOpenAI
+            from services.llm_service import build_chat_model
 
-            self._llm = ChatOpenAI(
+            self._llm = build_chat_model(
                 api_key=api_key,
-                base_url=str(getattr(self.settings, "deepseek_api_base", "") or ""),
+                api_base=str(getattr(self.settings, "deepseek_api_base", "") or ""),
                 model=str(getattr(self.settings, "deepseek_model", "") or "deepseek-chat"),
-                temperature=0.0,
-                max_tokens=220,
+                max_tokens=80,
                 timeout=12.0,
-                max_retries=0,
             )
         except Exception as exc:
             logger.warning("guardian AI init failed: %s", exc)
@@ -1278,6 +1310,8 @@ class LivePositionGuardian:
                     )
                     ai_allowed = (
                         not demo_llm_bypass
+                        and pos.mode == "live"
+                        and pos.roi_pct <= DANGER_AI_ROI
                         and (now - state.ai_last_ts) >= AI_COOLDOWN_SECONDS
                     )
                     thread_key = (
@@ -1345,8 +1379,11 @@ class LivePositionGuardian:
                         state.last_action = canonical
                         state.last_reason = str(result.get("reasoning") or "")
 
-                    if str(result.get("zone") or "") == "DANGER":
-                        if ai_allowed:
+                    if ai_allowed:
+                        zone = str(result.get("zone") or "")
+                        if result.get("ai_used") or zone.startswith(
+                            ("DANGER", "ANTI_HUNT", "REGIME_FLIP_REVERSAL")
+                        ):
                             state.ai_last_ts = now
                         if result.get("ai_used"):
                             state.ai_last_action = canonical

@@ -127,7 +127,15 @@ def supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> p
     return df
 
 
-async def fetch_ohlcv(exchange: ccxt.Exchange, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
+async def fetch_ohlcv(
+    exchange: ccxt.Exchange,
+    symbol: str,
+    timeframe: str,
+    limit: int,
+    *,
+    market_svc: Optional[MarketService] = None,
+    ex_id: str = "",
+) -> pd.DataFrame:
     """Fetch OHLCV and return DataFrame."""
     try:
         ohlcv = await exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
@@ -136,13 +144,27 @@ async def fetch_ohlcv(exchange: ccxt.Exchange, symbol: str, timeframe: str, limi
         df.set_index("timestamp", inplace=True)
         return df
     except Exception as e:
-        log.error(f"{symbol}: fetch error: {e}")
+        msg_low = str(e).lower()
+        if any(tok in msg_low for tok in ("418", "429", "-1003", "too many requests", "rate limit", "banned")):
+            if market_svc is not None and ex_id:
+                market_svc.arm_backoff(ex_id, e)
+            log.warning(f"{symbol} ({ex_id}): rate-limited, aborting {ex_id} for this scan cycle: {e}")
+        else:
+            log.error(f"{symbol}: fetch error: {e}")
         return pd.DataFrame()
 
 
-async def analyze_symbol(exchange: ccxt.Exchange, symbol: str) -> Optional[Signal]:
+async def analyze_symbol(
+    exchange: ccxt.Exchange,
+    symbol: str,
+    *,
+    market_svc: Optional[MarketService] = None,
+    ex_id: str = "",
+) -> Optional[Signal]:
     """Run supertrend analysis on a single symbol."""
-    df = await fetch_ohlcv(exchange, symbol, TIMEFRAME, LOOKBACK)
+    df = await fetch_ohlcv(
+        exchange, symbol, TIMEFRAME, LOOKBACK, market_svc=market_svc, ex_id=ex_id
+    )
     if df.empty or len(df) < ST_PERIOD + 5:
         return None
 
@@ -286,10 +308,14 @@ async def run_scan(send_startup_msg: bool = False):
     for symbol in symbols:
         signal = None
         for ex_id, ex_client in exchanges.items():
+            if market_svc.is_backing_off(ex_id):
+                continue
             resolved = _resolve_market_symbol(ex_client, symbol)
             if not resolved:
                 continue
-            signal = await analyze_symbol(ex_client, resolved)
+            signal = await analyze_symbol(
+                ex_client, resolved, market_svc=market_svc, ex_id=ex_id
+            )
             if signal:
                 signal.symbol = f"{symbol} ({ex_id})"
                 break

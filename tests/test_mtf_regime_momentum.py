@@ -198,5 +198,21 @@ def test_uniform_five_to_seven_margin_across_brokers():
     assert settings.max_position_margin_usdt == 6.0
     assert settings.max_position_notional_usd == 30.0
     assert settings.sl_roi_pct == 0.08
-    assert settings.tp1_roi_pct == 0.10
+    assert settings.tp1_roi_pct == 0.12
     assert settings.tp2_roi_pct == 0.0
+
+
+def test_mtf_regime_handles_missing_15m_volume_ratio_without_attribute_error():
+    """Regression: live MarketData has no ``volume_ratio`` attribute.
+
+    When the 15m aggregate is zero the detector must fall back to the raw
+    5m volume multiple instead of raising AttributeError mid coin-cycle.
+    """
+    strategy = StrategyService(min_risk_reward=1.6)
+    diag: dict = {}
+    market = _market(volume_ratio_15m=0.0, volume_current=1800.0, volume_avg_20=1000.0)
+    # Must not raise AttributeError; absence of the 15m aggregate may still
+    # cause the downstream anti-pump gate to reject, which is fail-safe.
+    strategy.detect_mtf_regime_momentum(market, diagnostics=diag)
+    assert diag.get("reason")
+    assert diag["volume_ratio_15m"] == pytest.approx(1.8)

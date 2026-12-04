@@ -109,13 +109,15 @@ class _FakeGateway:
         pass
 
 
-def test_guardian_graph_declares_four_explicit_nodes():
+def test_guardian_graph_declares_flip_and_notify_nodes():
     gateway = _FakeGateway()
     workflow = create_guardian_graph(gateway=gateway, ai_enabled=False)
     assert set(workflow.nodes) == {
         "inspect_live_position_node",
         "classify_risk_and_regime_node",
         "langgraph_ai_brain_node",
+        "flip_reversal_node",
+        "notify_and_rag_store_node",
         "execute_and_notify_node",
     }
 
@@ -160,11 +162,13 @@ def test_stop_hunt_uses_deterministic_fallback_with_capped_widen():
             await runner.close()
 
     result = asyncio.run(_run())
-    # Uniform 8% SL: widening is disabled and no market close is submitted.
-    assert result["action"] == ACTION_HOLD
+    # Clean stop-hunt with intact structure is handled deterministically: widen
+    # within the 12% cap, no DeepSeek call and no market close.
+    assert result["action"] == ACTION_WIDEN_SL
     assert result["ai_used"] is False
-    assert result["executed"] is False
-    assert gateway.actions == []
+    assert result["executed"] is True
+    assert gateway.actions[0]["action"] == "WIDEN_SL"
+    assert result["target_sl_roi"] <= MAX_DYNAMIC_SL_ROI
 
 
 def test_profit_lock_ratchets_into_profit_at_plus_9_roi():
@@ -195,7 +199,9 @@ def test_profit_lock_ratchets_into_profit_at_plus_9_roi():
 
 
 def test_deepseek_node_accepts_structured_json_and_caps_target():
-    gateway = _FakeGateway(_stop_hunt_5m(), _bearish_15m())
+    # Ambiguous 15m chop + stop-hunt at -7% ROI is the only emergency case.
+    chop_15m = _candles([1.0 + (0.002 if i % 2 else 0.0) for i in range(80)])
+    gateway = _FakeGateway(_stop_hunt_5m(), chop_15m)
 
     class FakeLLM:
         def __init__(self, **kwargs):
@@ -229,22 +235,25 @@ def test_deepseek_node_accepts_structured_json_and_caps_target():
                 use_memory=True,
             )
             try:
-                return await runner.ainvoke({"position": _position()})
+                return await runner.ainvoke(
+                    {"position": _position(mark_price=1.014), "ai_allowed": True}
+                )
             finally:
                 await runner.close()
 
     result = asyncio.run(_run())
-    assert result["action"] == ACTION_HOLD
+    assert result["action"] == "HOLD_SL"
     assert result["ai_used"] is True
     assert result["confidence"] == pytest.approx(0.88)
-    assert "widening is disabled" in result["reasoning"]
-    # Even when DeepSeek asks for 15% ROI, widening past the 8% cap is refused.
+    # Even when DeepSeek asks for 15% ROI, widening remains disabled and the
+    # exchange-native ATR stop is held.
     assert result["target_sl_roi"] is None
     assert gateway.actions == []
 
 
 def test_timeout_falls_back_deterministically():
-    gateway = _FakeGateway(_stop_hunt_5m(), _bearish_15m())
+    chop_15m = _candles([1.0 + (0.002 if i % 2 else 0.0) for i in range(80)])
+    gateway = _FakeGateway(_stop_hunt_5m(), chop_15m)
 
     class TimeoutLLM:
         def __init__(self, **kwargs):
@@ -262,13 +271,15 @@ def test_timeout_falls_back_deterministically():
                 use_memory=True,
             )
             try:
-                return await runner.ainvoke({"position": _position()})
+                return await runner.ainvoke(
+                    {"position": _position(mark_price=1.014), "ai_allowed": True}
+                )
             finally:
                 await runner.close()
 
     result = asyncio.run(_run())
     assert result["ai_fallback"] is True
-    assert result["action"] == ACTION_HOLD
+    assert result["action"] == "HOLD_SL"
     assert result["executed"] is False
 
 
@@ -315,12 +326,12 @@ def test_guardian_telegram_message_has_every_required_field():
         assert expected in text
 
 
-def test_clamp_target_sl_roi_strictly_enforces_8_8_pct_cap():
-    assert MAX_DYNAMIC_SL_ROI == 0.088
-    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.088)
-    assert clamp_target_sl_roi(0.088) == pytest.approx(0.088)
-    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.088)
-    assert clamp_target_sl_roi(-0.088) == pytest.approx(-0.088)
+def test_clamp_target_sl_roi_strictly_enforces_12_pct_cap():
+    assert MAX_DYNAMIC_SL_ROI == 0.12
+    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.12)
+    assert clamp_target_sl_roi(0.12) == pytest.approx(0.12)
+    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.12)
+    assert clamp_target_sl_roi(-0.12) == pytest.approx(-0.12)
 
 
 def test_regime_flip_in_drawdown_never_market_closes_never_widens():

@@ -255,12 +255,12 @@ async def test_tick_exception_caught_and_logged_without_stopping_next_tick(tmp_p
             patch("services.position_monitor_service.get_position_monitor", return_value=monitor),
             patch(
                 "services.coin_universe_service.CoinUniverseService.get_eligible_perpetual_coins",
-                AsyncMock(side_effect=[RuntimeError("9Router timeout"), []]),
+                AsyncMock(side_effect=[RuntimeError("LLM timeout"), []]),
             ),
         ):
             await engine.run_continuous(monitor_interval=1, max_cycles=2)
 
-        assert any("WATCHDOG_TICK_ERROR" in m and "9Router timeout" in m for m in logs)
+        assert any("WATCHDOG_TICK_ERROR" in m and "LLM timeout" in m for m in logs)
         assert any("TICK_CHECK | Live Open Positions:" in m for m in logs)
     finally:
         loguru_logger.remove(sink_id)

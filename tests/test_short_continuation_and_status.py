@@ -151,7 +151,7 @@ def test_live_status_file_contains_strategy_positions_and_reasons(tmp_path, monk
     assert "TP1             : 12.0% ROI" in text
     assert "TP2             : disabled" in text
     assert "max 6.00 USDT" in text
-    assert "30m post-close symbol cooldown" in text
+    assert "15m post-close symbol cooldown" in text
     assert "ETHUSDT SHORT" in text
     assert "TOP SCANNED SHORT CANDIDATES" in text
     assert "bearish 5m continuation" in text

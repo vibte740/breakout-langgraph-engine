@@ -1,22 +1,238 @@
-"""DeepSeek-backed AI gatekeeper helpers.
+"""DeepSeek-backed AI helpers with a deterministic-first cost guard.
 
-The LangGraph decision node talks to the official DeepSeek API through the
-OpenAI-compatible ``ChatOpenAI`` client. This module keeps response parsing and
-error formatting in one place so a transient API failure is logged with the
-exact HTTP status/body and can never stall the tick loop.
+DeepSeek is an *emergency-only* tool. Routine entries, DEMO practice and routine
+guardian SL/TP actions never call it. All external calls go through
+:func:`build_chat_model`, which enforces ``deepseek-chat`` plus a persistent
+daily call/dollar circuit breaker in SQLite. Once either limit is reached the
+guard raises :class:`LLMBudgetExceeded` before any HTTP request is made, so the
+calling LangGraph node falls back to deterministic rules immediately.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import os
+from pathlib import Path
+import sqlite3
 from typing import Any
 
 DEFAULT_DEEPSEEK_API_BASE = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+# Single locked model for every LLM call in the application. Any configured or
+# inherited value is overridden so no node can bill a different model.
+LOCKED_DEEPSEEK_MODEL = "deepseek-chat"
+LLM_MODE = "DETERMINISTIC_FIRST_EMERGENCY_ONLY"
 
 # Token budget policy: DEMO never touches DeepSeek; LIVE gatekeeper replies are
 # capped to a single compact JSON line.
 SKIP_LLM_FOR_DEMO = True
-GATEKEEPER_MAX_TOKENS = 120
+GATEKEEPER_MAX_TOKENS = 80
+# Routine entries are 100% deterministic. DeepSeek is reserved for ambiguous
+# LIVE danger/flip deadlocks and 4-hourly negative-PnL diagnosis.
+USE_LLM_FOR_ENTRIES = False
+
+# Hard daily circuit breaker. Once either threshold is reached no external
+# request is made for the rest of the UTC day.
+MAX_LLM_CALLS_PER_DAY = 30
+MAX_LLM_DAILY_COST_USD = 0.25
+# Conservative pre-call reservation so the dollar cap binds even if usage
+# metadata is unavailable. 30 calls * $0.008 = $0.24 < $0.25.
+ESTIMATED_COST_PER_CALL_USD = 0.008
+DEFAULT_LLM_USAGE_DB = "data/llm_usage_guard.sqlite"
+
+
+class LLMBudgetExceeded(RuntimeError):
+    """Raised before an HTTP call when the daily LLM budget is exhausted."""
+
+
+def _usage_db_path() -> Path:
+    return Path(os.getenv("LLM_USAGE_DB_PATH", DEFAULT_LLM_USAGE_DB)).expanduser()
+
+
+def _day_utc() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _max_calls_per_day() -> int:
+    try:
+        return int(os.getenv("MAX_LLM_CALLS_PER_DAY", str(MAX_LLM_CALLS_PER_DAY)))
+    except (TypeError, ValueError):
+        return MAX_LLM_CALLS_PER_DAY
+
+
+def _max_daily_cost_usd() -> float:
+    try:
+        return float(
+            os.getenv("MAX_LLM_DAILY_COST_USD", str(MAX_LLM_DAILY_COST_USD))
+        )
+    except (TypeError, ValueError):
+        return MAX_LLM_DAILY_COST_USD
+
+
+def _connect() -> sqlite3.Connection:
+    path = _usage_db_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS llm_usage ("
+        "day TEXT PRIMARY KEY, calls INTEGER NOT NULL DEFAULT 0, "
+        "cost_usd REAL NOT NULL DEFAULT 0.0, updated_at TEXT)"
+    )
+    return conn
+
+
+def llm_budget_snapshot(day: str | None = None) -> dict[str, Any]:
+    """Return today's calls/spend plus the configured hard limits."""
+    target = day or _day_utc()
+    calls = 0
+    cost = 0.0
+    try:
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT calls, cost_usd FROM llm_usage WHERE day=?", (target,)
+            ).fetchone()
+            if row:
+                calls, cost = int(row[0] or 0), float(row[1] or 0.0)
+    except sqlite3.Error:
+        pass
+    return {
+        "day": target,
+        "calls": calls,
+        "cost_usd": round(cost, 6),
+        "max_calls": _max_calls_per_day(),
+        "max_cost_usd": _max_daily_cost_usd(),
+    }
+
+
+def reset_llm_usage(day: str | None = None) -> None:
+    """Clear the daily counter (operator/test utility only)."""
+    target = day or _day_utc()
+    try:
+        with _connect() as conn:
+            conn.execute("DELETE FROM llm_usage WHERE day=?", (target,))
+    except sqlite3.Error:
+        pass
+
+
+def reserve_llm_call(estimated_cost_usd: float | None = None) -> bool:
+    """Atomically reserve one call against the daily call and dollar caps.
+
+    Returns ``False`` (without touching the network) when either limit would be
+    exceeded. The reservation is written before the HTTP request so concurrent
+    ticks cannot collectively overshoot the cap.
+    """
+    estimate = (
+        ESTIMATED_COST_PER_CALL_USD
+        if estimated_cost_usd is None
+        else max(0.0, float(estimated_cost_usd))
+    )
+    max_calls = _max_calls_per_day()
+    max_cost = _max_daily_cost_usd()
+    day = _day_utc()
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT calls, cost_usd FROM llm_usage WHERE day=?", (day,)
+            ).fetchone()
+            calls, cost = (int(row[0]), float(row[1])) if row else (0, 0.0)
+            if calls >= max_calls or cost >= max_cost:
+                return False
+            if cost + estimate > max_cost + 1e-9:
+                return False
+            conn.execute(
+                "INSERT INTO llm_usage(day, calls, cost_usd, updated_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(day) DO UPDATE SET "
+                "calls=excluded.calls, cost_usd=excluded.cost_usd, "
+                "updated_at=excluded.updated_at",
+                (day, calls + 1, cost + estimate, now),
+            )
+            return True
+    except sqlite3.Error:
+        # Fail closed: a broken budget ledger must not enable unbounded spend.
+        return False
+
+
+class GuardedChatModel:
+    """Thin wrapper that enforces the daily circuit breaker before every call."""
+
+    def __init__(self, inner: Any, *, max_tokens: int) -> None:
+        self._inner = inner
+        self.max_tokens = int(max_tokens)
+
+    def _check(self) -> None:
+        if not reserve_llm_call():
+            snap = llm_budget_snapshot()
+            raise LLMBudgetExceeded(
+                "daily LLM budget exhausted "
+                f"(calls={snap['calls']}/{snap['max_calls']}, "
+                f"cost=${snap['cost_usd']:.4f}/${snap['max_cost_usd']:.2f})"
+            )
+
+    async def ainvoke(self, *args: Any, **kwargs: Any) -> Any:
+        self._check()
+        return await self._inner.ainvoke(*args, **kwargs)
+
+    def invoke(self, *args: Any, **kwargs: Any) -> Any:
+        self._check()
+        return self._inner.invoke(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def resolve_deepseek_model(
+    api_base: str | None = None, requested: str | None = None
+) -> str:
+    """Return the one permitted model.
+
+    ``deepseek-chat`` is enforced unconditionally: the requested model and the
+    endpoint are intentionally ignored so a stale env/config value can never
+    route a call to a different (or more expensive) model.
+    """
+    return LOCKED_DEEPSEEK_MODEL
+
+
+def build_chat_model(
+    *,
+    api_key: str,
+    api_base: str | None = None,
+    model: str | None = None,
+    max_tokens: int = GATEKEEPER_MAX_TOKENS,
+    timeout: float = 15.0,
+    client_cls: Any | None = None,
+) -> Any:
+    """Build the shared, cost-capped ``ChatOpenAI`` client.
+
+    Centralising construction guarantees every LangGraph node uses
+    ``deepseek-chat`` on the official endpoint with a hard token cap, even if a
+    stale config/env value slips in. Real clients are wrapped in the daily
+    budget guard; injected test fakes are returned unwrapped.
+    """
+    real_cls: Any | None = None
+    try:
+        from langchain_openai import ChatOpenAI as real_cls  # type: ignore[no-redef]
+    except Exception:  # pragma: no cover - minimal test environments
+        real_cls = None
+
+    effective_cls = client_cls or real_cls
+    if effective_cls is None:
+        raise RuntimeError("ChatOpenAI is unavailable")
+    inner = effective_cls(
+        api_key=api_key,
+        base_url=DEFAULT_DEEPSEEK_API_BASE,
+        model=LOCKED_DEEPSEEK_MODEL,
+        temperature=0.0,
+        max_tokens=max(1, int(max_tokens)),
+        timeout=float(timeout),
+        max_retries=0,
+    )
+    if real_cls is not None and effective_cls is real_cls:
+        return GuardedChatModel(inner, max_tokens=int(max_tokens))
+    return inner
 
 
 def format_rag_bullets(context: str | None, *, limit: int = 3, max_chars: int = 420) -> str:

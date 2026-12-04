@@ -40,5 +40,5 @@ def test_breakeven_locked_after_5pct_peak():
 
 
 def test_uniform_8_8pct_sl_cap():
-    assert MAX_DYNAMIC_SL_ROI == 0.088
+    assert MAX_DYNAMIC_SL_ROI == 0.12
     assert BREAKEVEN_ARM_ROI == 4.5

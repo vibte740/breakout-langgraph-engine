@@ -8,11 +8,14 @@ position closes on Stop-Loss (or negative PnL) it:
      concrete condition->action rule,
   3. stores the lesson in Qdrant ``strategy_lessons_memory`` and appends it to
      ``data/live_strategy_policy.json`` under ``post_sl_rules``,
-  4. applies a 60-minute ``(symbol, side)`` lockout and increments the
-     same-direction SL counter (2 in a row pauses that direction).
+  4. applies a 15-minute ``(symbol, side)`` lockout.
 
 The ``should_block`` gate is then consulted by the entry pipeline (nodes +
-hunter) before any new LONG/SHORT dispatch.
+hunter) before any new LONG/SHORT dispatch. It only blocks (a) the 15-minute
+same-symbol/side cooldown and (b) EXTREME counter-trend chasing (>+2.5% 1h pump
+for SHORT / <-2.5% 1h dump for LONG with the 15m close on the wrong side of
+EMA20). Same-direction loss counters are kept for analytics but never pause a
+whole side, which previously froze LIVE entries for hours.
 """
 from __future__ import annotations
 
@@ -26,14 +29,20 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-POST_SL_LOCKOUT_SECONDS = 3600.0
+POST_SL_LOCKOUT_SECONDS = 900.0
 POST_SL_DIRECTION_PAUSE_COUNT = 2
+# Extreme counter-trend chasing threshold (%). Only a >+2.5% 1h pump (SHORT) or
+# <-2.5% 1h dump (LONG) with the 15m close on the wrong side of EMA20 blocks.
+COUNTER_TREND_CHANGE_1H_PCT = 2.5
 
 # Deterministic rule flags the post-mortem can emit.  Each flag is a predicate
 # that the ``should_block`` gate can evaluate against a candidate's structure.
+# Calibrated: only block EXTREME counter-trend chasing (active pump/dump), not
+# every minor EMA20 touch.  Pullback bounces near EMA20/VWAP (within 0.25%)
+# with trend structure intact are ALLOWED.
 SIDE_RULE_FLAGS = {
-    "SHORT": ["15m_close_above_ema20", "1h_change_gt_1_5pct", "15m_close_above_vwap"],
-    "LONG": ["15m_close_below_ema20", "15m_close_below_vwap", "15m_rsi_gt_68"],
+    "SHORT": ["15m_close_above_ema20_and_1h_pump_gt_2p2"],
+    "LONG": ["15m_close_below_ema20_and_1h_dump_lt_2p2"],
 }
 
 
@@ -162,19 +171,13 @@ class PostSLAgent:
         # enriches the narrative when reachable).
         flags: list[str] = []
         if side == "SHORT":
-            if _f(regime.get("15m_close_above_ema20")) > 0 or _f(regime.get("15m_close_vs_ema20")) > 0:
-                flags.append("15m_close_above_ema20")
-            if _f(regime.get("1h_change_pct")) > 1.5:
-                flags.append("1h_change_gt_1_5pct")
-            if _f(regime.get("15m_close_above_vwap")) > 0:
-                flags.append("15m_close_above_vwap")
+            # Only flag extreme counter-trend: close above EMA20 AND 1h pump > 2.2%
+            if (_f(regime.get("15m_close_above_ema20")) > 0 or _f(regime.get("15m_close_vs_ema20")) > 0) and _f(regime.get("1h_change_pct")) > COUNTER_TREND_CHANGE_1H_PCT:
+                flags.append("15m_close_above_ema20_and_1h_pump_gt_2p2")
         else:
-            if _f(regime.get("15m_close_below_ema20")) > 0 or _f(regime.get("15m_close_vs_ema20")) < 0:
-                flags.append("15m_close_below_ema20")
-            if _f(regime.get("15m_close_below_vwap")) > 0:
-                flags.append("15m_close_below_vwap")
-            if _f(regime.get("15m_rsi")) > 68:
-                flags.append("15m_rsi_gt_68")
+            # Only flag extreme counter-trend: close below EMA20 AND 1h dump < -2.2%
+            if (_f(regime.get("15m_close_below_ema20")) > 0 or _f(regime.get("15m_close_vs_ema20")) < 0) and _f(regime.get("1h_change_pct")) < -COUNTER_TREND_CHANGE_1H_PCT:
+                flags.append("15m_close_below_ema20_and_1h_dump_lt_2p2")
         if not flags:
             flags = SIDE_RULE_FLAGS.get(side, [])[:1]
 
@@ -226,13 +229,11 @@ class PostSLAgent:
         self._rules = self._rules[-200:]
         self._append_policy_rule(rule)
 
-        # 3. (symbol, side) 60-minute lockout.
+        # 3. (symbol, side) 15-minute lockout.
         self._symbol_side_lockout[f"{symbol}:{side}"] = time.time() + POST_SL_LOCKOUT_SECONDS
 
-        # 4. Same-direction loss counter + direction pause.
+        # 4. Same-direction loss counter (analytics only; never pauses a side).
         self._same_side_sl[side] = self._same_side_sl.get(side, 0) + 1
-        if self._same_side_sl[side] >= POST_SL_DIRECTION_PAUSE_COUNT:
-            self._direction_lockout[side] = time.time() + POST_SL_LOCKOUT_SECONDS
 
         logger.info(
             "POST_SL_LEARNED | symbol=%s side=%s flags=%s same_side=%d",
@@ -251,18 +252,14 @@ class PostSLAgent:
         if not key:
             return fallback
         try:
-            from langchain_openai import ChatOpenAI
+            from services.llm_service import build_chat_model, extract_json_object
 
-            from services.llm_service import extract_json_object
-
-            llm = ChatOpenAI(
+            llm = build_chat_model(
                 api_key=self.settings.deepseek_api_key,
-                base_url=self.settings.deepseek_api_base,
+                api_base=self.settings.deepseek_api_base,
                 model=self.settings.deepseek_model,
-                temperature=0.0,
-                max_tokens=160,
+                max_tokens=80,
                 timeout=12.0,
-                max_retries=0,
             )
             prompt = (
                 "You are a post-Stop-Loss forensic agent. A LIVE position just hit SL. "
@@ -306,12 +303,13 @@ class PostSLAgent:
 
         if self._symbol_side_lockout.get(f"{sym}:{side}", 0.0) > now:
             return True, f"post_sl_symbol_side_lockout:{sym}:{side}"
-        if self._direction_lockout.get(side, 0.0) > now:
-            return True, f"post_sl_direction_pause:{side}"
-        if self._same_side_sl.get(side, 0) >= POST_SL_DIRECTION_PAUSE_COUNT:
-            return True, f"post_sl_direction_pause:{side}"
 
-        # Structured rule flags from the learned policy.
+        # Structured rule flags from the learned policy. Only the extreme
+        # pump/dump condition can block; legacy RSI/bare-EMA flags are inert.
+
+        # Direction-wide pauses are intentionally NOT enforced. A losing streak
+        # used to freeze one entire side for hours while the engine stayed flat;
+        # the 15-minute symbol cooldown + extreme counter-trend rule are enough.
         if market_data is not None:
             for rule in self._rules:
                 if str(rule.get("side") or "").upper() != side:
@@ -331,18 +329,14 @@ class PostSLAgent:
             change_1h = _f(getattr(md, "change_1h_pct", 0))
         except Exception:
             return False
-        if flag == "15m_close_above_ema20":
-            return close > ema20 > 0
-        if flag == "1h_change_gt_1_5pct":
-            return change_1h > 1.5
-        if flag == "15m_close_above_vwap":
-            return close > vwap > 0
-        if flag == "15m_close_below_ema20":
-            return close < ema20 and ema20 > 0
-        if flag == "15m_close_below_vwap":
-            return close < vwap and vwap > 0
-        if flag == "15m_rsi_gt_68":
-            return rsi > 68
+        if flag in {"15m_close_above_ema20_and_1h_pump_gt_2p2", "15m_close_above_ema20_and_1h_pump_gt_1p8"}:
+            return close > ema20 > 0 and change_1h > COUNTER_TREND_CHANGE_1H_PCT
+        if flag in {"15m_close_below_ema20_and_1h_dump_lt_2p2", "15m_close_below_ema20_and_1h_dump_lt_1p8"}:
+            return close < ema20 and ema20 > 0 and change_1h < -COUNTER_TREND_CHANGE_1H_PCT
+        # Legacy advisory flags: only the extreme counter-trend condition blocks.
+        # RSI-only and bare EMA20 flags are inert (no longer block a trade).
+        if flag in {"15m_rsi_gt_68", "15m_rsi_lt_32", "15m_close_above_ema20", "15m_close_below_ema20"}:
+            return False
         return False
 
 

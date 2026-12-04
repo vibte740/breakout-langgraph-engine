@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ def _trade(**overrides):
         "exit_price": 172.7,
         "net_realized_pnl": -1.2,
         "roi_pct": -4.2,
-        "time_ms": 1_796_328_000_000,
+        "time_ms": int(time.time() * 1000),
         "exit_reason": "SL",
         "change_1h_pct": 3.1,
         "close_15m": 172.0,
@@ -67,18 +68,21 @@ def test_metrics_diagnosis_and_fallback_mutation(tmp_path, monkeypatch):
     assert "REVENGE_REENTRY_BLEED" in failures
     assert "INVERTED_RISK_REWARD" in failures
     mutated = fallback_policy_mutation(report, failures, load_policy(force=True))
-    assert mutated["require_htf_ema_vwap_alignment"] is True
-    assert mutated["block_short_if_1h_pump_above_pct"] <= 2.0
-    assert mutated["single_tp_only"] is False
-    assert mutated["tp1_roi"] == pytest.approx(0.08)
-    assert mutated["tp2_roi"] == pytest.approx(0.12)
-    assert 0.085 <= mutated["sl_roi_min"] <= mutated["sl_roi_max"] <= 0.090
-    assert mutated["post_close_symbol_cooldown_minutes"] == 30
+    assert mutated["require_htf_ema_vwap_alignment"] is False
+    assert mutated["block_short_if_1h_pump_above_pct"] <= 2.5
+    assert mutated["single_tp_only"] is True
+    assert mutated["tp1_roi"] == pytest.approx(0.12)
+    assert mutated["tp2_roi"] == pytest.approx(0.0)
+    assert 0.08 <= mutated["sl_roi_min"] <= mutated["sl_roi_max"] <= 0.12
+    assert mutated["post_close_symbol_cooldown_minutes"] == 15
 
 
 def test_self_improvement_run_mutates_policy(tmp_path, monkeypatch):
     policy_path = tmp_path / "live_strategy_policy.json"
     monkeypatch.setenv("LIVE_STRATEGY_POLICY_PATH", str(policy_path))
+    monkeypatch.setenv(
+        "LLM_DIAGNOSIS_STATE_PATH", str(tmp_path / "llm_diag_state.json")
+    )
     save_policy(
         {
             "single_tp_only": False,
@@ -88,9 +92,10 @@ def test_self_improvement_run_mutates_policy(tmp_path, monkeypatch):
             "max_margin_usdt": 6.0,
         }
     )
+    now_ms = int(time.time() * 1000)
     trades = [
-        _trade(time_ms=1_796_328_000_000),
-        _trade(symbol="TAOUSDT", net_realized_pnl=-0.8, roi_pct=-3.0, time_ms=1_796_328_900_000),
+        _trade(time_ms=now_ms),
+        _trade(symbol="TAOUSDT", net_realized_pnl=-0.8, roi_pct=-3.0, time_ms=now_ms + 900_000),
     ]
     report = {
         "closed_trades": trades,
@@ -124,14 +129,14 @@ def test_self_improvement_run_mutates_policy(tmp_path, monkeypatch):
             await runner.close()
 
     result = asyncio.run(_run())
-    assert result["proposed_policy"]["single_tp_only"] is False
+    assert result["proposed_policy"]["single_tp_only"] is True
     policy = load_policy(force=True)
-    assert policy["single_tp_only"] is False
-    assert policy["tp1_roi"] == pytest.approx(0.08)
-    assert policy["tp2_roi"] == pytest.approx(0.12)
-    assert policy["require_htf_ema_vwap_alignment"] is True
-    assert policy["post_close_symbol_cooldown_minutes"] == 30
-    assert policy["block_short_if_1h_pump_above_pct"] <= 2.0
+    assert policy["single_tp_only"] is True
+    assert policy["tp1_roi"] == pytest.approx(0.12)
+    assert policy["tp2_roi"] == pytest.approx(0.0)
+    assert policy["require_htf_ema_vwap_alignment"] is False
+    assert policy["post_close_symbol_cooldown_minutes"] == 15
+    assert policy["block_short_if_1h_pump_above_pct"] <= 2.5
     assert (tmp_path / "strategy_evolution_history.jsonl").is_file()
 
 

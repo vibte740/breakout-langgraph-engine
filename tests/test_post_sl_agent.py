@@ -35,17 +35,19 @@ def test_symbol_side_lockout_blocks_reentry(tmp_path, monkeypatch):
     assert "post_sl_symbol_side_lockout" in reason
 
 
-def test_two_same_side_sl_pauses_direction(tmp_path, monkeypatch):
+def test_two_same_side_sl_never_pauses_direction(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch)
     agent._same_side_sl["SHORT"] = 2
     blocked, reason = agent.should_block("SHORT", "BTCUSDT", None)
-    assert blocked is True
-    assert "post_sl_direction_pause" in reason
+    assert blocked is False
+    assert "direction_pause" not in reason
 
 
-def test_rule_flag_blocks_short_above_ema20(tmp_path, monkeypatch):
+def test_legacy_rule_flag_is_inert_only_extreme_pump_blocks(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch)
-    agent._rules = [{"side": "SHORT", "block_if": ["15m_close_above_ema20"]}]
+    agent._rules = [
+        {"side": "SHORT", "block_if": ["15m_close_above_ema20_and_1h_pump_gt_2p2"]}
+    ]
     md = SimpleNamespace(
         closed_candle_close_15m=1.02,
         ema_20_15m=1.00,
@@ -53,6 +55,12 @@ def test_rule_flag_blocks_short_above_ema20(tmp_path, monkeypatch):
         rsi_15m=50.0,
         change_1h_pct=0.5,
     )
+    blocked, reason = agent.should_block("SHORT", "BTCUSDT", md)
+    assert blocked is False
+    assert reason == ""
+
+    # Only the extreme >2.5% 1h pump with price above EMA20 blocks.
+    md.change_1h_pct = 3.0
     blocked, reason = agent.should_block("SHORT", "BTCUSDT", md)
     assert blocked is True
     assert "post_sl_rule" in reason
@@ -83,6 +91,6 @@ def test_direction_pauses_after_two_same_side_sl(tmp_path, monkeypatch):
     ]
     asyncio.run(agent.learn_from_closed(trades))
     assert agent._same_side_sl["SHORT"] == 2
-    blocked, reason = agent.should_block("SHORT", "BTCUSDT", None)
-    assert blocked is True
-    assert "post_sl_direction_pause" in reason
+    blocked, _reason = agent.should_block("SHORT", "BTCUSDT", None)
+    # Counter is analytics-only; a losing streak never freezes an entire side.
+    assert blocked is False

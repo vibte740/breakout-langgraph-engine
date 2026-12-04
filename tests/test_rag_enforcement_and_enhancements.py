@@ -42,8 +42,11 @@ def test_rag_historical_veto_flags_low_win_rate_and_returns_loss_ids():
     rag = _rag()
     for i in range(5):
         rag.upsert_trade(_losing_trade(i))
+    # Hashed test embeddings can score slightly below 0; force the similarity
+    # gate open so this test exercises the low-win-rate veto itself.
     result = rag.retrieve_similar_experiences(
-        {"symbol": "XRPUSDT", "side": "LONG", "atr_pct": 2.0, "change_1h_pct": 0.0}
+        {"symbol": "XRPUSDT", "side": "LONG", "atr_pct": 2.0, "change_1h_pct": 0.0},
+        min_similarity=-1.0,
     )
     assert result["rag_risk_veto"] is True
     assert result["historical_win_rate_similar"] == 0.0
@@ -114,6 +117,10 @@ async def test_execute_gate_blocks_short_when_policy_allows_long_only():
 async def test_execute_gate_blocks_rag_historical_veto(monkeypatch):
     monkeypatch.setenv("QDRANT_RAG_ENABLED", "true")
     rag = _rag()
+    # Deterministic hashed embeddings can sit below 0.85; the veto requires
+    # BOTH high similarity and negative expectancy, so open the similarity gate
+    # to assert the negative-expectancy half of the rule.
+    rag.veto_min_similarity = -1.0
     for i in range(5):
         rag.upsert_trade(_losing_trade(i, side="LONG"))
     monkeypatch.setattr("services.qdrant_rag_memory._memory", rag, raising=False)

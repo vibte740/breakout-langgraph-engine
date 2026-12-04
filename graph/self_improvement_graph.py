@@ -1,11 +1,13 @@
 """LangGraph closed-loop self-improvement brain.
 
-Every 3 minutes (and immediately after a LIVE position closes) the graph:
+Runs at most once every 4 hours (plus a close-trigger) and calls DeepSeek only
+when LIVE net PnL over that window is actually negative (< -$1.00). All other
+cycles exit without an LLM request:
 
     collect_telemetry_and_outcomes
         -> diagnose_failures
-        -> deepseek_strategy_optimizer
-        -> apply_policy_and_notify
+        -> deterministic/emergency optimizer
+        -> apply_policy_and_notify (only when a change is warranted)
 
 It mutates ``data/live_strategy_policy.json`` atomically. Trading gates read
 that file on every tick, so changes apply without a restart.
@@ -27,7 +29,12 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, StateGraph
 
-from services.llm_service import clamp_confidence, extract_json_object, format_llm_error
+from services.llm_service import (
+    build_chat_model,
+    clamp_confidence,
+    extract_json_object,
+    format_llm_error,
+)
 from services.strategy_policy import (
     DEFAULT_POLICY,
     load_policy,
@@ -45,6 +52,70 @@ logger = logging.getLogger(__name__)
 
 DEEPSEEK_TIMEOUT_SECONDS = 15.0
 SELF_IMPROVE_THREAD_ID = "self_improve:global"
+# Emergency-only LLM diagnosis: at most once every 4 hours, and only when LIVE
+# net PnL over the window is negative by more than $1.
+LLM_DIAGNOSIS_INTERVAL_SECONDS = 14400.0
+LLM_DIAGNOSIS_MIN_NEGATIVE_PNL_USD = 1.0
+DEFAULT_LLM_DIAGNOSIS_STATE_PATH = "data/self_improve_llm_state.json"
+
+
+def _llm_diagnosis_state_path() -> Path:
+    return Path(
+        os.getenv("LLM_DIAGNOSIS_STATE_PATH", DEFAULT_LLM_DIAGNOSIS_STATE_PATH)
+    ).expanduser()
+
+
+def _last_llm_diagnosis_ts() -> float:
+    try:
+        payload = json.loads(_llm_diagnosis_state_path().read_text(encoding="utf-8"))
+        return float(payload.get("last_llm_ts") or 0.0)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return 0.0
+
+
+def _llm_diagnosis_due(now_ts: float | None = None) -> bool:
+    now = time.time() if now_ts is None else float(now_ts)
+    return (now - _last_llm_diagnosis_ts()) >= LLM_DIAGNOSIS_INTERVAL_SECONDS
+
+
+def _mark_llm_diagnosis(now_ts: float | None = None) -> None:
+    path = _llm_diagnosis_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"last_llm_ts": time.time() if now_ts is None else float(now_ts)}),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        logger.warning("self-improvement LLM state write failed: %s", exc)
+
+
+def _live_net_pnl_last_window(
+    report: dict[str, Any], window_seconds: float = LLM_DIAGNOSIS_INTERVAL_SECONDS
+) -> float:
+    """Sum net PnL of LIVE trades closed inside the diagnosis window."""
+    now_ms = time.time() * 1000.0
+    cutoff_ms = now_ms - (float(window_seconds) * 1000.0)
+    rows = report.get("live_closed_trades") or report.get("closed_trades") or []
+    total = 0.0
+    seen = False
+    for trade in rows:
+        if not isinstance(trade, dict):
+            continue
+        ts = _f(
+            trade.get("time_ms")
+            or trade.get("closed_at_ms")
+            or trade.get("exit_time_ms")
+        )
+        if ts > 0 and ts < cutoff_ms:
+            continue
+        total += _f(
+            trade.get("net_realized_pnl", trade.get("net_pnl", trade.get("realized_pnl")))
+        )
+        seen = True
+    if seen:
+        return total
+    return 0.0
 
 
 class SelfImprovementState(TypedDict, total=False):
@@ -294,61 +365,47 @@ def fallback_policy_mutation(
     policy = {**DEFAULT_POLICY, **(current_policy or {})}
     summary: list[str] = []
     if "COUNTER_TREND_PUMP_SHORTS" in failures:
-        policy["require_htf_ema_vwap_alignment"] = True
-        policy["block_short_if_1h_pump_above_pct"] = min(
-            2.0, _f(policy.get("block_short_if_1h_pump_above_pct"), 2.0)
-        )
-        policy["strategy_mode"] = "TREND_PULLBACK_15M"
-        summary.append("blocked counter-trend SHORTs into 15m/1h pumps")
-    if "INVERTED_RISK_REWARD" in failures:
-        policy["sl_atr_multiplier"] = 1.8
-        policy["sl_roi_min"] = 0.088
-        policy["sl_roi_max"] = 0.088
-        policy["single_tp_only"] = False
-        policy["tp1_roi"] = 0.08
-        policy["tp2_roi"] = 0.12
-        policy["tp1_close_pct"] = 0.60
-        policy["tp2_close_pct"] = 0.40
-        summary.append("ATR-sized SL 8-12% ROI and single TP1 >=12% ROI")
-    if "REVENGE_REENTRY_BLEED" in failures:
-        policy["post_close_symbol_cooldown_minutes"] = 30
-        summary.append("enforced 30m post-close symbol cooldown")
-    if "TP2_RUNNER_GIVEBACK" in failures:
-        policy["single_tp_only"] = False
-        policy["tp1_roi"] = 0.08
-        policy["tp2_roi"] = 0.12
-        policy["tp1_close_pct"] = 0.60
-        policy["tp2_close_pct"] = 0.40
-        summary.append("kept the 60/40 runner: TP1 8% ROI, TP2 12% ROI")
-    metrics = report.get("metrics") or {}
-    if int(metrics.get("consecutive_losses") or 0) >= 4 or _f(metrics.get("net_pnl_last_15")) < -3.0:
-        policy["strategy_mode"] = "CAPITAL_PROTECTION_STANDBY"
-        policy["max_margin_usdt"] = 5.0
-        summary.append("capital-protection standby after consecutive losses")
-    recovery = evaluate_standby_recovery(report, policy)
-    if recovery.get("recovered"):
-        policy["strategy_mode"] = recovery["strategy_mode"]
-        policy["allowed_sides"] = recovery["allowed_sides"]
-        summary.append("standby recovery: " + recovery["reason"])
-    # Never let the optimizer silently drop simultaneous LIVE+DEMO execution.
-    # A genuine consecutive-loss standby armed above is still honored.
-    _current_mode = str((current_policy or {}).get("strategy_mode") or "")
-    _loss_standby = str(policy.get("strategy_mode")) == "CAPITAL_PROTECTION_STANDBY"
-    if _current_mode == "ACTIVE_LIVE_AND_DEMO" and not _loss_standby:
+        # Only block EXTREME 1h pumps for SHORT; never downgrade the whole
+        # strategy to the strict 1d/1h stacked trend mode.
+        policy["block_short_if_1h_pump_above_pct"] = 2.5
         policy["strategy_mode"] = "ACTIVE_LIVE_AND_DEMO"
         policy["allowed_sides"] = ["LONG", "SHORT"]
+        summary.append("blocked only extreme >2.5% 1h pump SHORTs")
+    if "INVERTED_RISK_REWARD" in failures:
+        policy["sl_atr_multiplier"] = 1.8
+        policy["sl_roi_min"] = 0.08
+        policy["sl_roi_max"] = 0.12
+        policy["single_tp_only"] = True
+        policy["tp1_roi"] = 0.12
+        policy["tp2_roi"] = 0.0
+        policy["tp1_close_pct"] = 1.0
+        policy["tp2_close_pct"] = 0.0
+        summary.append("ATR-sized SL 8-12% ROI and single 100% TP1 at 12% ROI")
+    if "REVENGE_REENTRY_BLEED" in failures:
+        policy["post_close_symbol_cooldown_minutes"] = 15
+        summary.append("enforced 15m post-close symbol cooldown")
+    if "TP2_RUNNER_GIVEBACK" in failures:
+        policy["single_tp_only"] = True
+        policy["tp1_roi"] = 0.12
+        policy["tp2_roi"] = 0.0
+        policy["tp1_close_pct"] = 1.0
+        policy["tp2_close_pct"] = 0.0
+        summary.append("kept single 100% TP1 at 12% ROI, zero TP2")
+    # CAPITAL_PROTECTION_STANDBY is intentionally disabled: it froze LIVE
+    # execution for hours. Losses are handled by the 15-minute symbol cooldown
+    # and the extreme counter-trend rule, never by pausing the whole account.
+    policy["strategy_mode"] = "ACTIVE_LIVE_AND_DEMO"
+    policy["allowed_sides"] = ["LONG", "SHORT"]
     policy.update(
         {
             "policy_updated": True,
-            "single_tp_only": False,
-            "tp1_roi": 0.08,
-            "tp2_roi": 0.12,
-            "tp1_close_pct": 0.60,
-            "tp2_close_pct": 0.40,
+            "single_tp_only": True,
+            "tp1_roi": 0.12,
+            "tp2_roi": 0.0,
+            "tp1_close_pct": 1.0,
+            "tp2_close_pct": 0.0,
             "max_margin_usdt": min(6.0, max(5.0, _f(policy.get("max_margin_usdt"), 6.0))),
-            "post_close_symbol_cooldown_minutes": max(
-                30, int(policy.get("post_close_symbol_cooldown_minutes") or 30)
-            ),
+            "post_close_symbol_cooldown_minutes": 15,
             "diagnosis_summary": "; ".join(summary) or "No new failure pattern; baseline maintained.",
             "expected_impact": "Reduce counter-trend/re-entry bleed and protect TP profits.",
         }
@@ -489,14 +546,12 @@ def create_self_improvement_graph(
         if not api_key or ChatOpenAI is None:
             return None
         try:
-            runtime["llm"] = ChatOpenAI(
+            runtime["llm"] = build_chat_model(
                 api_key=api_key,
-                base_url=str(getattr(cfg, "deepseek_api_base", "") or "https://api.deepseek.com"),
+                api_base=str(getattr(cfg, "deepseek_api_base", "") or "https://api.deepseek.com"),
                 model=str(getattr(cfg, "deepseek_model", "") or "deepseek-chat"),
-                temperature=0.0,
-                max_tokens=700,
+                max_tokens=200,
                 timeout=DEEPSEEK_TIMEOUT_SECONDS,
-                max_retries=0,
             )
         except Exception as exc:
             logger.warning("self-improvement ChatOpenAI init failed: %s", exc)
@@ -591,6 +646,25 @@ def create_self_improvement_graph(
         policy = dict(state.get("current_policy") or load_policy(force=True))
         failures = state.get("failures") or []
         fallback = fallback_policy_mutation(report, failures, policy)
+        live_net = _live_net_pnl_last_window(report)
+        due = _llm_diagnosis_due()
+        if live_net >= -LLM_DIAGNOSIS_MIN_NEGATIVE_PNL_USD or not due:
+            reason = (
+                "profitable/idle window"
+                if live_net >= -LLM_DIAGNOSIS_MIN_NEGATIVE_PNL_USD
+                else "4h diagnosis cooldown"
+            )
+            return {
+                "proposed_policy": policy,
+                "policy_updated": False,
+                "strategy_mode": policy.get("strategy_mode") or "ACTIVE_LIVE_AND_DEMO",
+                "diagnosis_summary": (
+                    f"LLM diagnosis skipped ({reason}); LIVE net PnL over 4h="
+                    f"{live_net:+.4f} USDT. Deterministic rules remain active."
+                ),
+                "expected_impact": "No policy change; zero LLM spend.",
+                "ai_used": False,
+            }
         llm = _get_llm()
         if llm is None:
             return {
@@ -625,16 +699,18 @@ RECENT 1:1 DEMO PRACTICE CLOSED TRADES:
 DETECTED FAILURES: {failures}
 
 ZERO-TOLERANCE RULES:
-- Never allow counter-trend SHORTs into pumping coins. If change_1h_pct > +2% or close > 15m EMA20/VWAP, reject SHORT.
-- single_tp_only MUST be false: close 60% at TP1 8.0% ROI and 40% at TP2 12.0% ROI.
-- SL must be 8.8% ROI at 5x; TP1 8.0% ROI (60%), TP2 12.0% ROI runner (40%).
-- Enforce a 30-minute post-close symbol cooldown.
-- max_margin_usdt <= 6.0 at 5x isolated.
+- Block ONLY extreme counter-trend chasing: reject SHORT when change_1h_pct > +2.5% with 15m close above EMA20; reject LONG when change_1h_pct < -2.5% with 15m close below EMA20.
+- Entry structure: 15m alignment (EMA20 OR VWAP) + 5m breakout OR 5m pullback bounce, 15m RSI between 30 and 70. Do NOT require stacked 1d/1h Supertrend + 15m BOS.
+- single_tp_only MUST be true: single 100% TP1 at 12.0% ROI, zero TP2.
+- SL must be ATR-sized 8-12% ROI at 5x isolated.
+- Enforce a 15-minute post-close symbol cooldown (900s).
+- max_margin_usdt between 5.0 and 6.0 at 5x isolated.
 - Extract concrete lessons from BOTH DEMO practice wins/losses and LIVE outcomes.
-- ACTIVE_LIVE_AND_DEMO means LIVE executes simultaneously with DEMO. Never gate LIVE behind a DEMO trade-count graduation wait; only the same-side SL circuit breaker and loss-streak standby may pause entries.
+- ACTIVE_LIVE_AND_DEMO means LIVE executes simultaneously with DEMO. NEVER use CAPITAL_PROTECTION_STANDBY or a DEMO-graduation wait.
 
 Return EXACT JSON only:
-{{"policy_updated":true,"strategy_mode":"ACTIVE_LIVE_AND_DEMO"|"TREND_PULLBACK_15M"|"MEAN_REVERSION_RANGE"|"CAPITAL_PROTECTION_STANDBY","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.0,"require_htf_ema_vwap_alignment":true,"sl_atr_multiplier":1.8,"sl_roi_min":0.088,"sl_roi_max":0.088,"single_tp_only":false,"tp1_roi":0.08,"tp2_roi":0.12,"tp1_close_pct":0.60,"tp2_close_pct":0.40,"post_close_symbol_cooldown_minutes":30,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
+{{"policy_updated":true,"strategy_mode":"ACTIVE_LIVE_AND_DEMO","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.5,"require_htf_ema_vwap_alignment":false,"sl_atr_multiplier":1.8,"sl_roi_min":0.08,"sl_roi_max":0.12,"single_tp_only":true,"tp1_roi":0.12,"tp2_roi":0.0,"tp1_close_pct":1.0,"tp2_close_pct":0.0,"post_close_symbol_cooldown_minutes":15,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
+        _mark_llm_diagnosis()
         try:
             resp = await asyncio.wait_for(llm.ainvoke(prompt), timeout=DEEPSEEK_TIMEOUT_SECONDS)
             content = getattr(resp, "content", resp)
@@ -642,36 +718,30 @@ Return EXACT JSON only:
             if not parsed:
                 raise ValueError("DeepSeek returned no JSON")
             proposal = {**fallback, **parsed}
-            proposal["single_tp_only"] = False
+            # Active execution profile is authoritative: never let the LLM
+            # drift back to split TPs, 30m cooldowns, or stacked 1d/1h gates.
+            proposal["single_tp_only"] = True
+            proposal["tp1_roi"] = 0.12
+            proposal["tp2_roi"] = 0.0
+            proposal["tp1_close_pct"] = 1.0
+            proposal["tp2_close_pct"] = 0.0
+            proposal["strategy_mode"] = "ACTIVE_LIVE_AND_DEMO"
+            proposal["allowed_sides"] = ["LONG", "SHORT"]
             proposal["policy_updated"] = True
             proposal["max_margin_usdt"] = min(6.0, max(5.0, _f(proposal.get("max_margin_usdt"), 6.0)))
-            proposal["post_close_symbol_cooldown_minutes"] = max(
-                30, int(proposal.get("post_close_symbol_cooldown_minutes") or 30)
-            )
+            proposal["post_close_symbol_cooldown_minutes"] = 15
+            # ACTIVE_LIVE_AND_DEMO is authoritative: DEMO graduation/standby
+            # gating is permanently disabled so LIVE never waits on DEMO.
             if str(policy.get("strategy_mode")) == "CAPITAL_PROTECTION_STANDBY":
                 recovery = evaluate_standby_recovery(report, policy)
-                if recovery.get("recovered"):
-                    proposal["strategy_mode"] = recovery["strategy_mode"]
-                    proposal["allowed_sides"] = recovery["allowed_sides"]
+                proposal["strategy_mode"] = "ACTIVE_LIVE_AND_DEMO"
+                proposal["allowed_sides"] = ["LONG", "SHORT"]
+                if recovery.get("reason"):
                     proposal["diagnosis_summary"] = (
-                        str(proposal.get("diagnosis_summary") or "") + " | " + recovery["reason"]
+                        str(proposal.get("diagnosis_summary") or "")
+                        + " | standby disabled: "
+                        + str(recovery.get("reason"))
                     )
-                else:
-                    # Strictly hold LIVE in CAPITAL_PROTECTION_STANDBY until DEMO proves expectancy.
-                    proposal["strategy_mode"] = "CAPITAL_PROTECTION_STANDBY"
-                    proposal["allowed_sides"] = list(policy.get("allowed_sides") or ["LONG"])
-            elif str(policy.get("strategy_mode")) == "ACTIVE_LIVE_AND_DEMO":
-                # Simultaneous LIVE+DEMO mode must not be downgraded by the
-                # DEMO-graduation gate.  A genuine loss-streak standby set by
-                # fallback_policy_mutation() is still honored.
-                metrics = report.get("metrics") or {}
-                loss_standby = (
-                    int(metrics.get("consecutive_losses") or 0) >= 4
-                    or _f(metrics.get("net_pnl_last_15")) < -3.0
-                )
-                if not loss_standby:
-                    proposal["strategy_mode"] = "ACTIVE_LIVE_AND_DEMO"
-                    proposal["allowed_sides"] = ["LONG", "SHORT"]
             return {
                 "proposed_policy": proposal,
                 "policy_updated": bool(parsed.get("policy_updated", True)),
@@ -795,24 +865,13 @@ Return EXACT JSON only:
     workflow.add_edge("collect_telemetry_and_outcomes_node", "diagnose_failures_node")
 
     def _route_after_diagnose(state: SelfImprovementState) -> str:
-        failures = state.get("failures") or []
         report = state.get("report") or {}
-        open_drawdown = any(_f(p.get("unrealized_roi")) <= -5.0 for p in (report.get("open_positions") or []))
-        try:
-            from services.strategy_policy import load_policy
-
-            policy = load_policy()
-        except Exception:
-            policy = {}
-        standby_recovery = False
-        if str(policy.get("strategy_mode")) == "CAPITAL_PROTECTION_STANDBY":
-            standby_recovery = bool(evaluate_standby_recovery(report, policy).get("recovered"))
-        trigger = str(state.get("trigger") or "")
-        has_live_trigger = (
-            trigger in {"position_closed", "live_position_closed"}
-            or bool(report.get("live_closed_trades"))
-        )
-        return "optimize" if (failures or open_drawdown or standby_recovery or has_live_trigger) else "end"
+        # Deterministic-first: no LLM work on idle cycles, profitable windows,
+        # or during the 4-hour diagnosis cooldown. The graph exits immediately.
+        live_net = _live_net_pnl_last_window(report)
+        if not _llm_diagnosis_due() or live_net >= -LLM_DIAGNOSIS_MIN_NEGATIVE_PNL_USD:
+            return "end"
+        return "optimize"
 
     workflow.add_conditional_edges(
         "diagnose_failures_node",

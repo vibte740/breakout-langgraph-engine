@@ -10,21 +10,21 @@ from typing import Any
 
 DEFAULT_POLICY: dict[str, Any] = {
     "policy_updated": True,
-    "strategy_mode": "TREND_PULLBACK_15M",
+    "strategy_mode": "ACTIVE_LIVE_AND_DEMO",
     "allowed_sides": ["LONG", "SHORT"],
-    "block_short_if_1h_pump_above_pct": 2.0,
-    "require_htf_ema_vwap_alignment": True,
+    "block_short_if_1h_pump_above_pct": 2.5,
+    "require_htf_ema_vwap_alignment": False,
     "sl_atr_multiplier": 1.8,
-    "sl_roi_min": 0.088,
-    "sl_roi_max": 0.088,
-    "single_tp_only": False,
-    "tp1_roi": 0.08,
-    "tp2_roi": 0.12,
-    "tp1_close_pct": 0.60,
-    "tp2_close_pct": 0.40,
-    "post_close_symbol_cooldown_minutes": 30,
+    "sl_roi_min": 0.08,
+    "sl_roi_max": 0.12,
+    "single_tp_only": True,
+    "tp1_roi": 0.12,
+    "tp2_roi": 0.0,
+    "tp1_close_pct": 1.0,
+    "tp2_close_pct": 0.0,
+    "post_close_symbol_cooldown_minutes": 15,
     "max_margin_usdt": 6.0,
-    "diagnosis_summary": "Safe baseline policy",
+    "diagnosis_summary": "Active dual-sided single-TP1 baseline",
     "expected_impact": "Protect capital and avoid counter-trend pump entries",
 }
 
@@ -62,19 +62,24 @@ def _normalize(policy: dict[str, Any]) -> dict[str, Any]:
             merged[key] = max(0.01, float(merged.get(key, DEFAULT_POLICY[key])))
         except (TypeError, ValueError):
             merged[key] = DEFAULT_POLICY[key]
-    # 1:1 primary profile: keep the stop in the 8.5-9.0% ROI band.
-    merged["sl_roi_min"] = min(0.090, max(0.085, float(merged["sl_roi_min"])))
-    merged["sl_roi_max"] = min(0.090, max(0.085, float(merged["sl_roi_max"])))
+    # ATR stop band: 8%-12% ROI (never tighter than 8%, never wider than 12%).
+    merged["sl_roi_min"] = min(0.12, max(0.08, float(merged["sl_roi_min"])))
+    merged["sl_roi_max"] = min(0.12, max(0.08, float(merged["sl_roi_max"])))
     if merged["sl_roi_min"] > merged["sl_roi_max"]:
         merged["sl_roi_min"] = merged["sl_roi_max"]
-    if merged["tp2_roi"] <= merged["tp1_roi"]:
+    # Single-TP profile: TP2 is disabled (zero price / zero allocation).
+    if bool(merged.get("single_tp_only", True)):
+        merged["tp2_roi"] = 0.0
+    elif merged["tp2_roi"] <= merged["tp1_roi"]:
         merged["tp2_roi"] = max(merged["tp1_roi"] + 0.01, DEFAULT_POLICY["tp2_roi"])
     for key in ("tp1_close_pct", "tp2_close_pct"):
         try:
             merged[key] = min(1.0, max(0.0, float(merged.get(key, DEFAULT_POLICY[key]))))
         except (TypeError, ValueError):
             merged[key] = DEFAULT_POLICY[key]
-    if merged["tp1_close_pct"] + merged["tp2_close_pct"] <= 0:
+    if bool(merged.get("single_tp_only", True)):
+        merged["tp1_close_pct"], merged["tp2_close_pct"] = 1.0, 0.0
+    elif merged["tp1_close_pct"] + merged["tp2_close_pct"] <= 0:
         merged["tp1_close_pct"], merged["tp2_close_pct"] = 0.60, 0.40
     try:
         merged["max_margin_usdt"] = max(1.0, float(merged.get("max_margin_usdt", 6.0)))
@@ -82,19 +87,19 @@ def _normalize(policy: dict[str, Any]) -> dict[str, Any]:
         merged["max_margin_usdt"] = 6.0
     try:
         merged["post_close_symbol_cooldown_minutes"] = max(
-            1, int(merged.get("post_close_symbol_cooldown_minutes", 30))
+            1, int(merged.get("post_close_symbol_cooldown_minutes", 15))
         )
     except (TypeError, ValueError):
-        merged["post_close_symbol_cooldown_minutes"] = 30
+        merged["post_close_symbol_cooldown_minutes"] = 15
     sides = merged.get("allowed_sides") or ["LONG", "SHORT"]
     if isinstance(sides, str):
         sides = [s.strip().upper() for s in sides.split(",") if s.strip()]
     merged["allowed_sides"] = [
         s for s in (str(x).upper() for x in sides) if s in {"LONG", "SHORT"}
     ] or ["LONG", "SHORT"]
-    merged["single_tp_only"] = bool(merged.get("single_tp_only", False))
+    merged["single_tp_only"] = bool(merged.get("single_tp_only", True))
     merged["require_htf_ema_vwap_alignment"] = bool(
-        merged.get("require_htf_ema_vwap_alignment", True)
+        merged.get("require_htf_ema_vwap_alignment", False)
     )
     return merged
 

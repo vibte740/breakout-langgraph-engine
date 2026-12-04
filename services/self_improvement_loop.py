@@ -1,4 +1,4 @@
-"""Always-on self-improvement loop: 3-minute cadence + position-close trigger."""
+"""Always-on self-improvement loop: 4-hour cadence + position-close trigger."""
 from __future__ import annotations
 
 import asyncio
@@ -14,7 +14,7 @@ from services.strategy_policy import load_policy, resolve_policy_path
 
 logger = logging.getLogger(__name__)
 
-SELF_IMPROVE_INTERVAL_SECONDS = 900.0
+SELF_IMPROVE_INTERVAL_SECONDS = 14400.0
 SELF_IMPROVE_CLOSE_WATCH_SECONDS = 5.0
 
 

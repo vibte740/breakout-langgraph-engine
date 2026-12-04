@@ -99,8 +99,9 @@ async def test_webhook_blocks_mismatched_roi_bracket():
             "symbol": "BTCUSDT",
             "side": "SHORT",
             "exchange": "okx",
+            "origin": "manual",
             "entry_price": 100.0,
-            "stop_loss": 101.6,
+            "stop_loss": 130.0,
             "tp1": 98.4,
             "tp2": 97.6,
             "leverage": 5,
@@ -120,7 +121,7 @@ def test_live_margin_and_window_defaults():
     assert s.max_total_margin_pct == 0.85
     assert s.entry_window_seconds == 90.0
     assert s.sl_roi_pct == 0.08
-    assert s.tp1_roi_pct == 0.10
+    assert s.tp1_roi_pct == 0.12
     assert s.tp2_roi_pct == 0.0
 
 

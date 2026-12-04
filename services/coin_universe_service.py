@@ -15,8 +15,17 @@ from typing import Any
 import httpx
 
 from config.settings import get_settings
+from services.risk_guards import (
+    LOW_CAP_MEMECOIN_BASES,
+    MIN_MARKET_CAP_USD,
+    is_low_cap_memecoin,
+    normalize_ticker,
+)
 
 logger = logging.getLogger(__name__)
+
+MIN_LIVE_QUOTE_VOLUME_USD = 50_000_000.0
+MAX_SPREAD_PCT = 0.0004
 
 
 @dataclass(frozen=True)
@@ -288,7 +297,7 @@ class CoinUniverseService:
         )
         await self.market_cap_provider.refresh()
 
-        min_cap = float(self.settings.min_market_cap_usd)
+        min_cap = float(getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD) or MIN_MARKET_CAP_USD)
         eligible: list[PerpetualCandidate] = []
         seen: set[str] = set()
         rejected_count = 0
@@ -301,6 +310,13 @@ class CoinUniverseService:
                 continue
 
             base_asset, perp_ccxt, perp_ticker = norm
+            if is_low_cap_memecoin(perp_ticker):
+                rejected_count += 1
+                logger.info(
+                    f"Rejected {perp_ticker} ({item['source']}): low-cap/memecoin blocklist"
+                )
+                continue
+
             cap = self.market_cap_provider.get_market_cap(base_asset)
             if cap is None or cap <= min_cap:
                 rejected_count += 1
@@ -397,9 +413,9 @@ class CoinUniverseService:
             auto-upserted into ``trade.db`` so it is tracked going forward.
         """
         skip = skip_ccxt or set()
-        min_cap = float(self.settings.min_market_cap_usd)
-        min_vol = float(getattr(self.settings, "min_live_quote_volume_usd", 50_000_000.0))
-        max_spread = float(getattr(self.settings, "max_spread_pct", 0.0004))
+        min_cap = float(getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD) or MIN_MARKET_CAP_USD)
+        min_vol = float(getattr(self.settings, "min_live_quote_volume_usd", MIN_LIVE_QUOTE_VOLUME_USD))
+        max_spread = float(getattr(self.settings, "max_spread_pct", MAX_SPREAD_PCT))
         min_depth = float(getattr(self.settings, "min_orderbook_depth_usd", 100_000.0))
         max_depth_checks = int(getattr(self.settings, "live_discovery_max_depth_checks", 20))
         max_candidates = int(getattr(self.settings, "live_discovery_max_candidates", 120))
@@ -462,6 +478,8 @@ class CoinUniverseService:
                 base_asset, perp_ccxt, perp_ticker = norm
                 if perp_ccxt in skip:
                     continue
+                if is_low_cap_memecoin(perp_ticker):
+                    continue
                 try:
                     quote_vol = float(tk.get("quoteVolume") or 0.0)
                 except (TypeError, ValueError):
@@ -479,7 +497,8 @@ class CoinUniverseService:
                 if spread_pct > max_spread:
                     continue
                 cap = self.market_cap_provider.get_market_cap(base_asset)
-                if cap is not None and cap <= min_cap:
+                if cap is None or cap <= min_cap:
+                    # Strict >$500M gate: an unverifiable market cap is rejected.
                     continue
                 ranked.append(
                     {
@@ -496,24 +515,10 @@ class CoinUniverseService:
             ranked.sort(key=lambda x: x["quote_volume_usd"], reverse=True)
             for item in ranked[:max_candidates]:
                 cap = item["market_cap_usd"]
-                source = "live_discovery"
-                if cap is None:
-                    # Newly active coin not yet in DB metadata: require depth.
-                    if depth_checks >= max_depth_checks:
-                        continue
-                    depth_checks += 1
-                    depth = await _depth(client, item["_symbol"])
-                    if depth < min_depth:
-                        continue
-                    # Auto-track it in trade.db for future cycles.
-                    upsert_live_whitelist_symbol(
-                        self.settings.trade_db_path,
-                        item["perp_ticker"],
-                        source=source,
-                        note=f"live depth=${depth:,.0f} vol=${item['quote_volume_usd']:,.0f}",
-                    )
-                else:
-                    source = "live_discovery:cap"
+                if cap is None or cap <= min_cap:
+                    # Unverifiable/sub-$500M market cap is never admitted live.
+                    continue
+                source = "live_discovery:cap"
                 discovered.append(
                     PerpetualCandidate(
                         exchange=ex_id.lower(),
@@ -524,6 +529,13 @@ class CoinUniverseService:
                         market_cap_usd=float(cap or 0.0),
                         source=source,
                     )
+                )
+                # Track newly discovered large-cap perpetuals for future cycles.
+                upsert_live_whitelist_symbol(
+                    str(getattr(self.settings, "trade_db_path", "") or ""),
+                    item["perp_ticker"],
+                    source=source,
+                    note=f"live discovery cap verified ${float(cap):,.0f}",
                 )
 
         if discovered:

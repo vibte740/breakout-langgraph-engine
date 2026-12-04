@@ -215,22 +215,13 @@ class WebhookService:
         # OKX is a small-balance live lane: $3.50-$4.60 isolated so a ~$5.85
         # wallet can fund one position. Binance/Bybit keep the $5-$6 floor.
         if is_demo_trainer:
-            # DEMO practice mirrors the live 1:1 $3.80-$4.20 envelope.
-            broker_min_margin = 3.80
-            broker_max_margin = 4.20
-        elif broker == "okx":
-            broker_min_margin = float(
-                getattr(self.settings, "okx_min_margin_usdt", 3.5) or 3.5
-            )
-            broker_max_margin = float(
-                getattr(self.settings, "okx_max_margin_usdt", 3.8) or 3.8
-            )
-        elif broker == "binance":
-            broker_min_margin = 3.80
-            broker_max_margin = 4.20
-        else:  # bybit
-            broker_min_margin = 3.50
-            broker_max_margin = 4.00
+            # DEMO practice mirrors the live 1:1 $5.00-$6.00 envelope.
+            broker_min_margin = 5.0
+            broker_max_margin = 6.0
+        else:
+            # Uniform LIVE rails: $5.00-$6.00 margin ($25-$30 notional at 5x).
+            broker_min_margin = 5.0
+            broker_max_margin = 6.0
         margin_usdt = float(
             payload.get("margin_usdt")
             if is_demo_trainer and payload.get("margin_usdt") is not None
@@ -249,7 +240,7 @@ class WebhookService:
         # guard to reject every 9-12% ATR stop as a mismatch.
         raw_sl_roi_pct = payload.get("sl_roi_pct")
         raw_tp1_roi_pct = payload.get("tp1_roi_pct")
-        _is_lg = str(payload.get("origin") or "").strip().lower() == "lg"
+        _is_lg = str(payload.get("origin") or "").strip().lower().startswith("lg")
         if is_demo_trainer and raw_sl_roi_pct is not None:
             sl_roi_pct_out = round(max(8.0, min(12.0, float(raw_sl_roi_pct))), 4)
         elif _is_lg and raw_sl_roi_pct is not None:
@@ -279,9 +270,16 @@ class WebhookService:
                 float(payload.get("tp2_roi_pct") or policy_get("tp2_roi", 0.12) * 100.0),
                 4,
             )
-            single_tp_out = bool(policy_get("single_tp_only", False))
-            tp1_close_out = float(payload.get("tp1_close_pct") or policy_get("tp1_close_pct", 0.60))
-            tp2_close_out = float(payload.get("tp2_close_pct") or policy_get("tp2_close_pct", 0.40))
+            single_tp_out = bool(policy_get("single_tp_only", True))
+            tp1_close_out = float(payload.get("tp1_close_pct") or policy_get("tp1_close_pct", 1.0))
+            tp2_close_out = float(payload.get("tp2_close_pct") or policy_get("tp2_close_pct", 0.0))
+            if single_tp_out:
+                # Single 100% TP1, zero TP2: never let a stale payload TP2 or
+                # a 60/40 split leak back into the execution bracket.
+                tp1_close_out = 1.0
+                tp2_close_out = 0.0
+                tp2_price_out = 0.0
+                tp2_roi_pct_out = 0.0
 
         # Inject the shared webhook secret into the JSON body — the execution
         # receiver validates payload["secret"] (not just the HMAC header).

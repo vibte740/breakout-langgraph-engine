@@ -110,7 +110,9 @@ async def test_gatekeeper_accepts_uppercase_deepseek_action():
                 },
             )()
 
-    with patch("graph.nodes.ChatOpenAI", FakeLLM):
+    with patch("graph.nodes.ChatOpenAI", FakeLLM), patch(
+        "graph.nodes.USE_LLM_FOR_ENTRIES", True
+    ):
         result = await ai_gatekeeper_node(_state())
 
     decision = result["ai_decisions"][SYM]
@@ -136,7 +138,9 @@ async def test_gatekeeper_logs_http_status_and_body_then_falls_back(caplog):
             raise error
 
     with caplog.at_level(logging.ERROR, logger="graph.nodes"):
-        with patch("graph.nodes.ChatOpenAI", FailingLLM):
+        with patch("graph.nodes.ChatOpenAI", FailingLLM), patch(
+            "graph.nodes.USE_LLM_FOR_ENTRIES", True
+        ):
             result = await ai_gatekeeper_node(_state())
 
     decision = result["ai_decisions"][SYM]

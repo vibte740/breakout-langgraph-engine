@@ -285,7 +285,9 @@ async def test_live_discovery_finds_unlisted_liquid_perpetual(tmp_path: Path):
         live_discovery_max_depth_checks=5,
         enable_live_market_discovery=True,
     )
-    provider = _FakeCapProvider({"BTC": 1_200_000_000_000.0})  # NEWCOIN unknown -> depth path
+    provider = _FakeCapProvider(
+        {"BTC": 1_200_000_000_000.0, "NEWCOIN": 800_000_000.0}
+    )  # NEWCOIN now verifiable and >$500M
     universe = CoinUniverseService(settings=settings, market_cap_provider=provider)
 
     markets = {

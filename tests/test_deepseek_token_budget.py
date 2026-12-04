@@ -103,7 +103,9 @@ async def test_live_calls_deepseek_with_120_token_cap_and_60s_dedup():
                 content='{"action":"APPROVE","confidence":0.85,"reason":"clean 15m continuation"}'
             )
 
-    with patch("graph.nodes.ChatOpenAI", FakeLLM):
+    with patch("graph.nodes.ChatOpenAI", FakeLLM), patch(
+        "graph.nodes.USE_LLM_FOR_ENTRIES", True
+    ):
         first = await ai_gatekeeper_node(state)
         second = await ai_gatekeeper_node(state)
 

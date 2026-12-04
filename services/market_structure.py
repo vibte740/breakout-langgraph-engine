@@ -115,7 +115,10 @@ def atr_calibrated_levels(
     tick_size: float = 0.0,
     min_risk_reward: float = 0.0,
 ) -> AtrRiskLevels | None:
-    """Deterministic SL 8.8% ROI, TP1 8.0% (60%), TP2 12.0% runner (40%)."""
+    """Deterministic ATR stop 8%-12% ROI and single 100% TP1 at 12% ROI.
+
+    TP2 is disabled under ``single_tp_only`` (zero price and zero allocation).
+    """
     entry = _f(entry_price)
     lev = _f(leverage, 5.0) or 5.0
     if entry <= 0 or lev <= 0:
@@ -123,18 +126,21 @@ def atr_calibrated_levels(
     atr_pct = _f(atr_pct_15m)
     atr_frac = (atr_pct / 100.0) if atr_pct > 0 else 0.012
     multiplier = float(policy_get("sl_atr_multiplier", 1.8) or 1.8)
-    sl_roi_min = float(policy_get("sl_roi_min", 0.088) or 0.088)
-    sl_roi_max = float(policy_get("sl_roi_max", 0.088) or 0.088)
-    tp1_roi_target = float(policy_get("tp1_roi", 0.08) or 0.08)
-    tp2_roi_target = float(policy_get("tp2_roi", 0.12) or 0.12)
+    sl_roi_min = float(policy_get("sl_roi_min", 0.08) or 0.08)
+    sl_roi_max = float(policy_get("sl_roi_max", 0.12) or 0.12)
+    tp1_roi_target = float(policy_get("tp1_roi", 0.12) or 0.12)
+    single_tp_only = bool(policy_get("single_tp_only", True))
+    tp2_roi_target = 0.0 if single_tp_only else float(
+        policy_get("tp2_roi", 0.0) or 0.0
+    )
     sl_pct = min(
         sl_roi_max / lev,
         max(sl_roi_min / lev, multiplier * atr_frac),
     )
-    # ~1:1 primary target: TP1 8% ROI (1.6% price) and a TP2 12% ROI runner.
+    # Single 100% TP1 at 12% ROI; TP2 is zero under the active profile.
     tp_pct = min(0.036, max(0.0, tp1_roi_target / lev))
-    tp2_pct = min(0.048, max(0.0, tp2_roi_target / lev))
-    # Keep R:R >= min_risk_reward (0.90) without pushing the stop below 8.5%.
+    tp2_pct = 0.0 if single_tp_only else min(0.048, max(0.0, tp2_roi_target / lev))
+    # Keep R:R >= min_risk_reward (0.90) without pushing the stop below 8%.
     if min_risk_reward > 0 and tp_pct > 0:
         sl_pct = max(sl_roi_min / lev, min(sl_pct, tp_pct / min_risk_reward))
     long = _is_long(direction)
@@ -145,9 +151,12 @@ def atr_calibrated_levels(
     if tick > 0:
         sl_price = round(sl_raw / tick) * tick
         tp_price = round(tp_raw / tick) * tick
-        tp2_price = round(tp2_raw / tick) * tick
+        tp2_price = (
+            round(tp2_raw / tick) * tick if tp2_pct > 0 else 0.0
+        )
     else:
-        sl_price, tp_price, tp2_price = sl_raw, tp_raw, tp2_raw
+        sl_price, tp_price = sl_raw, tp_raw
+        tp2_price = tp2_raw if tp2_pct > 0 else 0.0
     return AtrRiskLevels(
         sl_price=float(sl_price),
         tp1_price=float(tp_price),

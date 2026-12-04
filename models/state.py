@@ -177,11 +177,17 @@ class TradeDecision(BaseModel):
 
     def _resolved_tp_levels(self) -> list[dict[str, float]]:
         tp1 = self.take_profit_1 or self.signal.take_profit_1 or self.take_profit
-        tp2 = self.take_profit_2 or getattr(self.signal, "take_profit_2", 0.0) or 0.0
-        tp3 = self.take_profit_3 or 0.0
-        shares = list(self.tp_allocations or [0.60, 0.40, 0.0])
+        shares = list(self.tp_allocations or [1.0, 0.0, 0.0])
         if len(shares) < 3:
             shares = shares + [0.0] * (3 - len(shares))
+        # Single-TP profile: a stale signal TP2 must never leak back into the
+        # payload when its allocation is zero.
+        tp2 = (
+            (self.take_profit_2 or getattr(self.signal, "take_profit_2", 0.0) or 0.0)
+            if float(shares[1]) > 0
+            else 0.0
+        )
+        tp3 = self.take_profit_3 if float(shares[2]) > 0 else 0.0
         return [
             {"tier": "TP1", "price": tp1, "close_pct": shares[0]},
             {"tier": "TP2", "price": tp2, "close_pct": shares[1]},

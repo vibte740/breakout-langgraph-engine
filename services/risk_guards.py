@@ -27,9 +27,19 @@ DEFAULT_BLOCKED_SYMBOLS = {
     "XAUTUSDT",
     "BLURUSDT",
 }
+
+# Explicit low-cap / thin-book / memecoin base assets that must NEVER be
+# traded unless verified market_cap_usd > $500M AND 24h_volume_usd >= $50M
+# AND bid_ask_spread <= 0.04%. These are hard-blocked before entry and before
+# any atomic position flip, so zero scan cycles are wasted on them.
+LOW_CAP_MEMECOIN_BASES = frozenset({
+    "ARIA", "AKE", "AGT", "ICNT", "BLESS", "FIGHT", "BULLA", "HANA",
+    "ACT", "WLFI", "VANA", "RIVER", "INIT", "PIEVERSE",
+    "LIGHT", "BARD", "XAU", "XAUT", "BLUR",
+})
 MIN_MARKET_CAP_USD = 500_000_000.0
 MIN_24H_VOLUME_USD = 50_000_000.0
-MAX_SPREAD_PCT = 0.001
+MAX_SPREAD_PCT = 0.0004  # 0.04% bid-ask spread cap
 MIN_MARGIN_USDT = 5.0
 MAX_MARGIN_USDT = 6.0
 MIN_NOTIONAL_USDT = 25.0
@@ -55,6 +65,19 @@ def normalize_ticker(symbol: str) -> str:
     )
 
 
+def base_asset_of(symbol: str) -> str:
+    """Return the base asset (without the USDT quote) of a normalized ticker."""
+    ticker = normalize_ticker(symbol)
+    if ticker.endswith("USDT") and len(ticker) > 4:
+        return ticker[:-4]
+    return ticker
+
+
+def is_low_cap_memecoin(symbol: str) -> bool:
+    """True when a symbol's base asset is on the permanent low-cap/meme blocklist."""
+    return base_asset_of(symbol) in LOW_CAP_MEMECOIN_BASES
+
+
 def is_symbol_eligible(
     symbol: str,
     market_cap_usd: float | None,
@@ -73,6 +96,10 @@ def is_symbol_eligible(
     }
     if ticker in blocked_set:
         return False, "symbol_blocked"
+    # Low-cap / memecoin hard block (never tradable unless verified liquid,
+    # which these sub-$500M names never are).
+    if base_asset_of(ticker) in LOW_CAP_MEMECOIN_BASES:
+        return False, "symbol_blocked_low_cap_memecoin"
     try:
         mc = float(market_cap_usd or 0.0)
     except (TypeError, ValueError):

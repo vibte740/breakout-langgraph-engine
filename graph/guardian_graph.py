@@ -49,9 +49,11 @@ except Exception:  # pragma: no cover
     ChatOpenAI = None  # type: ignore[assignment]
 
 from services.strategy_policy import policy_get
+from services.risk_guards import MIN_MARKET_CAP_USD
 from services.llm_service import (
     DEFAULT_DEEPSEEK_API_BASE,
     DEFAULT_DEEPSEEK_MODEL,
+    build_chat_model,
     clamp_confidence,
     extract_json_object,
     format_llm_error,
@@ -74,6 +76,14 @@ ACTION_REGIME_FLIP_EXIT = "REGIME_FLIP_HARD_EXIT"
 ACTION_PROFIT_TAKE_NO_TP = "PROFIT_TAKE_NO_TP_FALLBACK"
 ACTION_HOLD = "HOLD_SL"
 ACTION_NONE = "NO_ACTION"
+
+# Atomic position flip / reversal. A confirmed 15m structural regime flip
+# against a LIVE position is atomically reversed (close losing side -> open the
+# opposite side) instead of being held to the exchange SL.
+ACTION_FLIP_POSITION = "FLIP_POSITION"
+REGIME_FLIP_REVERSAL = "REGIME_FLIP_REVERSAL"
+MAX_FLIPS_PER_SYMBOL = 1
+FLIP_MIN_HOLD_SECONDS = 600.0  # 10-minute minimum hold guard against whipsaw
 
 GUARDIAN_ACTIONS = (
     ACTION_ATTACH_MISSING_SL,
@@ -133,8 +143,8 @@ RECEIVER_ACTION: dict[str, str] = {
 }
 
 INITIAL_SL_ROI_FRACTION = 0.088
-# Deterministic bracket: SL 8.8% ROI, TP1 8.0% (60%), TP2 12.0% (40%).
-MAX_DYNAMIC_SL_ROI = 0.088
+# Deterministic bracket: ATR SL 8-12% ROI, single 100% TP1 at 12% (zero TP2).
+MAX_DYNAMIC_SL_ROI = 0.12
 MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
 # Progressive profit lock: +0.8% fee-covered breakeven at +4.5% ROI, then a
 # +4.5% ratchet at +7.0% ROI, just shy of the 8.0% TP1.
@@ -149,12 +159,67 @@ FLIP_DRAWDOWN_MIN_ROI = -8.8
 FLIP_DRAWDOWN_MAX_ROI = -4.0
 FLIP_TIGHTEN_SL_ROI = 0.065
 DANGER_AI_ROI = -6.0               # percent ROI on margin
+
+
+def _ambiguous_live_deadlock(state: GuardianState) -> bool:
+    """True only when 15m structure genuinely conflicts at a LIVE danger level.
+
+    This is the single trigger for the emergency LLM. Healthy trends, routine
+    SL/TP moves and clean breakouts never satisfy it.
+    """
+    if str(state.get("mode") or "live").strip().lower() != "live":
+        return False
+    roi = _f(state.get("unrealized_roi"))
+    if roi > DANGER_AI_ROI:
+        return False
+    tf15 = (state.get("timeframes") or {}).get("15m") or {}
+    close15 = _f(tf15.get("close"))
+    ema20 = _f(tf15.get("ema20"))
+    ema50 = _f(tf15.get("ema50"))
+    vwap15 = _f(tf15.get("vwap"))
+    bos15 = str((state.get("bos") or {}).get("15m") or "none").lower()
+    bos5 = str((state.get("bos") or {}).get("5m") or "none").lower()
+    bias15 = str(
+        ((state.get("structure") or {}).get("15m") or {}).get("bias") or "neutral"
+    ).lower()
+    adx15 = _f(tf15.get("adx"))
+
+    if min(close15, ema20, ema50) <= 0:
+        return False
+    vwap_ok = vwap15 > 0
+    bullish = close15 > ema20 and (not vwap_ok or close15 > vwap15) and bos15 == "bullish"
+    bearish = close15 < ema20 and (not vwap_ok or close15 < vwap15) and bos15 == "bearish"
+    # Mixed EMAs / VWAP / BOS, opposing 5m-vs-15m BOS, chop, or simultaneous
+    # stop-hunt + regime-flip evidence = deterministic rules cannot choose.
+    mixed_trend = not bullish and not bearish
+    opposing_bos = {bos5, bos15} == {"bullish", "bearish"}
+    chop = 0.0 < adx15 < 18.0
+    hunt_and_flip = bool(state.get("hunt_detected")) and bool(
+        state.get("regime_flipped") or state.get("regime_flipped_15m")
+    )
+    return bool(
+        mixed_trend
+        or opposing_bos
+        or chop
+        or hunt_and_flip
+        or bias15 == "neutral"
+    )
+
+
+def _llm_emergency_allowed(state: GuardianState) -> bool:
+    """Emergency-only LLM gate: LIVE, <= -6% ROI, ambiguous, cooldown passed."""
+    return bool(
+        state.get("ai_allowed", False)
+        and str(state.get("mode") or "live").strip().lower() == "live"
+        and _f(state.get("unrealized_roi")) <= DANGER_AI_ROI
+        and _ambiguous_live_deadlock(state)
+    )
 REGIME_FLIP_MIN_HOLD_SECONDS = 900.0  # 15 minutes before discretionary exits
 REGIME_FLIP_MIN_LOSS_ROI = -5.0       # mature flip exit threshold
 EARLY_FLIP_MIN_LOSS_ROI = -5.0        # <15m discretionary exit only beyond -5% ROI
-ANTI_HUNT_TARGET_ROI = -10.0       # percent ROI (hard cap)
-ANTI_HUNT_SECOND_TARGET_ROI = -10.0
-RESTORE_SL_ROI = -8.8
+ANTI_HUNT_TARGET_ROI = -12.0       # percent ROI (hard cap)
+ANTI_HUNT_SECOND_TARGET_ROI = -12.0
+RESTORE_SL_ROI = -8.0
 DEEPSEEK_TIMEOUT_SECONDS = 12.0
 
 DEFAULT_AI_ACTIONS = {
@@ -167,7 +232,51 @@ DEFAULT_AI_ACTIONS = {
     ACTION_REGIME_FLIP_EXIT,
     ACTION_PROFIT_TAKE_NO_TP,
     ACTION_HOLD,
+    ACTION_FLIP_POSITION,
 }
+
+# Actions that route to the atomic flip/reversal node instead of the SL executor.
+FLIP_ACTIONS = {ACTION_FLIP_POSITION}
+
+
+# ---------------------------------------------------------------------------
+# Per-(broker, symbol) flip session registry.  Enforces MAX_FLIPS_PER_SYMBOL
+# and the 10-minute minimum hold guard against whipsaw loops.  This is process
+# memory (not the checkpoint) because a flip closes one side and opens the
+# opposite side, which lands in a *different* per-side checkpoint thread.
+# ---------------------------------------------------------------------------
+
+_FLIP_SESSION: dict[str, list[float]] = {}
+
+
+def _flip_session_key(broker: str, symbol: str) -> str:
+    from services.live_position_guardian import _normalize_symbol
+
+    return f"{str(broker or '').strip().lower()}:{_normalize_symbol(symbol)}"
+
+
+def flip_count_for(broker: str, symbol: str) -> int:
+    """Number of flips already executed for ``(broker, symbol)`` this session."""
+    return len(_FLIP_SESSION.get(_flip_session_key(broker, symbol), []))
+
+
+def flip_last_ts(broker: str, symbol: str) -> float:
+    """Timestamp of the most recent flip for ``(broker, symbol)`` (0 if none)."""
+    entries = _FLIP_SESSION.get(_flip_session_key(broker, symbol), [])
+    return entries[-1] if entries else 0.0
+
+
+def record_flip(broker: str, symbol: str, *, now_ts: float | None = None) -> int:
+    """Record a completed flip and return the new count."""
+    ts = float(now_ts if now_ts is not None else time.time())
+    key = _flip_session_key(broker, symbol)
+    _FLIP_SESSION.setdefault(key, []).append(ts)
+    return len(_FLIP_SESSION[key])
+
+
+def reset_flip_sessions() -> None:
+    """Clear the flip registry (used by tests)."""
+    _FLIP_SESSION.clear()
 
 
 class GuardianState(TypedDict, total=False):
@@ -214,6 +323,12 @@ class GuardianState(TypedDict, total=False):
     regime_flipped_15m: bool
     flip_15m_reason: str
 
+    # Atomic flip / reversal
+    market_cap_usd: float
+    flip_count_for_symbol_session: int
+    flip_decision: str
+    flip_result: dict[str, Any]
+
     # Deterministic router
     zone: str
     route: str
@@ -259,6 +374,21 @@ class GuardianGateway(Protocol):
         action: str,
         *,
         sl_roi_pct: float | None,
+        reason: str,
+    ) -> dict[str, Any]: ...
+
+    async def flip_position(
+        self,
+        *,
+        broker: str,
+        symbol: str,
+        old_side: str,
+        new_side: str,
+        entry_price: float,
+        mark_price: float,
+        leverage: float,
+        atr_pct_15m: float,
+        mode: str,
         reason: str,
     ) -> dict[str, Any]: ...
 
@@ -377,6 +507,8 @@ def _badge_for(action: str, state: GuardianState) -> str:
         return f"🚨 Regime Flip Hard Exit | Closing at {roi:+.2f}% ROI"
     if action == ACTION_PROFIT_TAKE_NO_TP:
         return f"💰 Profit Take Fallback | No TP attached at {roi:+.2f}% ROI"
+    if action == ACTION_FLIP_POSITION:
+        return "🔄 Regime Flip Reversal | Atomic position flip"
     if action == ACTION_EXIT:
         return f"🚨 AI Exit | Bounce failed at {roi:+.2f}% ROI"
     if action == ACTION_HOLD:
@@ -444,6 +576,20 @@ def deterministic_ai_fallback(state: GuardianState) -> dict[str, Any]:
     hunt = bool(state.get("hunt_detected"))
     flip = bool(state.get("regime_flipped"))
     side = str(state.get("side") or "").upper()
+
+    # Atomic flip confirmation: a confirmed 15m regime flip against a LIVE
+    # losing position reverses the position instead of holding the SL.
+    if str(state.get("zone") or "") == REGIME_FLIP_REVERSAL:
+        return {
+            "action": ACTION_FLIP_POSITION,
+            "target_sl_roi": None,
+            "confidence": 0.95,
+            "reasoning": (
+                str(state.get("flip_15m_reason") or state.get("flip_reason"))
+                or "confirmed 15m regime flip; atomic reversal"
+            ),
+            "regime_flipped": True,
+        }
 
     if flip:
         if roi >= FLIP_PROFIT_ROI:
@@ -619,18 +765,19 @@ def create_guardian_graph(
             if ChatOpenAI is None:
                 return None
 
-            resolved_llm = ChatOpenAI(
+            resolved_llm = build_chat_model(
                 api_key=api_key,
-                base_url=str(
+                api_base=str(
                     getattr(cfg, "deepseek_api_base", "") or DEFAULT_DEEPSEEK_API_BASE
                 ).strip(),
                 model=str(
                     getattr(cfg, "deepseek_model", "") or DEFAULT_DEEPSEEK_MODEL
                 ).strip(),
-                temperature=0.0,
-                max_tokens=260,
+                max_tokens=int(
+                    getattr(cfg, "guardian_ai_max_tokens", 80) or 80
+                ),
                 timeout=DEEPSEEK_TIMEOUT_SECONDS,
-                max_retries=0,
+                client_cls=ChatOpenAI,
             )
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("guardian graph ChatOpenAI init failed: %s", exc)
@@ -661,6 +808,22 @@ def create_guardian_graph(
         mark = pos.mark_price or entry
         leverage = pos.leverage or 1.0
         roi = compute_roi_pct(entry, mark, side, leverage)
+
+        # Verified market cap for the atomic flip gate. Comes from the position
+        # payload when the receiver already carries it, otherwise from the
+        # shared CoinGecko cache. Unverifiable (<=0) blocks the flip.
+        market_cap_usd = _f(raw_position.get("market_cap_usd"))
+        if market_cap_usd <= 0:
+            try:
+                from services.coin_universe_service import MarketCapProvider
+
+                market_cap_usd = _f(
+                    MarketCapProvider().get_market_cap(pos.symbol)
+                )
+            except Exception as cap_err:
+                logger.debug("guardian market cap resolve failed: %s", cap_err)
+                market_cap_usd = 0.0
+
         sl_roi = (
             compute_roi_pct(entry, pos.current_sl, side, leverage)
             if pos.current_sl > 0
@@ -815,6 +978,12 @@ def create_guardian_graph(
             "flip_reason": flip_reason,
             "regime_flipped_15m": flip_15m,
             "flip_15m_reason": flip_15m_reason,
+            "market_cap_usd": market_cap_usd,
+            "flip_count_for_symbol_session": flip_count_for(
+                pos.broker, pos.symbol
+            ),
+            "flip_decision": "",
+            "flip_result": {},
             "errors": errors,
             # Clear transient decision/execution fields so a checkpointed
             # thread can never leak a previous tick's action into this one.
@@ -904,6 +1073,36 @@ def create_guardian_graph(
                 "regime_flip_confirmed": True,
                 "badge": f"🛡️ Flip Profit Lock | SL +{FLIP_PROFIT_SL_ROI * 100:.1f}% ROI",
             }
+
+        # 2a. Atomic position flip / reversal: a confirmed 15m structural regime
+        #     flip against a LIVE losing position is atomically reversed (close
+        #     losing side -> open the opposite side) instead of being held to the
+        #     exchange SL. Gated by MAX_FLIPS_PER_SYMBOL, a 10-minute minimum
+        #     hold guard, and the >$500M market-cap universe.
+        if flip_15m and roi < 0 and str(state.get("mode") or "live").strip().lower() == "live":
+            flips = int(_f(state.get("flip_count_for_symbol_session")))
+            mc = _f(state.get("market_cap_usd"))
+            age_flip_s = _f(state.get("position_age_seconds"), -1.0)
+            flips_ok = flips < MAX_FLIPS_PER_SYMBOL
+            cap_ok = mc > MIN_MARKET_CAP_USD
+            hold_ok = age_flip_s < 0 or age_flip_s >= FLIP_MIN_HOLD_SECONDS
+            if flips_ok and cap_ok and hold_ok:
+                emergency = _llm_emergency_allowed(state)
+                return {
+                    "zone": REGIME_FLIP_REVERSAL,
+                    "route": "ai" if emergency else "flip",
+                    "needs_ai": emergency,
+                    "action": ACTION_FLIP_POSITION,
+                    "target_sl_roi": None,
+                    "confidence": 0.9,
+                    "reasoning": (
+                        f"{flip_15m_reason or 'confirmed 15m regime flip'} — "
+                        f"atomic reversal candidate (flip {flips + 1}/{MAX_FLIPS_PER_SYMBOL}, "
+                        f"age={age_flip_s:.0f}s)"
+                    ),
+                    "regime_flip_confirmed": True,
+                    "badge": "🔄 Regime Flip Reversal | Atomic position flip",
+                }
 
         # 2. Confirmed 5m/15m structural reversal against a losing position.
         #    Confirmation buffer: do not cut on the same 15m candle that was
@@ -1029,19 +1228,35 @@ def create_guardian_graph(
                     "regime_flip_confirmed": False,
                     "badge": "🛡️ Anti-Hunt Active | SL already widened",
                 }
+            emergency = _llm_emergency_allowed(state)
+            if emergency:
+                return {
+                    "zone": "ANTI_HUNT",
+                    "route": "ai",
+                    "needs_ai": True,
+                    "action": ACTION_NONE,
+                    "target_sl_roi": MAX_DYNAMIC_SL_ROI,
+                    "confidence": 0.7,
+                    "reasoning": (
+                        f"{hunt_reason}; ambiguous stop-hunt / reversal deadlock "
+                        "at <= -6% ROI — emergency LLM arbitration (600s cooldown)"
+                    ),
+                    "regime_flip_confirmed": False,
+                    "badge": "🛡️ Anti-Hunt | Emergency arbitration",
+                }
             return {
                 "zone": "ANTI_HUNT",
-                "route": "ai",
-                "needs_ai": True,
-                "action": ACTION_NONE,
+                "route": "execute",
+                "needs_ai": False,
+                "action": ACTION_WIDEN_SL,
                 "target_sl_roi": MAX_DYNAMIC_SL_ROI,
-                "confidence": 0.7,
+                "confidence": 0.8,
                 "reasoning": (
                     f"{hunt_reason}; pure intrabar wick sweep with intact "
-                    "5m/15m trend — widening within the ATR SL cap"
+                    "5m/15m trend — deterministic widen within the ATR SL cap"
                 ),
                 "regime_flip_confirmed": False,
-                "badge": "🛡️ Anti-Hunt | Evaluating stop protection",
+                "badge": "🛡️ Anti-Hunt | Deterministic widen",
             }
 
         # 3. Naked / orphaned position always wins.
@@ -1158,19 +1373,25 @@ def create_guardian_graph(
                 "badge": _badge_for(action, {**state, "target_sl_roi": target}),
             }
 
-        # 4. Danger without a confirmed flip: keep the fixed ATR stop. No
-        # anti-hunt widening / stop chasing.
+        # 4. Danger without a confirmed flip: keep the fixed ATR stop. Only a
+        # genuine ambiguous deadlock (<= -6% + conflicting 15m structure) may
+        # ask DeepSeek; otherwise this is deterministic and zero-token.
         if roi <= DANGER_AI_ROI:
+            emergency = _llm_emergency_allowed(state)
             return {
                 "zone": "DANGER_HOLD",
-                "route": "end",
-                "needs_ai": False,
+                "route": "ai" if emergency else "end",
+                "needs_ai": emergency,
                 "action": ACTION_HOLD,
                 "target_sl_roi": None,
                 "confidence": 0.8,
                 "reasoning": (
-                    f"ROI {roi:+.2f}% in danger zone; ATR-calibrated stop held "
-                    "fixed until +6% breakeven or confirmed 15m flip"
+                    f"ROI {roi:+.2f}% in danger zone; "
+                    + (
+                        "ambiguous 15m structure — emergency LLM arbitration"
+                        if emergency
+                        else "ATR-calibrated stop held fixed (deterministic)"
+                    )
                 ),
                 "regime_flip_confirmed": False,
                 "badge": "🛡️ Danger Hold | ATR SL fixed",
@@ -1191,19 +1412,12 @@ def create_guardian_graph(
 
     async def langgraph_ai_brain_node(state: GuardianState) -> dict[str, Any]:
         """DeepSeek structured decision node with deterministic fallback."""
-        cfg = _get_settings()
         fallback = deterministic_ai_fallback(state)
-        # DEMO positions use deterministic ATR/trailing logic only; they must
-        # never consume DeepSeek tokens even if a caller marks ai_allowed.
-        demo_bypass = (
-            str(state.get("mode") or "").strip().lower() == "demo"
-            and bool(getattr(cfg, "skip_llm_for_demo", True))
-        )
-        llm = (
-            None
-            if demo_bypass
-            else (_get_llm() if bool(state.get("ai_allowed", True)) else None)
-        )
+        # Emergency-only LLM: routine SL/TP actions are handled deterministically
+        # by the classifier before this node. The LLM is constructed ONLY for a
+        # LIVE <= -6% ROI ambiguous deadlock whose 600s cooldown has elapsed.
+        emergency = _llm_emergency_allowed(state)
+        llm = _get_llm() if emergency else None
         if llm is None:
             return {
                 **fallback,
@@ -1226,17 +1440,20 @@ STOP-HUNT EVIDENCE: {state.get('hunt_reason') or 'none'}
 REGIME-FLIP EVIDENCE: {state.get('flip_reason') or 'none'}
 HARD CAP: target_sl_roi may NEVER exceed {MAX_DYNAMIC_SL_ROI:.3f} ({MAX_DYNAMIC_SL_ROI * 100:.1f}% ROI MAX). WIDEN_SL is STRICTLY FORBIDDEN during a regime flip.
 BREAKEVEN RULE: at ROI >= +{BREAKEVEN_ARM_ROI:.1f}% move the exchange SL to fee-covered +{BREAKEVEN_TARGET_ROI * 100:.1f}% ROI; keep the single 12% TP1 attached.
-MARKET-CLOSE RULE: automated market closes are DISABLED. Never choose CLOSE, EXIT_ON_BOUNCE, or REGIME_FLIP_HARD_EXIT; the exchange SL/TP is the only exit.
+MARKET-CLOSE RULE: automated market closes are DISABLED. Never choose CLOSE or EXIT_ON_BOUNCE. REGIME_FLIP_HARD_EXIT is reserved for an unrecoverable venue failure and is converted to HOLD_SL.
+ATOMIC FLIP: when the 15m candle has closed through EMA20/EMA50 + VWAP with a BOS/CHOCH against this position and the position is in loss, choose FLIP_POSITION to atomically close the old side and open the reversed side with a fresh ATR SL + single 12% TP1.
 
 Choose exactly one:
 - WIDEN_SL_TO_10_ROI: pure intrabar liquidity sweep, 5m/15m candles have NOT closed against trend; widen only to the 8.0% ROI uniform cap.
 - RESTORE_SL_TO_8_ROI: recovered; restore the tighter 8.0% ROI stop.
 - TIGHTEN_TO_BREAKEVEN: ROI >= +{BREAKEVEN_ARM_ROI:.1f}%; move the exchange SL to +{BREAKEVEN_TARGET_ROI * 100:.1f}% ROI.
 - RATCHET_PROFIT_SL: ROI >= +{PROFIT_LOCK_TRIGGER_ROI:.1f}%; trail the exchange SL to +{RATCHET_TARGET_ROI * 100:.1f}% ROI.
+- FLIP_POSITION: confirmed 15m structural regime flip against a losing position; reverse the position atomically.
+- REGIME_FLIP_HARD_EXIT: reserved as a last resort when the venue cannot process a flip; treated as HOLD_SL.
 - HOLD_SL: keep the current stop and let it work.
 
 Respond with EXACT JSON only:
-{{"action":"WIDEN_SL_TO_10_ROI"|"RESTORE_SL_TO_8_ROI"|"TIGHTEN_TO_BREAKEVEN"|"RATCHET_PROFIT_SL"|"HOLD_SL","target_sl_roi":0.04,"confidence":0.0,"reasoning":"brief","regime_flipped":false}}"""
+{{"action":"WIDEN_SL_TO_10_ROI"|"RESTORE_SL_TO_8_ROI"|"TIGHTEN_TO_BREAKEVEN"|"RATCHET_PROFIT_SL"|"FLIP_POSITION"|"REGIME_FLIP_HARD_EXIT"|"HOLD_SL","target_sl_roi":0.04,"confidence":0.0,"reasoning":"brief","regime_flipped":false}}"""
 
         try:
             resp = await asyncio.wait_for(
@@ -1354,6 +1571,21 @@ Respond with EXACT JSON only:
                     ),
                     "target_sl_roi": None,
                 }
+
+        # Confirmed 15m flip zone: the deterministic classifier already validated
+        # the market-cap universe, flip-per-symbol cap and minimum hold guard.
+        # Force the atomic reversal so an over-cautious LLM HOLD can never leave a
+        # confirmed counter-trend position to bleed into the exchange SL.
+        if str(state.get("zone") or "") == REGIME_FLIP_REVERSAL:
+            action = ACTION_FLIP_POSITION
+            parsed = {
+                **parsed,
+                "target_sl_roi": None,
+                "reasoning": (
+                    str(parsed.get("reasoning") or "")
+                    or fallback["reasoning"]
+                ),
+            }
 
         if action not in DEFAULT_AI_ACTIONS:
             action = fallback["action"]
@@ -1589,6 +1821,221 @@ Respond with EXACT JSON only:
             "errors": errors,
         }
 
+    def _opposite_side(side: str) -> str:
+        return "SHORT" if str(side or "").strip().upper() in {"LONG", "BUY"} else "LONG"
+
+    async def _send_flip_text(text: str) -> bool:
+        svc = telegram_service or getattr(gateway, "telegram_service", None)
+        if svc is not None and hasattr(svc, "send_html_messages"):
+            try:
+                await svc.send_html_messages([text])
+                return True
+            except Exception as exc:
+                logger.warning("guardian flip Telegram service send failed: %s", exc)
+        try:
+            await gateway.send_telegram(text)
+            return True
+        except Exception as exc:
+            logger.warning("guardian flip Telegram fallback send failed: %s", exc)
+            return False
+
+    async def flip_reversal_node(state: GuardianState) -> dict[str, Any]:
+        """Atomically close the losing side and open the reversed side.
+
+        The node is intentionally defensive: every gate (market cap, per-symbol
+        flip cap, minimum hold) is re-checked here even though the classifier
+        already filtered.  A gate failure leaves the exchange-native SL/TP in
+        control and never opens a new position.
+        """
+        errors: list[str] = list(state.get("errors") or [])
+        broker = str(state.get("broker") or "").strip().lower()
+        symbol = str(state.get("symbol") or "").strip().upper()
+        old_side = str(state.get("side") or "").strip().upper()
+        new_side = _opposite_side(old_side)
+        mode = str(state.get("mode") or "live").strip().lower()
+        mc = _f(state.get("market_cap_usd"))
+        flips = int(_f(state.get("flip_count_for_symbol_session")))
+        age_s = _f(state.get("position_age_seconds"), -1.0)
+        mark = _f(state.get("mark_price")) or _f(state.get("entry_price"))
+        atr_15m = _f((state.get("atr") or {}).get("15m"))
+        atr_pct_15m = (atr_15m / mark * 100.0) if mark > 0 and atr_15m > 0 else 0.0
+
+        def _gate(reason: str) -> dict[str, Any]:
+            result = {
+                "ok": False,
+                "skipped": True,
+                "old_side": old_side,
+                "new_side": new_side,
+                "reason": reason,
+            }
+            return {
+                "flip_decision": "FLIP_SKIPPED",
+                "flip_result": result,
+                "executed": False,
+                "skipped": True,
+                "notify": False,
+                "notified": False,
+            }
+
+        if mode != "live":
+            return _gate("atomic flip only applies to LIVE positions")
+        if not broker or not symbol or not old_side:
+            return _gate("missing broker/symbol/side")
+        if mc <= MIN_MARKET_CAP_USD:
+            return _gate(
+                f"market cap unverified or <= ${MIN_MARKET_CAP_USD:,.0f} "
+                f"(got {mc:,.0f})"
+            )
+        if flips >= MAX_FLIPS_PER_SYMBOL:
+            return _gate(
+                f"flip cap reached ({flips}/{MAX_FLIPS_PER_SYMBOL})"
+            )
+        if age_s >= 0 and age_s < FLIP_MIN_HOLD_SECONDS:
+            return _gate(
+                f"minimum hold guard ({age_s:.0f}s < {FLIP_MIN_HOLD_SECONDS:.0f}s)"
+            )
+
+        try:
+            raw = await gateway.flip_position(
+                broker=broker,
+                symbol=symbol,
+                old_side=old_side,
+                new_side=new_side,
+                entry_price=_f(state.get("entry_price")),
+                mark_price=mark,
+                leverage=_f(state.get("leverage"), 5.0) or 5.0,
+                atr_pct_15m=atr_pct_15m,
+                mode=mode,
+                reason=str(state.get("reasoning") or state.get("flip_15m_reason") or "")[:300],
+            )
+        except Exception as exc:
+            errors.append(f"flip_position: {exc}")
+            raw = {"ok": False, "error": str(exc)}
+
+        result = dict(raw) if isinstance(raw, dict) else {}
+        ok = bool(result.get("ok"))
+        if ok:
+            count = record_flip(broker, symbol)
+        else:
+            count = flips
+        result.setdefault("old_side", old_side)
+        result.setdefault("new_side", new_side)
+        result["flip_count"] = count
+        return {
+            "flip_decision": "FLIP_EXECUTED" if ok else "FLIP_FAILED",
+            "flip_result": result,
+            "flip_count_for_symbol_session": count,
+            "executed": ok,
+            "skipped": False,
+            "notify": True,
+            "notified": False,
+            "errors": errors,
+        }
+
+    async def notify_and_rag_store_node(state: GuardianState) -> dict[str, Any]:
+        """Telegram + Qdrant persistence for an atomic flip result."""
+        action = _normalize_action(state.get("action"))
+        if action != ACTION_FLIP_POSITION:
+            return {}
+        result = dict(state.get("flip_result") or {})
+        if result.get("skipped"):
+            return {"notify": False, "notified": False}
+
+        broker = str(state.get("broker") or "").strip().lower()
+        symbol = str(state.get("symbol") or "").strip().upper()
+        old_side = str(result.get("old_side") or state.get("side") or "").upper()
+        new_side = str(result.get("new_side") or _opposite_side(old_side)).upper()
+        mode_label = str(state.get("mode") or "live").strip().upper()
+        ok = bool(result.get("ok"))
+        closed_pnl = result.get("closed_pnl")
+        new_entry = result.get("new_entry")
+        sl = result.get("sl")
+        tp1 = result.get("tp1")
+        reasoning = str(result.get("reason") or state.get("reasoning") or "")[:300]
+
+        if ok:
+            text = (
+                f"🔄 LangGraph Atomic Flip | {broker.upper()} ({mode_label}) | "
+                f"{symbol}: {old_side} ➡️ {new_side} | "
+                f"Closed PnL: {_f(closed_pnl):+.4f} | "
+                f"New Entry: {_f(new_entry):.8g} | "
+                f"SL/TP1: {_f(sl):.8g}/{_f(tp1):.8g}"
+            )
+            try:
+                from services.qdrant_rag_memory import get_qdrant_rag_memory
+
+                lesson = {
+                    "narrative": (
+                        f"LangGraph atomic flip {symbol} {old_side}->{new_side} "
+                        f"on {broker.upper()} ({mode_label}) closed_pnl="
+                        f"{_f(closed_pnl):+.4f} entry={_f(new_entry):.8g} "
+                        f"sl={_f(sl):.8g} tp1={_f(tp1):.8g} reason={reasoning}"
+                    ),
+                    "kind": "atomic_flip",
+                    "origin": "lg_flip",
+                    "broker": broker,
+                    "symbol": symbol,
+                    "old_side": old_side,
+                    "new_side": new_side,
+                    "mode": mode_label,
+                    "closed_pnl": _f(closed_pnl),
+                    "new_entry": _f(new_entry),
+                    "sl": _f(sl),
+                    "tp1": _f(tp1),
+                    "leverage": _f(state.get("leverage"), 5.0),
+                    "reason": reasoning,
+                }
+                await asyncio.to_thread(
+                    get_qdrant_rag_memory().record_lesson, lesson
+                )
+            except Exception as exc:
+                logger.warning("guardian flip Qdrant lesson failed: %s", exc)
+        else:
+            text = (
+                f"⚠️ LangGraph Atomic Flip Failed | {broker.upper()} ({mode_label}) | "
+                f"{symbol}: {old_side} ➡️ {new_side} | "
+                f"Stayed flat: {result.get('error') or 'open_failed'} | "
+                f"Closed PnL: {_f(closed_pnl):+.4f}"
+            )
+
+        delivered = await _send_flip_text(text)
+        row = dict(state.get("action_row") or {})
+        row.update(
+            {
+                "ts": state.get("timestamp_utc") or _utc_now_iso(),
+                "time_ms": int(time.time() * 1000),
+                "broker": broker,
+                "symbol": symbol,
+                "side": old_side,
+                "action": ACTION_FLIP_POSITION,
+                "receiver_action": ACTION_FLIP_POSITION,
+                "new_side": new_side,
+                "reason": reasoning,
+                "ok": ok,
+                "skipped": False,
+                "status": "REGIME_FLIP" if ok else "FLIP_FAILED",
+                "badge": (
+                    "🔄 Atomic Flip Complete" if ok else "⚠️ Atomic Flip Failed | Flat"
+                ),
+                "notified": delivered,
+                "flip_result": result,
+            }
+        )
+        if on_action is not None:
+            try:
+                outcome = on_action(row)
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except Exception as exc:
+                logger.warning("guardian flip on_action callback failed: %s", exc)
+        else:
+            _persist_action_row(state_path, row)
+        return {
+            "notify": True,
+            "notified": delivered,
+            "action_row": row,
+        }
+
     async def _notify_action(
         *,
         state: GuardianState,
@@ -1654,6 +2101,8 @@ Respond with EXACT JSON only:
         "classify_risk_and_regime_node", classify_risk_and_regime_node
     )
     workflow.add_node("langgraph_ai_brain_node", langgraph_ai_brain_node)
+    workflow.add_node("flip_reversal_node", flip_reversal_node)
+    workflow.add_node("notify_and_rag_store_node", notify_and_rag_store_node)
     workflow.add_node("execute_and_notify_node", execute_and_notify_node)
 
     workflow.set_entry_point("inspect_live_position_node")
@@ -1661,26 +2110,40 @@ Respond with EXACT JSON only:
 
     def _route_after_classify(state: GuardianState) -> str:
         route = str(state.get("route") or "end")
-        return route if route in {"ai", "execute"} else "end"
+        return route if route in {"ai", "execute", "flip"} else "end"
 
     workflow.add_conditional_edges(
         "classify_risk_and_regime_node",
         _route_after_classify,
-        {"ai": "langgraph_ai_brain_node", "execute": "execute_and_notify_node", "end": END},
+        {
+            "ai": "langgraph_ai_brain_node",
+            "execute": "execute_and_notify_node",
+            "flip": "flip_reversal_node",
+            "end": END,
+        },
     )
 
-    def _route_after_ai(state: GuardianState) -> str:
+    def flip_or_execute(state: GuardianState) -> str:
+        """Route an AI decision to the atomic flip node, SL executor, or END."""
         action = _normalize_action(state.get("action"))
+        if action == ACTION_FLIP_POSITION:
+            return "flip"
         if action in {ACTION_NONE, ACTION_HOLD, ""}:
             return "end"
         return "execute" if action in RECEIVER_ACTION else "end"
 
     workflow.add_conditional_edges(
         "langgraph_ai_brain_node",
-        _route_after_ai,
-        {"execute": "execute_and_notify_node", "end": END},
+        flip_or_execute,
+        {
+            "flip": "flip_reversal_node",
+            "execute": "execute_and_notify_node",
+            "end": END,
+        },
     )
-    workflow.add_edge("execute_and_notify_node", END)
+    workflow.add_edge("flip_reversal_node", "notify_and_rag_store_node")
+    workflow.add_edge("execute_and_notify_node", "notify_and_rag_store_node")
+    workflow.add_edge("notify_and_rag_store_node", END)
     return workflow
 
 
@@ -1845,23 +2308,32 @@ __all__ = [
     "ACTION_ALIASES",
     "ACTION_ATTACH_MISSING_SL",
     "ACTION_EXIT",
+    "ACTION_FLIP_POSITION",
     "ACTION_HOLD",
     "ACTION_NONE",
+    "ACTION_PROFIT_TAKE_NO_TP",
     "ACTION_RATCHET_PROFIT",
     "ACTION_RESTORE_SL",
     "ACTION_TIGHTEN_BREAKEVEN",
     "ACTION_WIDEN_SL",
     "DEEPSEEK_TIMEOUT_SECONDS",
+    "FLIP_MIN_HOLD_SECONDS",
     "GUARDIAN_ACTIONS",
     "GuardianGraphRunner",
     "GuardianState",
     "MAX_DYNAMIC_SL_ROI",
+    "MAX_FLIPS_PER_SYMBOL",
     "RECEIVER_ACTION",
+    "REGIME_FLIP_REVERSAL",
     "build_guardian_graph",
     "clamp_target_sl_roi",
     "compile_guardian_graph",
     "compile_guardian_workflow",
     "create_guardian_graph",
     "deterministic_ai_fallback",
+    "flip_count_for",
+    "flip_last_ts",
+    "record_flip",
+    "reset_flip_sessions",
     "thread_id_for",
 ]

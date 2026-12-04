@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -168,7 +169,9 @@ def test_gatekeeper_prompt_contains_qdrant_rag_context(monkeypatch):
 
     with patch("services.qdrant_rag_memory._memory", rag), patch(
         "graph.nodes.ChatOpenAI", FakeLLM
-    ), patch("graph.nodes.get_market_service", AsyncMock(return_value=SimpleNamespace())):
+    ), patch("graph.nodes.USE_LLM_FOR_ENTRIES", True), patch(
+        "graph.nodes.get_market_service", AsyncMock(return_value=SimpleNamespace())
+    ):
         result = asyncio.run(
             __import__("graph.nodes", fromlist=["ai_gatekeeper_node"]).ai_gatekeeper_node(state)
         )
@@ -181,11 +184,18 @@ def test_gatekeeper_prompt_contains_qdrant_rag_context(monkeypatch):
 
 def test_self_improvement_loop_writes_lessons_to_qdrant(tmp_path, monkeypatch):
     monkeypatch.setenv("QDRANT_RAG_ENABLED", "true")
+    monkeypatch.setenv(
+        "LLM_DIAGNOSIS_STATE_PATH", str(tmp_path / "llm_diag_state.json")
+    )
     rag = _rag()
     monkeypatch.setattr("services.qdrant_rag_memory._memory", rag, raising=False)
     monkeypatch.setenv("LIVE_STRATEGY_POLICY_PATH", str(tmp_path / "policy.json"))
+    now_ms = int(time.time() * 1000)
     report = {
-        "closed_trades": [_trade(), _trade(exit_order_id="exit-2", time_ms=1_796_328_900_000)],
+        "closed_trades": [
+            _trade(time_ms=now_ms),
+            _trade(exit_order_id="exit-2", time_ms=now_ms + 900_000),
+        ],
         "open_positions": [],
         "metrics": {
             "wins": 0,

@@ -27,6 +27,8 @@ from models.state import (
 from services.llm_service import (
     GATEKEEPER_MAX_TOKENS,
     SKIP_LLM_FOR_DEMO,
+    USE_LLM_FOR_ENTRIES,
+    build_chat_model,
     clamp_confidence,
     extract_json_object,
     format_llm_error,
@@ -38,7 +40,11 @@ from services.market_service import MarketService, get_market_service
 from services.roi_levels import compute_roi_levels, validate_roi_levels
 from services.market_structure import atr_calibrated_levels, opposing_swing_blocks_tp1
 from services.strategy_service import StrategyService, create_strategy_service
-from services.risk_guards import entry_time_allowed
+from services.risk_guards import (
+    MIN_MARKET_CAP_USD,
+    entry_time_allowed,
+    is_low_cap_memecoin,
+)
 from services.webhook_service import WebhookService, get_webhook_service
 
 logger = logging.getLogger(__name__)
@@ -50,7 +56,7 @@ _PENDING_ENTRIES = 0
 
 # 60s per-(symbol, side) DeepSeek decision cache. Consecutive scan ticks for
 # the same setup must not re-send an identical prompt.
-_LLM_DECISION_CACHE: dict[tuple[str, str], tuple[float, AIGatekeeperDecision]] = {}
+_LLM_DECISION_CACHE: dict[tuple[str, ...], tuple[float, AIGatekeeperDecision]] = {}
 
 
 def reset_llm_decision_cache() -> None:
@@ -409,7 +415,10 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                 for s in str(getattr(settings, "blocked_symbols", "") or "").split(",")
                 if s.strip()
             }
-            market_cap = float(state.get("market_cap_usd") or 0.0)
+            # Verified market cap comes from the signal (hunter path) or from
+            # the per-coin state. Unverifiable (<=0) is a hard reject.
+            signal_mc = float(getattr(signal, "market_cap_usd", 0.0) or 0.0)
+            market_cap = signal_mc if signal_mc > 0 else float(state.get("market_cap_usd") or 0.0)
             spread_pct: float | None = None
             try:
                 ms = await get_market_service()
@@ -417,9 +426,9 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             except Exception as spread_err:
                 logger.debug(f"Spread check skipped for {ticker}: {spread_err}")
             block_reason = ""
-            if ticker in blocked:
+            if ticker in blocked or is_low_cap_memecoin(ticker):
                 block_reason = "symbol_blocked"
-            elif market_cap <= float(getattr(settings, "min_market_cap_usd", 500_000_000.0)):
+            elif market_cap <= float(getattr(settings, "min_market_cap_usd", MIN_MARKET_CAP_USD)):
                 block_reason = "market_cap_below_500m"
             elif spread_pct is not None and spread_pct > float(getattr(settings, "max_spread_pct", 0.0004)):
                 block_reason = "bid_ask_spread_above_0.04pct"
@@ -450,7 +459,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                         direction=signal.direction,
                         atr_pct_15m=float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
                         leverage=float(getattr(settings, "target_leverage", 5)),
-                        min_risk_reward=float(getattr(settings, "min_risk_reward", 1.25) or 0.0),
+                        min_risk_reward=float(getattr(settings, "min_risk_reward", 0.85) or 0.0),
                     )
                     if levels is None:
                         raise ValueError("atr_levels_unavailable")
@@ -608,17 +617,16 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
     def _get_llm() -> Any:
         nonlocal _llm_client
         if _llm_client is None:
-            _llm_client = ChatOpenAI(
+            _llm_client = build_chat_model(
                 api_key=settings.deepseek_api_key,
-                base_url=settings.deepseek_api_base,
+                api_base=settings.deepseek_api_base,
                 model=settings.deepseek_model,
-                temperature=0.0,
                 max_tokens=int(
                     getattr(settings, "deepseek_gatekeeper_max_tokens", GATEKEEPER_MAX_TOKENS)
                     or GATEKEEPER_MAX_TOKENS
                 ),
                 timeout=settings.deepseek_timeout,
-                max_retries=0,
+                client_cls=ChatOpenAI,
             )
         return _llm_client
 
@@ -627,7 +635,7 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
     )
     max_live_slots = max(1, int(getattr(settings, "max_concurrent_positions", 3) or 3))
     active_positions = int(state.get("active_positions") or 0)
-    cache_ttl = max(0.0, float(getattr(settings, "llm_decision_cache_seconds", 60.0) or 0.0))
+    cache_ttl = max(0.0, float(getattr(settings, "llm_decision_cache_seconds", 120.0) or 0.0))
 
     ai_decisions = {}
     gate = asyncio.Semaphore(settings.ai_gatekeeper_max_concurrency)
@@ -749,7 +757,12 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
             logger.debug(f"Qdrant RAG retrieval skipped for {symbol}: {rag_err}")
 
         # ---- Zero-token deterministic shortcuts (before any DeepSeek call) ----
-        cache_key = (symbol, side)
+        cache_key = (
+            "demo" if is_demo_trainer_state else "live",
+            str(state.get("mode") or "").strip().upper(),
+            symbol,
+            side,
+        )
         now_mono = time.monotonic()
         cached = _LLM_DECISION_CACHE.get(cache_key)
         if cached and cache_ttl > 0 and (now_mono - cached[0]) < cache_ttl:
@@ -818,6 +831,31 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
                     return symbol, decision
             except (TypeError, ValueError):
                 pass
+
+        # ---- Deterministic-first entry approval (zero DeepSeek cost) ----
+        # Every deterministic gate above (market cap, trend/breakout, spread,
+        # cooldown, slots, live balance, Qdrant RAG veto) has already passed.
+        # There is no reason to spend tokens on a routine entry; approve it in
+        # Python and keep the LLM strictly for emergency deadlocks.
+        if not USE_LLM_FOR_ENTRIES:
+            decision = AIGatekeeperDecision(
+                symbol=symbol,
+                action="approve",
+                confidence=0.9,
+                reasoning="deterministic gates passed; DeepSeek disabled for entries",
+                risk_factors=["deterministic_entry_no_llm"],
+                market_context=(
+                    f"trend={structure['trend']}, momentum={structure['momentum']}, "
+                    f"ADX={market_data.adx:.1f}"
+                ),
+            )
+            record_candidate(
+                symbol=symbol, exchange=exchange_name, stage="ai",
+                direction=signal.direction, reason="deterministic_entry_no_llm",
+                action="approve", confidence=0.9,
+            )
+            _LLM_DECISION_CACHE[cache_key] = (now_mono, decision)
+            return symbol, decision
 
         rag_bullets = format_rag_bullets(rag_context, limit=3)
         prompt = f"""15m perp gatekeeper. Approve only a clean regime continuation.
@@ -1562,22 +1600,12 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             stop_loss=signal.stop_loss,
         )
 
-        # Per-broker sizing envelope: OKX is a small-balance lane at
-        # $3.50-$4.60 isolated; Binance/Bybit keep the $5-$6 floor.
+        # Uniform LIVE+DEMO sizing envelope: $5.00-$6.00 margin, $25-$30
+        # notional at 5x isolated on every broker.
         target_lev_cap = max(1, int(getattr(settings, "target_leverage", 5)))
-        broker_key = str(exchange_name or "").strip().lower()
-        if broker_key == "okx":
-            broker_min_margin = float(getattr(settings, "okx_min_margin_usdt", 3.5) or 3.5)
-            broker_max_margin = float(getattr(settings, "okx_max_margin_usdt", 3.8) or 3.8)
-            broker_min_notional = broker_min_margin * target_lev_cap  # $17.50 @ 5x
-        elif broker_key == "binance":
-            broker_min_margin = 3.80
-            broker_max_margin = 4.20
-            broker_min_notional = 19.0  # $19 notional @ 5x
-        else:  # bybit
-            broker_min_margin = 3.50
-            broker_max_margin = 4.00
-            broker_min_notional = 17.5  # $17.50 notional @ 5x
+        broker_min_margin = 5.0
+        broker_max_margin = 6.0
+        broker_min_notional = 25.0
 
         # Optional per-position notional cap (disabled by default: the receiver's
         # 25%-of-target-balance sizing is authoritative).
@@ -1757,15 +1785,15 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Signal already carries 5m-calibrated TP1; keep it when set so callers
         # (and tests) get the level that was validated at detection time.
         tp1_px = signal.take_profit_1 or signal.take_profit or tiers.tp1
-        # ~1:1 primary + runner: TP1 60% at 8% ROI, TP2 40% at 12% ROI.
-        tp2_px = signal.take_profit_2 or 0.0
+        # Single 100% TP1 at 12% ROI; TP2 is disabled (zero allocation).
+        tp2_px = 0.0
         tp3_px = 0.0
         # Pull TPs closer to entry for fast 5m scalps (default 0.85x distance).
         tp_factor = float(getattr(settings, "tp_pullback_factor", 1.0) or 1.0)
         if 0 < tp_factor < 1 and signal.entry_price > 0:
             tp1_px = signal.entry_price + (tp1_px - signal.entry_price) * tp_factor
         be_px = signal.breakeven_price or tiers.breakeven_price
-        tp_shares = [0.60, 0.40, 0.0]
+        tp_shares = [1.0, 0.0, 0.0]
 
         # Create approved perpetual trade decision
         trade_decision = TradeDecision(

@@ -136,7 +136,7 @@ All settings via `.env` (see `.env.example`):
 | `EXCHANGE_ID` | `bybit` | CCXT exchange (bybit, binance, okx, etc.) |
 | `EXCHANGE_MARKET_TYPE` | `swap` | `spot` or `swap` (perpetual) |
 | `DEEPSEEK_API_BASE` | `https://api.deepseek.com` | DeepSeek OpenAI-compatible API base |
-| `DEEPSEEK_MODEL` | `deepseek-chat` | LLM for gatekeeper (or `deepseek-reasoner`) |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | Locked LLM for the gatekeeper |
 | `DEEPSEEK_TIMEOUT` | `15.0` | LLM request timeout (seconds) |
 | `RISK_PER_TRADE_PCT` | `1.0` | % of equity per trade |
 | `ATR_MULTIPLIER_SL` | `1.5` | Stop loss = entry - ATR × mult |

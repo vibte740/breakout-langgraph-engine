@@ -76,6 +76,10 @@ class EngineRunner:
             loop.add_signal_handler(sig, self._signal_handler, sig)
         
         logging.info("Starting Breakout LangGraph Engine")
+        logging.info(
+            "LLM_MODE=DETERMINISTIC_FIRST_EMERGENCY_ONLY | entries=deterministic "
+            "(USE_LLM_FOR_ENTRIES=false) | daily_cap=$0.25/30 calls"
+        )
         logging.info(f"Settings: exchange={get_settings().exchange_id}, "
                      f"market={get_settings().exchange_market_type}, "
                      f"model={get_settings().deepseek_model}, "
