@@ -411,6 +411,37 @@ class OpportunityHunter:
                 if deficit.get(broker, 0) <= 0:
                     continue
                 self._regime_counts[regime] = self._regime_counts.get(regime, 0) + 1
+                # CENTRAL STRATEGY BRAIN: the hunter consults the same
+                # hot-reloaded authority as the LangGraph nodes before every
+                # dispatch. A SKIP is final; ALLOW lets normal rails proceed.
+                try:
+                    from services.strategy_brain import (
+                        build_context_from_market_data,
+                        get_strategy_brain,
+                    )
+
+                    brain_decision = get_strategy_brain().evaluate(
+                        build_context_from_market_data(
+                            getattr(cand, "perp_ticker", "") or getattr(signal, "symbol", ""),
+                            signal.direction,
+                            market_data,
+                            entry_price=float(getattr(signal, "entry_price", 0.0) or 0.0),
+                            trigger_price=float(getattr(signal, "breakout_price", 0.0) or 0.0),
+                            setup_type=str(getattr(signal, "setup_type", "") or ""),
+                            broker=broker,
+                        )
+                    )
+                    if not brain_decision.allowed:
+                        logger.info(
+                            "HUNTER_SKIP | %s | %s | strategy_brain_skip | mode=%s reason=%s",
+                            broker.upper(),
+                            getattr(cand, "perp_ticker", ""),
+                            brain_decision.mode,
+                            brain_decision.reason,
+                        )
+                        continue
+                except Exception as brain_err:
+                    logger.debug("hunter strategy_brain gate skipped: %s", brain_err)
                 try:
                     from services.strategy_policy import effective_allowed_sides, load_policy
 
@@ -896,6 +927,83 @@ class OpportunityHunter:
                         "short",
                         float(snap5.swing_low if bd5 and snap5.swing_low > 0 else res5),
                     )
+        if setup is None and snap15 is not None and snap5 is not None:
+            # CENTRAL STRATEGY BRAIN fallback: when the legacy detector returns
+            # nothing, ask the brain whether a balanced trend/pullback/range
+            # setup is valid. This keeps trade flow healthy without stacking
+            # four or five independent strict vetoes.
+            try:
+                from services.strategy_brain import get_strategy_brain
+
+                brain = get_strategy_brain()
+                c5 = float(last5.get("close") or snap5.close)
+                o5 = float(last5.get("open") or c5)
+                sup5 = (
+                    max(snap5.ema20, vwap15)
+                    if min(snap5.ema20, vwap15) > 0
+                    else (snap5.ema20 or vwap15 or c5)
+                )
+                res5 = (
+                    min(snap5.ema20, vwap15)
+                    if min(snap5.ema20, vwap15) > 0
+                    else (snap5.ema20 or vwap15 or c5)
+                )
+                bull15 = (snap15.close > snap15.ema20 > 0) or (
+                    vwap15 > 0 and snap15.close > vwap15
+                )
+                bear15 = (snap15.ema20 > 0 and snap15.close < snap15.ema20) or (
+                    vwap15 > 0 and snap15.close < vwap15
+                )
+                rsi15 = float(snap15.rsi or 50.0)
+                side_candidates: list[str] = []
+                if bull15:
+                    side_candidates.append("long")
+                elif bear15:
+                    side_candidates.append("short")
+                if not side_candidates:
+                    if rsi15 <= 40.0:
+                        side_candidates.append("long")
+                    elif rsi15 >= 60.0:
+                        side_candidates.append("short")
+                    else:
+                        side_candidates.extend(["long", "short"])
+                regime_map = {
+                    "TREND_FOLLOW": "Breakout",
+                    "PULLBACK_BOUNCE": "Pullback",
+                    "RANGE_SCALP": "Range",
+                }
+                for side in side_candidates:
+                    trigger = sup5 if side == "long" else res5
+                    decision = brain.evaluate(
+                        {
+                            "symbol": ticker,
+                            "side": side,
+                            "entry_price": c5,
+                            "trigger_price": trigger,
+                            "setup_type": "mtf_regime_momentum_15m",
+                            "bias_15m": snap15.bias,
+                            "close_15m": float(snap15.close),
+                            "ema20_15m": float(snap15.ema20),
+                            "ema50_15m": float(snap15.ema50),
+                            "vwap_15m": float(vwap15),
+                            "rsi_15m": rsi15,
+                            "adx_15m": float(snap15.adx),
+                            "atr_15m": float(snap15.atr),
+                            "atr_pct_15m": float(snap15.atr_pct),
+                        }
+                    )
+                    if not decision.allowed:
+                        continue
+                    confirmed5 = (
+                        (side == "long" and (c5 >= o5 or snap5.bos == "bullish"))
+                        or (side == "short" and (c5 <= o5 or snap5.bos == "bearish"))
+                    )
+                    if confirmed5 or decision.mode == "RANGE_SCALP":
+                        setup = (regime_map.get(decision.mode, "Breakout"), side, trigger)
+                        break
+            except Exception as brain_err:
+                logger.debug("hunter strategy_brain fallback skipped: %s", brain_err)
+
         if setup is None and aggressive_flat:
             lower_bb5, upper_bb5, _mid_bb5 = self._bollinger(raw5)
             setup = self._detect_aggressive_5m_setup(

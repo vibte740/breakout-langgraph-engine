@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "authority": "SINGLE_SOURCE_OF_TRUTH",
+  "enabled": true,
+  "allowed_sides": ["LONG", "SHORT"],
+  "strategy_modes": {
+    "trend_follow": true,
+    "pullback_bounce": true,
+    "range_scalp": true
+  },
+  "trend": {
+    "min_adx_trend": 20.0,
+    "min_adx_pullback": 14.0,
+    "pullback_tolerance_pct": 0.35,
+    "range_adx_max": 18.0,
+    "min_ema_separation_pct": 0.1
+  },
+  "guardrails": {
+    "max_chase_atr": 0.45,
+    "rsi_long_overbought": 74.0,
+    "rsi_short_oversold": 26.0,
+    "strict_rsi_long": 70.0,
+    "strict_rsi_short": 30.0,
+    "range_long_rsi_max": 45.0,
+    "range_short_rsi_min": 55.0,
+    "range_extreme_long_rsi": 35.0,
+    "range_extreme_short_rsi": 65.0,
+    "post_sl_cooldown_minutes": 15,
+    "weak_session_sl_count": 2,
+    "weak_session_min_trades": 3,
+    "weak_session_sl_rate": 0.6,
+    "weak_size_multiplier": 0.5,
+    "require_stronger_setup_when_weak": true,
+    "counter_trend_filter": true
+  },
+  "sizing": {
+    "leverage": 5,
+    "margin_mode": "isolated",
+    "min_margin_usdt": 5.0,
+    "max_margin_usdt": 6.0,
+    "default_size_multiplier": 1.0
+  },
+  "sessions": {
+    "definitions": {
+      "ASIA": "00:00-08:00",
+      "LONDON": "07:00-16:00",
+      "NEW_YORK": "12:00-21:00",
+      "LATE_NY": "19:00-23:30"
+    },
+    "hard_blocked_hours_utc": [],
+    "weak_hours_utc": [],
+    "display_offsets": [0, 3]
+  },
+  "history": {
+    "lookback_hours": 168,
+    "max_trades": 500,
+    "refresh_seconds": 60
+  }
+}

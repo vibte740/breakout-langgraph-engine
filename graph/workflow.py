@@ -353,6 +353,7 @@ class BreakoutEngine:
         from services.live_position_guardian import get_live_position_guardian
         from services.opportunity_hunter import get_opportunity_hunter
         from services.self_improvement_loop import get_self_improvement_loop
+        from services.strategy_brain import get_strategy_brain
         from services.replenishment import (
             ACTIVE_BROKERS,
             ReplenishTracker,
@@ -381,6 +382,8 @@ class BreakoutEngine:
         universe_ts = 0.0
         prev_open = 0
         stop_event = asyncio.Event()
+        brain = get_strategy_brain()
+        last_brain_version: int | None = None
 
         logger.info(
             f"Starting per-coin perpetual monitoring (interval={interval}s, "
@@ -660,6 +663,23 @@ class BreakoutEngine:
                 cycles += 1
                 reset_cycle()
                 cycle_started = time.monotonic()
+                # CENTRAL STRATEGY BRAIN: force a hot-reload read every cycle.
+                # Routine tuning of data/brain_policy.json applies on the next
+                # tick without a restart or code edit.
+                try:
+                    brain_snapshot = brain.snapshot()
+                    brain_version = int(brain_snapshot.get("version") or 1)
+                    if last_brain_version != brain_version or cycles == 1 or cycles % 20 == 0:
+                        logger.info(
+                            "BRAIN_POLICY_ACTIVE | version=%s | path=%s | modes=%s | weak_sessions=%s",
+                            brain_version,
+                            brain_snapshot.get("policy_path"),
+                            brain_snapshot.get("strategy_modes"),
+                            (brain_snapshot.get("performance") or {}).get("weak_sessions"),
+                        )
+                        last_brain_version = brain_version
+                except Exception as brain_err:
+                    logger.warning(f"StrategyBrain cycle read failed: {brain_err}")
                 short_brokers: list[str] = []
                 market_service: Any = None
                 live_snapshot: dict[str, Any] = {}

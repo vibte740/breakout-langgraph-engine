@@ -41,5 +41,14 @@ def _isolate_strategy_policy(tmp_path, monkeypatch):
     path = tmp_path / "live_strategy_policy.json"
     path.write_text(json.dumps(DEFAULT_POLICY, indent=2), encoding="utf-8")
     monkeypatch.setenv("LIVE_STRATEGY_POLICY_PATH", str(path))
+
+    from services.strategy_brain import DEFAULT_BRAIN_POLICY, reset_brain_cache
+
+    brain_path = tmp_path / "brain_policy.json"
+    brain_path.write_text(json.dumps(DEFAULT_BRAIN_POLICY, indent=2), encoding="utf-8")
+    monkeypatch.setenv("BRAIN_POLICY_PATH", str(brain_path))
+    monkeypatch.setenv("BRAIN_TRADE_DB_PATH", str(tmp_path / "no-trade-history.db"))
+    reset_brain_cache()
     monkeypatch.setenv("QDRANT_RAG_ENABLED", "false")
     yield
+    reset_brain_cache()

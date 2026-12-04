@@ -45,6 +45,10 @@ from services.risk_guards import (
     entry_time_allowed,
     is_low_cap_memecoin,
 )
+from services.strategy_brain import (
+    build_context_from_market_data,
+    get_strategy_brain,
+)
 from services.webhook_service import WebhookService, get_webhook_service
 
 logger = logging.getLogger(__name__)
@@ -653,6 +657,7 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
             str(state.get("mode") or "").strip().upper() == "DEMO"
             and str(state.get("origin") or "").strip().lower() == "lg_demo_trainer"
         )
+
         try:
             from services.strategy_policy import effective_allowed_sides, load_policy
 
@@ -1181,6 +1186,11 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         if not signal or not signal.confirmed:
             trade_decisions[symbol] = None
             continue
+
+        # CENTRAL STRATEGY BRAIN decision is evaluated at the final pre-dispatch
+        # gate below, after the legacy policy/RAG/session rails have produced
+        # their telemetry. The brain still has final ALLOW/SKIP authority.
+        brain_decision = None
 
         # Single-source policy + Qdrant RAG gate: no LIVE entry path (scanner,
         # hunter, checkpoint replay) may bypass allowed_sides or a historical veto.
@@ -1774,6 +1784,51 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             )
             continue
 
+        # ---- CENTRAL STRATEGY BRAIN: final pre-dispatch authority --------
+        # Everything above is deterministic execution hygiene. The brain has
+        # the final word on whether this position is opened, using the live
+        # hot-reloaded policy (regime, side alignment, chase, per-symbol SL
+        # cooldown, session weighting). DEMO 1:1 practice remains permissive.
+        if not is_demo_trainer_exec:
+            try:
+                brain_decision = get_strategy_brain().evaluate(
+                    build_context_from_market_data(
+                        symbol,
+                        signal.direction,
+                        market_data,
+                        entry_price=float(getattr(signal, "entry_price", 0.0) or 0.0),
+                        trigger_price=float(getattr(signal, "breakout_price", 0.0) or 0.0),
+                        setup_type=str(getattr(signal, "setup_type", "") or ""),
+                        broker=exchange_name,
+                    )
+                )
+                if not brain_decision.allowed:
+                    gate_logger.bind(symbol=symbol, reason="strategy_brain_skip").info(
+                        "execution skip | {sym} reason={reason} mode={mode}",
+                        sym=symbol,
+                        reason=brain_decision.reason,
+                        mode=brain_decision.mode,
+                    )
+                    trade_decisions[symbol] = TradeDecision(
+                        symbol=symbol,
+                        direction=signal.direction,
+                        entry_price=signal.entry_price,
+                        stop_loss=signal.stop_loss,
+                        take_profit=signal.take_profit,
+                        risk_reward=signal.risk_reward,
+                        position_size_pct=0.0,
+                        quantity=0.0,
+                        signal=signal,
+                        ai_decision=ai_decision,
+                        status="rejected",
+                        error=f"STRATEGY_BRAIN_SKIP: {brain_decision.reason}",
+                        exchange=exchange_name,
+                        perp_ticker=symbol.replace("/USDT:USDT", "USDT").replace("/", ""),
+                    )
+                    continue
+            except Exception as brain_err:
+                logger.debug("StrategyBrain final gate skipped for %s: %s", symbol, brain_err)
+
         # Resolve 5m multi-tier TP levels & fee-buffered breakeven
         tiers = strategy_service.calculate_5m_sl_tp_tiers(
             entry_price=signal.entry_price,
@@ -1837,6 +1892,23 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Immediately dispatch PERPETUAL signal to WEBHOOK_URL (the receiver
         # enforces the cross-broker single-symbol lock before fan-out).
         payload = trade_decision.to_webhook_payload()
+        if brain_decision is not None:
+            payload["brain_mode"] = brain_decision.mode
+            payload["brain_size_multiplier"] = brain_decision.size_multiplier
+            payload["brain_require_stronger_setup"] = brain_decision.require_stronger_setup
+            payload["brain_decision_reason"] = brain_decision.reason
+            payload["brain_policy_version"] = brain_decision.policy_version
+            payload["brain_session"] = brain_decision.session
+            metadata_payload = payload.get("metadata")
+            if isinstance(metadata_payload, dict):
+                metadata_payload["brain"] = {
+                    "mode": brain_decision.mode,
+                    "size_multiplier": brain_decision.size_multiplier,
+                    "require_stronger_setup": brain_decision.require_stronger_setup,
+                    "reason": brain_decision.reason,
+                    "policy_version": brain_decision.policy_version,
+                    "session": brain_decision.session,
+                }
 
         # Atomic slot reservation: concurrent per-coin tasks must never push
         # the live position count above MAX_CONCURRENT_POSITIONS.
