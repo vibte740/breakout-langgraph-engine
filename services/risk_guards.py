@@ -283,8 +283,8 @@ def manual_close_allowed(
 # Fast, Purely In-Memory High-Fluctuation & Wick-Spike Entry Guard (< 2ms)
 # ---------------------------------------------------------------------------
 
-LIGHTWEIGHT_MAX_SPREAD_PCT = 0.0005  # 0.05%
-LIGHTWEIGHT_MIN_24H_VOLUME_USD = 20_000_000.0  # $20M
+LIGHTWEIGHT_MAX_SPREAD_PCT = 0.0010  # 0.10% (aligned with .env MAX_SPREAD_PCT=0.001)
+LIGHTWEIGHT_MIN_24H_VOLUME_USD = 15_000_000.0  # $15M
 
 
 def _extract_ohlc(raw: object) -> tuple[float, float, float, float] | None:
@@ -328,14 +328,14 @@ def check_lightweight_fluctuation(
     if spread_pct is not None:
         try:
             if float(spread_pct) > LIGHTWEIGHT_MAX_SPREAD_PCT:
-                return False, "wide_spread_above_0.05pct"
+                return False, "wide_spread_above_0.10pct"
         except (TypeError, ValueError):
             pass
     if volume_24h_usd is not None:
         try:
             vol = float(volume_24h_usd)
             if 0.0 < vol < LIGHTWEIGHT_MIN_24H_VOLUME_USD:
-                return False, "thin_24h_volume_below_20m"
+                return False, "thin_24h_volume_below_15m"
         except (TypeError, ValueError):
             pass
 
@@ -347,15 +347,15 @@ def check_lightweight_fluctuation(
         return True, "ok"
 
     atr_val = float(atr or 0.0)
-    # 2. Extreme fluctuation on last 1-2 closed candles (> 2.2*ATR or > 1.5% single-bar jump)
+    # 2. Extreme fluctuation on last 1-2 closed candles (> 3.2*ATR or > 2.5% single-bar jump)
     for o, h, l, _ in bars[-2:]:
         rng = h - l
-        if atr_val > 0.0 and rng > 2.2 * atr_val:
+        if atr_val > 0.0 and rng > 3.2 * atr_val:
             return False, "high_fluctuation_wick_chaos"
-        if (rng / o) > 0.015:
+        if (rng / o) > 0.025:
             return False, "high_fluctuation_wick_chaos"
 
-    # 3. Heavy wicks (wick > 0.55 * range on >= 60% of last 10 closed bars)
+    # 3. Heavy wicks (wick > 0.72 * range on >= 75% of last 10 closed bars)
     last10 = bars[-10:]
     valid_bars = 0
     heavy_wick_bars = 0
@@ -365,29 +365,29 @@ def check_lightweight_fluctuation(
             continue
         valid_bars += 1
         wick = max(0.0, h - max(o, c)) + max(0.0, min(o, c) - l)
-        if wick > 0.55 * rng:
+        if wick > 0.72 * rng:
             heavy_wick_bars += 1
-    if valid_bars >= 5 and (heavy_wick_bars / valid_bars) >= 0.60:
+    if valid_bars >= 6 and (heavy_wick_bars / valid_bars) >= 0.75:
         return False, "high_fluctuation_wick_chaos"
 
-    # 4. Opposite-side spike near Entry/SL on last 3 closed candles
+    # 4. Opposite-side spike breaching SL on last 3 closed candles
     side_norm = str(side or "").strip().upper()
     sl_val = float(stop_loss or 0.0)
-    if side_norm in {"SHORT", "SELL"}:
+    if side_norm in {"SHORT", "SELL"} and sl_val > 0.0:
         for o, h, l, c in bars[-3:]:
             rng = h - l
             if rng <= 1e-12:
                 continue
             upper_wick = max(0.0, h - max(o, c))
-            if upper_wick > 0.50 * rng and (sl_val <= 0.0 or h >= sl_val * 0.997):
+            if upper_wick > 0.65 * rng and h >= sl_val:
                 return False, "opposite_side_spike_near_sl"
-    elif side_norm in {"LONG", "BUY"}:
+    elif side_norm in {"LONG", "BUY"} and sl_val > 0.0:
         for o, h, l, c in bars[-3:]:
             rng = h - l
             if rng <= 1e-12:
                 continue
             lower_wick = max(0.0, min(o, c) - l)
-            if lower_wick > 0.50 * rng and (sl_val <= 0.0 or l <= sl_val * 1.003):
+            if lower_wick > 0.65 * rng and l <= sl_val:
                 return False, "opposite_side_spike_near_sl"
 
     return True, "ok"

@@ -59,14 +59,26 @@ def test_clean_trending_setups_pass_in_under_2ms():
     assert reason_s == "ok"
 
 
-def test_recent_candle_range_gt_2p2_atr_or_1p5_pct_jump_skipped():
+def test_recent_candle_range_gt_3p2_atr_or_2p5_pct_jump_skipped():
     bars = _clean_bars(12, start=100.0, step=0.25)
-    # Last bar range = 1.0 > 2.2 * 0.30 (0.66)
+    # Normal 2.0x ATR bar passes (no longer starved)
     last = bars[-1]
     bars[-1] = OHLCV(
         timestamp=last.timestamp,
         open=102.5,
-        high=103.5,
+        high=103.1,
+        low=102.5,
+        close=103.0,
+        volume=2000.0,
+    )
+    ok_norm, _ = check_lightweight_fluctuation(bars, atr=0.30, side="LONG")
+    assert ok_norm is True
+
+    # Extreme 3.5x ATR bar (> 3.2 * 0.30) is skipped
+    bars[-1] = OHLCV(
+        timestamp=last.timestamp,
+        open=102.5,
+        high=103.6,
         low=102.5,
         close=103.4,
         volume=2000.0,
@@ -75,14 +87,14 @@ def test_recent_candle_range_gt_2p2_atr_or_1p5_pct_jump_skipped():
     assert ok is False
     assert reason == "high_fluctuation_wick_chaos"
 
-    # Single-candle spike > 1.5% price jump even without ATR
+    # Single-candle spike > 2.5% price jump even without ATR
     bars2 = _clean_bars(12, start=100.0, step=0.25)
     bars2[-1] = OHLCV(
         timestamp=last.timestamp,
         open=100.0,
-        high=102.0,  # 2.0% > 1.5%
+        high=103.0,  # 3.0% > 2.5%
         low=100.0,
-        close=101.8,
+        close=102.5,
         volume=2000.0,
     )
     ok2, reason2 = check_lightweight_fluctuation(bars2, atr=0.0, side="LONG")
@@ -146,11 +158,13 @@ def test_opposite_side_spike_near_sl_skipped_for_short_and_long():
 
 def test_wide_spread_and_thin_volume_skipped():
     bull = _clean_bars(12)
-    assert check_lightweight_fluctuation(bull, spread_pct=0.0008) == (
+    # 0.08% spread is within 0.10% tolerance -> passes
+    assert check_lightweight_fluctuation(bull, spread_pct=0.0008) == (True, "ok")
+    assert check_lightweight_fluctuation(bull, spread_pct=0.0015) == (
         False,
-        "wide_spread_above_0.05pct",
+        "wide_spread_above_0.10pct",
     )
-    assert check_lightweight_fluctuation(bull, volume_24h_usd=12_000_000.0) == (
+    assert check_lightweight_fluctuation(bull, volume_24h_usd=10_000_000.0) == (
         False,
-        "thin_24h_volume_below_20m",
+        "thin_24h_volume_below_15m",
     )

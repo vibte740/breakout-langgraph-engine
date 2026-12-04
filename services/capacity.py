@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 GLOBAL_MAX_POSITIONS = 10
 MAX_TOTAL_MARGIN_PCT = 0.85
+MIN_OPEN_POSITIONS = 5
 TARGET_MIN_OPEN_POSITIONS = 6
 
 # (min_margin_usdt, target_margin_usdt) per broker, 5x isolated.
@@ -24,7 +25,7 @@ BROKER_MARGIN_PROFILE: dict[str, tuple[float, float]] = {
 MAX_POSITIONS_PER_BROKER: dict[str, int] = {
     "binance": 4,
     "bybit": 4,
-    "okx": 1,
+    "okx": 3,
 }
 
 
@@ -71,22 +72,44 @@ def _balance_available(balance: Any) -> float:
         return 0.0
 
 
+def broker_target_total_slots(
+    broker: str,
+    available_usdt: float,
+    open_count: int = 0,
+    *,
+    max_total_margin_pct: float = MAX_TOTAL_MARGIN_PCT,
+) -> int:
+    """Total concurrent slots a broker can hold = open_count + additional slots from free USDT.
+
+    ``available_usdt`` already excludes margin locked by open positions, so adding
+    ``open_count`` avoids double-subtracting active positions while still respecting
+    ``MAX_POSITIONS_PER_BROKER`` and ``GLOBAL_MAX_POSITIONS``.
+    """
+    key = str(broker or "").strip().lower()
+    opened = max(0, int(open_count or 0))
+    additional = broker_max_slots(
+        key, available_usdt, max_total_margin_pct=max_total_margin_pct
+    )
+    ceiling = min(MAX_POSITIONS_PER_BROKER.get(key, 4), GLOBAL_MAX_POSITIONS)
+    return min(ceiling, opened + additional)
+
+
 def dynamic_capacity(
     balances: Mapping[str, Any] | None,
     open_counts: Mapping[str, int] | None = None,
     *,
     max_total_margin_pct: float = MAX_TOTAL_MARGIN_PCT,
 ) -> dict[str, dict[str, Any]]:
-    """Return per-broker max/open/free slots derived from live free USDT."""
+    """Return per-broker max/open/free slots derived from live free USDT without double-subtracting."""
     balances = balances or {}
     open_counts = open_counts or {}
     out: dict[str, dict[str, Any]] = {}
     for broker in BROKER_MARGIN_PROFILE:
         available = _balance_available(balances.get(broker))
-        maximum = broker_max_slots(
-            broker, available, max_total_margin_pct=max_total_margin_pct
-        )
         opened = max(0, int(open_counts.get(broker) or 0))
+        maximum = broker_target_total_slots(
+            broker, available, open_count=opened, max_total_margin_pct=max_total_margin_pct
+        )
         out[broker] = {
             "available_usdt": round(available, 4),
             "max_slots": maximum,
@@ -108,8 +131,10 @@ __all__ = [
     "GLOBAL_MAX_POSITIONS",
     "MAX_POSITIONS_PER_BROKER",
     "MAX_TOTAL_MARGIN_PCT",
+    "MIN_OPEN_POSITIONS",
     "TARGET_MIN_OPEN_POSITIONS",
     "broker_max_slots",
+    "broker_target_total_slots",
     "dynamic_capacity",
     "total_max_slots",
 ]
