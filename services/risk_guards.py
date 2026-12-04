@@ -19,6 +19,8 @@ from typing import Iterable
 HARD_MAX_LEVERAGE = 5
 
 DEFAULT_BLOCKED_SYMBOLS = {
+    "SUIUSDT",
+    "ADAUSDT",
     "LIGHTUSDT",
     "BARDUSDT",
     "HANAUSDT",
@@ -723,6 +725,20 @@ def evaluate_symbol_prefilter(
     now_utc3 = current.astimezone(UTC3_TZ)
     hour_utc3 = now_utc3.hour
 
+    # 0. Permanent zero-bypass hard blacklist (e.g. SUI, ADA) across all brokers & modes.
+    from config.blacklist import BLOCKED_BLACKLIST, is_hard_blacklisted
+
+    is_hb, hb_base = is_hard_blacklisted(symbol)
+    if is_hb:
+        return {
+            "approved": False,
+            "normalized_symbol": hb_base or base,
+            "reason": BLOCKED_BLACKLIST,
+            "hour_utc3": hour_utc3,
+            "remaining_minutes": 0,
+            "window": "PERMANENT_HARD_BLACKLIST",
+        }
+
     if not base:
         return {
             "approved": True,
@@ -786,4 +802,146 @@ def evaluate_symbol_prefilter(
         "hour_utc3": hour_utc3,
         "remaining_minutes": 0,
         "window": "",
+    }
+
+
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_ENTRIES: dict[tuple[str, str], float] = {}
+
+
+def acquire_entry_inflight_lock(
+    broker: str | None,
+    symbol: str | None,
+    *,
+    ttl_seconds: float = 45.0,
+    now_ts: float | None = None,
+) -> bool:
+    """Acquire a short-lived in-flight entry lock for ``(broker, normalized_base)``.
+
+    Returns ``False`` if an entry for the same ``(broker, symbol)`` is already in flight.
+    """
+    b = str(broker or "all").strip().lower() or "all"
+    base = normalize_base_asset(symbol)
+    if not base:
+        return True
+    now = float(now_ts) if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    key = (b, base)
+    with _INFLIGHT_LOCK:
+        exp = _INFLIGHT_ENTRIES.get(key, 0.0)
+        if exp > now:
+            return False
+        _INFLIGHT_ENTRIES[key] = now + max(1.0, float(ttl_seconds))
+        return True
+
+
+def release_entry_inflight_lock(broker: str | None, symbol: str | None) -> None:
+    b = str(broker or "all").strip().lower() or "all"
+    base = normalize_base_asset(symbol)
+    if not base:
+        return
+    with _INFLIGHT_LOCK:
+        _INFLIGHT_ENTRIES.pop((b, base), None)
+
+
+def clear_entry_inflight_locks() -> None:
+    with _INFLIGHT_LOCK:
+        _INFLIGHT_ENTRIES.clear()
+
+
+def evaluate_unified_entry_gate(
+    symbol: str | None,
+    *,
+    side: str | None = None,
+    broker: str | None = None,
+    strategy_id: str | None = None,
+    source: str = "SCANNER",
+    open_positions: Iterable[dict[str, object]] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, object]:
+    """Single unified pre-entry gate for SCANNER, LANGGRAPH, and WEBHOOK sources.
+
+    Enforces in strict order:
+      1. Permanent zero-bypass hard blacklist (``BLOCKED_BLACKLIST``).
+      2. Single open position per ``(broker, normalized_symbol)`` + in-flight check
+         (``SKIP: duplicate_open_position``).
+      3. Active Strategy Brain status & directional ``allowed_sides``
+         (``long_entries_disabled_downtrend`` / ``strategy_stopped``).
+      4. UTC+3 hourly symbol/side guardrail (``SYMBOL_HOUR_BLOCKLISTED``).
+    """
+    base = normalize_base_asset(symbol)
+    side_norm = _normalize_side(side)
+    broker_norm = str(broker or "").strip().lower()
+
+    # 1 + 4 (hard blacklist runs first inside evaluate_symbol_prefilter)
+    pf = evaluate_symbol_prefilter(symbol, side=side_norm or None, now_utc=now_utc)
+    if not pf["approved"] and pf["reason"] == "BLOCKED_BLACKLIST":
+        return {**pf, "source": source}
+
+    # 2. Single open position per (broker, normalized_symbol) + in-flight check
+    if base and open_positions is not None:
+        for pos in open_positions:
+            if not isinstance(pos, dict):
+                continue
+            p_base = normalize_base_asset(
+                str(pos.get("symbol") or pos.get("perp_ticker") or pos.get("perp_ccxt") or "")
+            )
+            p_broker = str(pos.get("broker") or pos.get("exchange") or "").strip().lower()
+            if p_base == base and (not broker_norm or not p_broker or p_broker == broker_norm):
+                return {
+                    "approved": False,
+                    "normalized_symbol": base,
+                    "reason": "SKIP: duplicate_open_position",
+                    "source": source,
+                }
+    if base and broker_norm:
+        now_ts = (now_utc or datetime.now(timezone.utc)).timestamp()
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT_ENTRIES.get((broker_norm, base), 0.0) > now_ts:
+                return {
+                    "approved": False,
+                    "normalized_symbol": base,
+                    "reason": "SKIP: duplicate_open_position",
+                    "source": source,
+                }
+
+    # 3. Active Strategy Brain & directional allowed_sides guard
+    try:
+        from services.strategy_brain_db import get_strategy_brain_db
+
+        ok_brain, reason_brain = get_strategy_brain_db().is_strategy_allowed_for_entry(
+            strategy_id, side=side_norm or None
+        )
+        if not ok_brain:
+            return {
+                "approved": False,
+                "normalized_symbol": base,
+                "reason": reason_brain,
+                "source": source,
+            }
+    except Exception:
+        pass
+
+    try:
+        from services.strategy_policy import effective_allowed_sides
+
+        if side_norm and side_norm not in set(effective_allowed_sides()):
+            reason = "long_entries_disabled_downtrend" if side_norm == "LONG" else "policy_side_blocked"
+            return {
+                "approved": False,
+                "normalized_symbol": base,
+                "reason": reason,
+                "source": source,
+            }
+    except Exception:
+        pass
+
+    # 4. Hourly symbol/side guard result
+    if not pf["approved"]:
+        return {**pf, "source": source}
+
+    return {
+        "approved": True,
+        "normalized_symbol": base,
+        "reason": "OK",
+        "source": source,
     }

@@ -163,18 +163,19 @@ class WebhookService:
             if not pf_res["approved"]:
                 return {"success": False, "error": str(pf_res["reason"])}
 
-            # Enforce SQLite Strategy Brain stopped-strategy guard on NEW entries only.
+            # Enforce SQLite Strategy Brain stopped-strategy & allowed_sides guard on NEW entries only.
+            side_req_raw = str(payload.get("side") or payload.get("direction") or "").strip().upper()
+            side_req = "LONG" if side_req_raw in {"LONG", "BUY"} else "SHORT" if side_req_raw in {"SHORT", "SELL"} else ""
             try:
                 from services.strategy_brain_db import get_strategy_brain_db
 
                 brain = get_strategy_brain_db()
                 req_sid = str(payload.get("strategy_id") or "").strip()
-                if req_sid:
-                    allowed, reason = brain.is_strategy_allowed_for_entry(req_sid)
-                    if not allowed:
-                        logger.warning("BRAIN_ENTRY_BLOCKED | strategy_id={} | reason={}", req_sid, reason)
-                        return {"success": False, "error": reason}
-                else:
+                allowed, reason = brain.is_strategy_allowed_for_entry(req_sid or None, side=side_req or None)
+                if not allowed:
+                    logger.warning("BRAIN_ENTRY_BLOCKED | strategy_id={} | side={} | reason={}", req_sid or "ACTIVE", side_req, reason)
+                    return {"success": False, "error": reason}
+                if not req_sid:
                     active_id = str(brain.get_brain_snapshot().get("active_strategy_id") or "").strip()
                     if active_id:
                         payload["strategy_id"] = active_id
@@ -203,7 +204,8 @@ class WebhookService:
             from services.strategy_policy import effective_allowed_sides
 
             if side_policy and side_policy not in set(effective_allowed_sides()):
-                return {"success": False, "error": "policy_side_blocked"}
+                err_code = "long_entries_disabled_downtrend" if side_policy == "LONG" else "policy_side_blocked"
+                return {"success": False, "error": err_code}
             if side_policy and str(os.getenv("QDRANT_RAG_ENABLED", "true")).strip().lower() not in {"0","false","no","off"}:
                 try:
                     from services.qdrant_rag_memory import get_qdrant_rag_memory

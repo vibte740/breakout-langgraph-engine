@@ -75,6 +75,7 @@ ACTION_EXIT = "EXIT_ON_BOUNCE"
 ACTION_REGIME_FLIP_EXIT = "REGIME_FLIP_HARD_EXIT"
 ACTION_PROFIT_TAKE_NO_TP = "PROFIT_TAKE_NO_TP_FALLBACK"
 ACTION_TIMED_POSITIVE_EXIT = "TIMED_POSITIVE_PNL_EXIT"
+ACTION_MAX_DRAWDOWN_EXIT = "MAX_DRAWDOWN_HARD_EXIT"
 ACTION_HOLD = "HOLD_SL"
 ACTION_NONE = "NO_ACTION"
 
@@ -97,6 +98,7 @@ GUARDIAN_ACTIONS = (
     ACTION_REGIME_FLIP_EXIT,
     ACTION_PROFIT_TAKE_NO_TP,
     ACTION_TIMED_POSITIVE_EXIT,
+    ACTION_MAX_DRAWDOWN_EXIT,
 )
 
 # Router wording aliases accepted from operators / older state.
@@ -117,6 +119,7 @@ ACTION_ALIASES: dict[str, str] = {
     "REGIME_FLIP_HARD_EXIT": ACTION_REGIME_FLIP_EXIT,
     "PROFIT_TAKE_NO_TP_FALLBACK": ACTION_PROFIT_TAKE_NO_TP,
     "TIMED_POSITIVE_PNL_EXIT": ACTION_TIMED_POSITIVE_EXIT,
+    "MAX_DRAWDOWN_HARD_EXIT": ACTION_MAX_DRAWDOWN_EXIT,
     "CLOSE": ACTION_EXIT,
     "HOLD": ACTION_HOLD,
     "HOLD_SL": ACTION_HOLD,
@@ -143,6 +146,7 @@ RECEIVER_ACTION: dict[str, str] = {
     ACTION_RATCHET_PROFIT: "TIGHTEN_SL",
     ACTION_EXIT: "EXIT_ON_BOUNCE",
     ACTION_TIMED_POSITIVE_EXIT: "EXIT_ON_BOUNCE",
+    ACTION_MAX_DRAWDOWN_EXIT: "EXIT_ON_BOUNCE",
 }
 
 INITIAL_SL_ROI_FRACTION = 0.088
@@ -460,7 +464,7 @@ def clamp_target_sl_roi(value: Any) -> float:
 
 def _signed_percent(action: str, target_fraction: float | None) -> float | None:
     """Translate a canonical action + magnitude into a signed ROI percentage."""
-    if action in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT, ACTION_HOLD, ACTION_NONE}:
+    if action in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT, ACTION_MAX_DRAWDOWN_EXIT, ACTION_HOLD, ACTION_NONE}:
         return None
     if target_fraction is None:
         return None
@@ -529,6 +533,8 @@ def _badge_for(action: str, state: GuardianState) -> str:
         return f"💰 Profit Take Fallback | No TP attached at {roi:+.2f}% ROI"
     if action == ACTION_TIMED_POSITIVE_EXIT:
         return f"⏱️ Timed Positive-PnL Exit | Locking profit at {roi:+.2f}% ROI"
+    if action == ACTION_MAX_DRAWDOWN_EXIT:
+        return f"🚨 Max Drawdown Hard Exit | Cutting runaway loss at {roi:+.2f}% ROI"
     if action == ACTION_FLIP_POSITION:
         return "🔄 Regime Flip Reversal | Atomic position flip"
     if action == ACTION_EXIT:
@@ -1330,6 +1336,24 @@ def create_guardian_graph(
                 "badge": _badge_for(action, {**state, "target_sl_roi": INITIAL_SL_ROI_FRACTION}),
             }
 
+        # 1a. Hard Max-Drawdown Emergency Exit: never let a 5x position bleed to -30%+ ROI.
+        _max_dd_roi = abs(float(os.getenv("GUARDIAN_MAX_DRAWDOWN_EXIT_ROI", "15.0") or 15.0))
+        if roi <= -_max_dd_roi:
+            return {
+                "zone": "MAX_DRAWDOWN_HARD_EXIT",
+                "route": "execute",
+                "needs_ai": False,
+                "action": ACTION_MAX_DRAWDOWN_EXIT,
+                "target_sl_roi": None,
+                "confidence": 1.0,
+                "reasoning": (
+                    f"MAX_DRAWDOWN_HARD_EXIT | ROI {roi:+.2f}% <= -{_max_dd_roi:.1f}% hard floor; "
+                    "closing immediately (reduce_only=True)"
+                ),
+                "regime_flip_confirmed": flip,
+                "badge": _badge_for(ACTION_MAX_DRAWDOWN_EXIT, state),
+            }
+
         # 1b. Strategy Brain Timed Positive-PnL Exit Guard (dual AND: elapsed >= threshold AND pnl > 0)
         try:
             from services.strategy_brain_db import (
@@ -1761,7 +1785,7 @@ Respond with EXACT JSON only:
 
         new_sl_price: float | None = None
         computed_sl_price: float | None = None
-        if action not in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT} and signed_pct is not None:
+        if action not in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT, ACTION_MAX_DRAWDOWN_EXIT} and signed_pct is not None:
             computed_sl_price = safe_sl_price(
                 entry_price=pos.entry_price,
                 side=pos.side,

@@ -104,6 +104,8 @@ def default_strategy_b_config() -> dict[str, Any]:
     cfg.update(
         {
             "strategy_id": STRATEGY_B_ID,
+            "allowed_sides": ["SHORT"],
+            "long_entries_block_reason": "long_entries_disabled_downtrend",
             "timed_positive_exit_enabled": True,
             "timed_positive_max_minutes": 45.0,
             "timed_positive_max_bars": 3,
@@ -640,21 +642,37 @@ class StrategyBrainDB:
     def get_sub_agent_references(self) -> dict[str, dict[str, Any]]:
         return dict(self.get_brain_snapshot().get("sub_agent_references") or {})
 
-    def is_strategy_allowed_for_entry(self, strategy_id: str | None) -> tuple[bool, str]:
-        """Return ``(allowed, reason)`` for opening a NEW entry under ``strategy_id``."""
+    def is_strategy_allowed_for_entry(
+        self,
+        strategy_id: str | None,
+        *,
+        side: str | None = None,
+    ) -> tuple[bool, str]:
+        """Return ``(allowed, reason)`` for opening a NEW entry under ``strategy_id`` and ``side``."""
         snap = self.get_brain_snapshot()
         active_id = str(snap.get("active_strategy_id") or "").strip()
         strategies = snap.get("strategies") or {}
         req_id = str(strategy_id or "").strip() or active_id
-        if not req_id:
-            return True, "OK"
-        row = strategies.get(req_id)
-        if row is not None:
-            status = str(row.get("status") or "").upper()
-            if status == "STOPPED":
-                return False, f"strategy_stopped:{req_id}"
-            if active_id and req_id != active_id:
-                return False, f"strategy_not_active:{req_id}:active={active_id}"
+        if req_id:
+            row = strategies.get(req_id)
+            if row is not None:
+                status = str(row.get("status") or "").upper()
+                if status == "STOPPED":
+                    return False, f"strategy_stopped:{req_id}"
+                if active_id and req_id != active_id:
+                    return False, f"strategy_not_active:{req_id}:active={active_id}"
+
+        s_raw = str(side or "").strip().upper()
+        s_norm = "LONG" if s_raw in {"LONG", "BUY"} else "SHORT" if s_raw in {"SHORT", "SELL"} else ""
+        if s_norm:
+            active_row = snap.get("active_strategy") or {}
+            cfg = active_row.get("config") if isinstance(active_row, dict) else {}
+            if isinstance(cfg, dict) and isinstance(cfg.get("allowed_sides"), list) and cfg["allowed_sides"]:
+                allowed_set = {str(x).strip().upper() for x in cfg["allowed_sides"]}
+                if s_norm not in allowed_set:
+                    if s_norm == "LONG":
+                        return False, str(cfg.get("long_entries_block_reason") or "long_entries_disabled_downtrend")
+                    return False, f"side_disabled:{s_norm}"
         return True, "OK"
 
     def record_trade_result(
