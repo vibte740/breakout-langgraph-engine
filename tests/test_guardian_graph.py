@@ -326,12 +326,12 @@ def test_guardian_telegram_message_has_every_required_field():
         assert expected in text
 
 
-def test_clamp_target_sl_roi_strictly_enforces_12_pct_cap():
+def test_clamp_target_sl_roi_strictly_enforces_policy_cap():
     assert MAX_DYNAMIC_SL_ROI == 0.12
-    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.12)
-    assert clamp_target_sl_roi(0.12) == pytest.approx(0.12)
-    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.12)
-    assert clamp_target_sl_roi(-0.12) == pytest.approx(-0.12)
+    assert clamp_target_sl_roi(-0.15) == pytest.approx(-0.088)
+    assert clamp_target_sl_roi(0.088) == pytest.approx(0.088)
+    assert clamp_target_sl_roi(-15.0) == pytest.approx(-0.088)
+    assert clamp_target_sl_roi(-0.088) == pytest.approx(-0.088)
 
 
 def test_regime_flip_in_drawdown_never_market_closes_never_widens():
@@ -504,7 +504,7 @@ def test_plus_5_roi_moves_exchange_sl_to_fee_covered_breakeven_not_close():
     assert all(action["action"] != "CLOSE" for action in gateway.actions)
 
 
-def test_automated_close_actions_have_no_receiver_verb():
-    assert ACTION_EXIT not in RECEIVER_ACTION
+def test_guardian_exit_has_targeted_receiver_verb_but_blanket_closes_do_not():
+    assert RECEIVER_ACTION[ACTION_EXIT] == "EXIT_ON_BOUNCE"
     assert ACTION_REGIME_FLIP_EXIT not in RECEIVER_ACTION
     assert ACTION_PROFIT_TAKE_NO_TP not in RECEIVER_ACTION

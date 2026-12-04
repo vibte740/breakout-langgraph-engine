@@ -161,9 +161,12 @@ def write_live_status(
         policy = {}
     allowed_sides = [str(x).upper() for x in (policy.get("allowed_sides") or ["LONG", "SHORT"])]
     strategy_mode = str(policy.get("strategy_mode") or "TREND_PULLBACK_15M")
-    sl_min = float(policy.get("sl_roi_min", 0.08) or 0.08) * 100.0
-    sl_max = float(policy.get("sl_roi_max", 0.08) or 0.12) * 100.0
-    tp1_roi = float(policy.get("tp1_roi", 0.12) or 0.12) * 100.0
+    sl_min = float(policy.get("sl_roi_min", 0.088) or 0.088) * 100.0
+    sl_max = float(policy.get("sl_roi_max", 0.088) or 0.088) * 100.0
+    tp1_roi = float(policy.get("tp1_roi", 0.08) or 0.08) * 100.0
+    tp2_roi = float(policy.get("tp2_roi", 0.12) or 0.12) * 100.0
+    tp1_close = float(policy.get("tp1_close_pct", 0.60) or 0.60) * 100.0
+    tp2_close = float(policy.get("tp2_close_pct", 0.40) or 0.40) * 100.0
     max_margin = float(policy.get("max_margin_usdt", 6.0) or 6.0)
     cooldown_min = int(float(policy.get("post_close_symbol_cooldown_minutes", 30) or 30))
     lines.append("STRATEGY")
@@ -175,9 +178,11 @@ def write_live_status(
         f"(Hard SL Cap: {sl_max:.1f}% ROI MAX)"
     )
     lines.append(
-        f"  TP1             : {tp1_roi:.1f}% ROI (single 100% TP1, TP2 disabled)"
+        f"  TP1             : {tp1_roi:.1f}% ROI ({tp1_close:.0f}% close)"
     )
-    lines.append("  TP2             : disabled (single 100% TP1 only)")
+    lines.append(
+        f"  TP2             : {tp2_roi:.1f}% ROI ({tp2_close:.0f}% runner)"
+    )
     lines.append(
         f"  Margin          : max {max_margin:.2f} USDT per position; "
         f"{cooldown_min}m post-close symbol cooldown"

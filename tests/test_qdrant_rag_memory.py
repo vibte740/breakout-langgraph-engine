@@ -228,6 +228,6 @@ def test_self_improvement_loop_writes_lessons_to_qdrant(tmp_path, monkeypatch):
             await runner.close()
 
     result = asyncio.run(_run())
-    assert result["proposed_policy"]["single_tp_only"] is True
+    assert result["proposed_policy"]["single_tp_only"] is False
     counts = asyncio.run(asyncio.to_thread(rag.count_points))
     assert counts[LESSONS_COLLECTION] >= 1

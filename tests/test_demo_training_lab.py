@@ -453,9 +453,9 @@ async def test_demo_close_ingests_qdrant_weighted_rag_and_gates_live_graduation(
     assert updated["strategy_mode"] == "ACTIVE_LIVE_AND_DEMO"
     assert "LONG" in updated["allowed_sides"]
     assert updated["max_margin_usdt"] <= 6.0
-    assert updated["single_tp_only"] is True
-    assert updated["tp1_roi"] == pytest.approx(0.12)
-    assert updated["tp2_roi"] == pytest.approx(0.0)
+    assert updated["single_tp_only"] is False
+    assert updated["tp1_roi"] == pytest.approx(0.08)
+    assert updated["tp2_roi"] == pytest.approx(0.12)
     assert updated["post_close_symbol_cooldown_minutes"] >= 15
 
 

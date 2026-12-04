@@ -120,9 +120,9 @@ def test_live_margin_and_window_defaults():
     assert s.min_position_notional_usd == 25.0
     assert s.max_total_margin_pct == 0.85
     assert s.entry_window_seconds == 90.0
-    assert s.sl_roi_pct == 0.08
-    assert s.tp1_roi_pct == 0.12
-    assert s.tp2_roi_pct == 0.0
+    assert s.sl_roi_pct == 0.088
+    assert s.tp1_roi_pct == 0.08
+    assert s.tp2_roi_pct == 0.12
 
 
 def test_symbol_hitting_sl_is_locked_for_12_hours(tmp_path):

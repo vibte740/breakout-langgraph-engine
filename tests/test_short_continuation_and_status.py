@@ -147,9 +147,9 @@ def test_live_status_file_contains_strategy_positions_and_reasons(tmp_path, monk
     )
 
     text = status_path.read_text(encoding="utf-8")
-    assert "SL              : ATR-calibrated 8.0%-12.0% ROI" in text
-    assert "TP1             : 12.0% ROI" in text
-    assert "TP2             : disabled" in text
+    assert "SL              : ATR-calibrated 8.8%-8.8% ROI" in text
+    assert "TP1             : 8.0% ROI (60% close)" in text
+    assert "TP2             : 12.0% ROI (40% runner)" in text
     assert "max 6.00 USDT" in text
     assert "15m post-close symbol cooldown" in text
     assert "ETHUSDT SHORT" in text

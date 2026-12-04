@@ -4,9 +4,9 @@ Formula (ROI is measured on margin, 5x isolated default):
     price_move_pct = roi_pct / leverage
 
 Current live profile (5x isolated):
-    SL  = 6.5% ROI -> 1.30% price move (hard cap 7.5% ROI)
-    TP1 = 9% ROI -> 1.80% price move (close 50%)
-    TP2 = disabled for LangGraph (single 100% TP1 only)
+    SL  = 8.8% ROI -> 1.76% price move
+    TP1 = 8.0% ROI -> 1.60% price move (close 60%)
+    TP2 = 12.0% ROI -> 2.40% price move (runner, close 40%)
 
 LONG:
     sl  = entry * (1 - 0.065 / L)
@@ -24,11 +24,10 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 import math
 
-SL_ROI_PCT = 0.08
-MAX_SL_ROI = 0.10
-MAX_SL_ROI = 0.075
-TP1_ROI_PCT = 0.10
-TP2_ROI_PCT = 0.0
+SL_ROI_PCT = 0.088
+MAX_SL_ROI = 0.12
+TP1_ROI_PCT = 0.08
+TP2_ROI_PCT = 0.12
 
 
 @dataclass(frozen=True)

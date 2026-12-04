@@ -1311,7 +1311,6 @@ class LivePositionGuardian:
                     ai_allowed = (
                         not demo_llm_bypass
                         and pos.mode == "live"
-                        and pos.roi_pct <= DANGER_AI_ROI
                         and (now - state.ai_last_ts) >= AI_COOLDOWN_SECONDS
                     )
                     thread_key = (
@@ -1382,7 +1381,7 @@ class LivePositionGuardian:
                     if ai_allowed:
                         zone = str(result.get("zone") or "")
                         if result.get("ai_used") or zone.startswith(
-                            ("DANGER", "ANTI_HUNT", "REGIME_FLIP_REVERSAL")
+                            ("DANGER", "ANTI_HUNT", "REGIME_FLIP_REVERSAL", "PUMP_DUMP")
                         ):
                             state.ai_last_ts = now
                         if result.get("ai_used"):

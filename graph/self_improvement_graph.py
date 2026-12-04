@@ -373,23 +373,23 @@ def fallback_policy_mutation(
         summary.append("blocked only extreme >2.5% 1h pump SHORTs")
     if "INVERTED_RISK_REWARD" in failures:
         policy["sl_atr_multiplier"] = 1.8
-        policy["sl_roi_min"] = 0.08
-        policy["sl_roi_max"] = 0.12
-        policy["single_tp_only"] = True
-        policy["tp1_roi"] = 0.12
-        policy["tp2_roi"] = 0.0
-        policy["tp1_close_pct"] = 1.0
-        policy["tp2_close_pct"] = 0.0
+        policy["sl_roi_min"] = 0.088
+        policy["sl_roi_max"] = 0.088
+        policy["single_tp_only"] = False
+        policy["tp1_roi"] = 0.08
+        policy["tp2_roi"] = 0.12
+        policy["tp1_close_pct"] = 0.60
+        policy["tp2_close_pct"] = 0.40
         summary.append("ATR-sized SL 8-12% ROI and single 100% TP1 at 12% ROI")
     if "REVENGE_REENTRY_BLEED" in failures:
         policy["post_close_symbol_cooldown_minutes"] = 15
         summary.append("enforced 15m post-close symbol cooldown")
     if "TP2_RUNNER_GIVEBACK" in failures:
-        policy["single_tp_only"] = True
-        policy["tp1_roi"] = 0.12
-        policy["tp2_roi"] = 0.0
-        policy["tp1_close_pct"] = 1.0
-        policy["tp2_close_pct"] = 0.0
+        policy["single_tp_only"] = False
+        policy["tp1_roi"] = 0.08
+        policy["tp2_roi"] = 0.12
+        policy["tp1_close_pct"] = 0.60
+        policy["tp2_close_pct"] = 0.40
         summary.append("kept single 100% TP1 at 12% ROI, zero TP2")
     # CAPITAL_PROTECTION_STANDBY is intentionally disabled: it froze LIVE
     # execution for hours. Losses are handled by the 15-minute symbol cooldown
@@ -399,11 +399,13 @@ def fallback_policy_mutation(
     policy.update(
         {
             "policy_updated": True,
-            "single_tp_only": True,
-            "tp1_roi": 0.12,
-            "tp2_roi": 0.0,
-            "tp1_close_pct": 1.0,
-            "tp2_close_pct": 0.0,
+            "single_tp_only": False,
+            "tp1_roi": 0.08,
+            "tp2_roi": 0.12,
+            "tp1_close_pct": 0.60,
+            "tp2_close_pct": 0.40,
+            "sl_roi_min": 0.088,
+            "sl_roi_max": 0.088,
             "max_margin_usdt": min(6.0, max(5.0, _f(policy.get("max_margin_usdt"), 6.0))),
             "post_close_symbol_cooldown_minutes": 15,
             "diagnosis_summary": "; ".join(summary) or "No new failure pattern; baseline maintained.",
@@ -701,7 +703,7 @@ DETECTED FAILURES: {failures}
 ZERO-TOLERANCE RULES:
 - Block ONLY extreme counter-trend chasing: reject SHORT when change_1h_pct > +2.5% with 15m close above EMA20; reject LONG when change_1h_pct < -2.5% with 15m close below EMA20.
 - Entry structure: 15m alignment (EMA20 OR VWAP) + 5m breakout OR 5m pullback bounce, 15m RSI between 30 and 70. Do NOT require stacked 1d/1h Supertrend + 15m BOS.
-- single_tp_only MUST be true: single 100% TP1 at 12.0% ROI, zero TP2.
+- Preferred bracket: SL 8.8% ROI, TP1 8.0% ROI (close 60%), TP2 12.0% ROI runner (close 40%).
 - SL must be ATR-sized 8-12% ROI at 5x isolated.
 - Enforce a 15-minute post-close symbol cooldown (900s).
 - max_margin_usdt between 5.0 and 6.0 at 5x isolated.
@@ -709,7 +711,7 @@ ZERO-TOLERANCE RULES:
 - ACTIVE_LIVE_AND_DEMO means LIVE executes simultaneously with DEMO. NEVER use CAPITAL_PROTECTION_STANDBY or a DEMO-graduation wait.
 
 Return EXACT JSON only:
-{{"policy_updated":true,"strategy_mode":"ACTIVE_LIVE_AND_DEMO","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.5,"require_htf_ema_vwap_alignment":false,"sl_atr_multiplier":1.8,"sl_roi_min":0.08,"sl_roi_max":0.12,"single_tp_only":true,"tp1_roi":0.12,"tp2_roi":0.0,"tp1_close_pct":1.0,"tp2_close_pct":0.0,"post_close_symbol_cooldown_minutes":15,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
+{{"policy_updated":true,"strategy_mode":"ACTIVE_LIVE_AND_DEMO","allowed_sides":["LONG","SHORT"],"block_short_if_1h_pump_above_pct":2.5,"require_htf_ema_vwap_alignment":false,"sl_atr_multiplier":1.8,"sl_roi_min":0.088,"sl_roi_max":0.088,"single_tp_only":false,"tp1_roi":0.08,"tp2_roi":0.12,"tp1_close_pct":0.60,"tp2_close_pct":0.40,"post_close_symbol_cooldown_minutes":15,"max_margin_usdt":6.0,"diagnosis_summary":"...","expected_impact":"..."}}"""
         _mark_llm_diagnosis()
         try:
             resp = await asyncio.wait_for(llm.ainvoke(prompt), timeout=DEEPSEEK_TIMEOUT_SECONDS)
@@ -720,11 +722,11 @@ Return EXACT JSON only:
             proposal = {**fallback, **parsed}
             # Active execution profile is authoritative: never let the LLM
             # drift back to split TPs, 30m cooldowns, or stacked 1d/1h gates.
-            proposal["single_tp_only"] = True
-            proposal["tp1_roi"] = 0.12
-            proposal["tp2_roi"] = 0.0
-            proposal["tp1_close_pct"] = 1.0
-            proposal["tp2_close_pct"] = 0.0
+            proposal["single_tp_only"] = False
+            proposal["tp1_roi"] = 0.08
+            proposal["tp2_roi"] = 0.12
+            proposal["tp1_close_pct"] = 0.60
+            proposal["tp2_close_pct"] = 0.40
             proposal["strategy_mode"] = "ACTIVE_LIVE_AND_DEMO"
             proposal["allowed_sides"] = ["LONG", "SHORT"]
             proposal["policy_updated"] = True

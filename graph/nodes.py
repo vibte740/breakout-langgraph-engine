@@ -1785,15 +1785,28 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Signal already carries 5m-calibrated TP1; keep it when set so callers
         # (and tests) get the level that was validated at detection time.
         tp1_px = signal.take_profit_1 or signal.take_profit or tiers.tp1
-        # Single 100% TP1 at 12% ROI; TP2 is disabled (zero allocation).
-        tp2_px = 0.0
-        tp3_px = 0.0
+        try:
+            from services.strategy_policy import policy_get
+
+            single_tp = bool(policy_get("single_tp_only", True))
+            tp1_close = float(policy_get("tp1_close_pct", 0.60) or 0.60)
+            tp2_close = float(policy_get("tp2_close_pct", 0.40) or 0.40)
+        except Exception:
+            single_tp = True
+            tp1_close, tp2_close = 1.0, 0.0
+        if single_tp:
+            tp2_px = 0.0
+            tp3_px = 0.0
+            tp_shares = [1.0, 0.0, 0.0]
+        else:
+            tp2_px = signal.take_profit_2 or tiers.tp2
+            tp3_px = 0.0
+            tp_shares = [tp1_close, tp2_close, 0.0]
         # Pull TPs closer to entry for fast 5m scalps (default 0.85x distance).
         tp_factor = float(getattr(settings, "tp_pullback_factor", 1.0) or 1.0)
         if 0 < tp_factor < 1 and signal.entry_price > 0:
             tp1_px = signal.entry_price + (tp1_px - signal.entry_price) * tp_factor
         be_px = signal.breakeven_price or tiers.breakeven_price
-        tp_shares = [1.0, 0.0, 0.0]
 
         # Create approved perpetual trade decision
         trade_decision = TradeDecision(

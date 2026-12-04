@@ -88,10 +88,10 @@ def test_high_atr_coin_gets_atr_stop_and_single_tp_only():
         min_risk_reward=0.90,
     )
     assert levels is not None
-    # ATR SL capped at 12% ROI, single 100% TP1 at 12% ROI, zero TP2.
-    assert levels.sl_roi_pct == pytest.approx(12.0, abs=0.05)
-    assert levels.tp1_roi_pct == pytest.approx(12.0, abs=0.05)
-    assert levels.tp2_roi_pct == pytest.approx(0.0, abs=0.05)
+    # Preferred bracket: 8.8% ROI SL, 8.0% TP1 (60%), 12.0% TP2 (40%).
+    assert levels.sl_roi_pct == pytest.approx(8.8, abs=0.05)
+    assert levels.tp1_roi_pct == pytest.approx(8.0, abs=0.05)
+    assert levels.tp2_roi_pct == pytest.approx(12.0, abs=0.05)
     assert levels.tp1_price < 170.30 < levels.sl_price
 
 
@@ -104,6 +104,6 @@ def test_low_atr_coin_respects_minimum_atr_stop_band():
         tick_size=0.01,
     )
     assert levels is not None
-    assert levels.sl_roi_pct == pytest.approx(8.0, abs=0.05)
-    assert levels.tp1_roi_pct == pytest.approx(12.0, abs=0.05)
-    assert levels.tp2_roi_pct == pytest.approx(0.0, abs=0.05)
+    assert levels.sl_roi_pct == pytest.approx(8.8, abs=0.05)
+    assert levels.tp1_roi_pct == pytest.approx(8.0, abs=0.05)
+    assert levels.tp2_roi_pct == pytest.approx(12.0, abs=0.05)

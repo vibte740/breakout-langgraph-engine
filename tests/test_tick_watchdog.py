@@ -43,7 +43,7 @@ def _settings(**overrides):
         demo_only=True,
         exchange_sandbox=True,
         use_roi_sl_tp=True,
-        min_risk_reward=1.0,
+        min_risk_reward=0.85,
         trading_hours_enabled=False,
         funding_guard_enabled=False,
         sl_roi_pct=0.08,

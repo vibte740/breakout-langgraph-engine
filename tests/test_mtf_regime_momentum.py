@@ -171,10 +171,10 @@ def test_two_same_side_sls_block_direction_and_require_opposite_bos(tmp_path):
 
 def test_new_roi_profile_and_guardian_cap():
     levels = compute_roi_levels(100.0, "long", 5)
-    assert levels.sl == pytest.approx(98.40)
-    assert levels.tp1 == pytest.approx(102.00)
-    assert levels.tp2 == pytest.approx(0.0)
-    assert levels.sl_price_pct == pytest.approx(0.016)
+    assert levels.sl == pytest.approx(98.24)
+    assert levels.tp1 == pytest.approx(101.60)
+    assert levels.tp2 == pytest.approx(102.40)
+    assert levels.sl_price_pct == pytest.approx(0.0176)
     assert MAX_DYNAMIC_SL_ROI == 0.12
 
 
@@ -197,9 +197,9 @@ def test_uniform_five_to_seven_margin_across_brokers():
     )
     assert settings.max_position_margin_usdt == 6.0
     assert settings.max_position_notional_usd == 30.0
-    assert settings.sl_roi_pct == 0.08
-    assert settings.tp1_roi_pct == 0.12
-    assert settings.tp2_roi_pct == 0.0
+    assert settings.sl_roi_pct == 0.088
+    assert settings.tp1_roi_pct == 0.08
+    assert settings.tp2_roi_pct == 0.12
 
 
 def test_mtf_regime_handles_missing_15m_volume_ratio_without_attribute_error():

@@ -238,7 +238,8 @@ def test_emergency_llm_requires_live_danger_and_ambiguous_structure():
     }
     assert _llm_emergency_allowed(ambiguous) is True
     assert _llm_emergency_allowed({**ambiguous, "ai_allowed": False}) is False
-    assert _llm_emergency_allowed({**ambiguous, "unrealized_roi": -2.0}) is False
+    # Sudden pump/dump evidence escalates even before ROI reaches -5.5%.
+    assert _llm_emergency_allowed({**ambiguous, "unrealized_roi": -2.0}) is True
     assert _llm_emergency_allowed({**ambiguous, "mode": "demo"}) is False
     # Clean aligned structure is deterministic even at <= -6% ROI.
     clean = {
@@ -339,9 +340,9 @@ async def test_self_improvement_llm_only_on_due_negative_window(tmp_path, monkey
                             "policy_updated": True,
                             "strategy_mode": "ACTIVE_LIVE_AND_DEMO",
                             "allowed_sides": ["LONG", "SHORT"],
-                            "single_tp_only": True,
-                            "tp1_roi": 0.12,
-                            "tp2_roi": 0.0,
+                            "single_tp_only": False,
+                            "tp1_roi": 0.08,
+                            "tp2_roi": 0.12,
                             "diagnosis_summary": "test diagnosis",
                             "expected_impact": "none",
                         }
@@ -396,4 +397,4 @@ async def test_self_improvement_llm_only_on_due_negative_window(tmp_path, monkey
             await runner.close()
 
     assert calls["n"] == 1  # first negative run; second is inside 4h cooldown
-    assert first["proposed_policy"]["tp2_roi"] == pytest.approx(0.0)
+    assert first["proposed_policy"]["tp2_roi"] == pytest.approx(0.12)

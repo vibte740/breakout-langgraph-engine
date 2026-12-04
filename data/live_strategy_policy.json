@@ -5,8 +5,8 @@
     "LONG",
     "SHORT"
   ],
-  "block_short_if_1h_pump_above_pct": 2.0,
-  "require_htf_ema_vwap_alignment": true,
+  "block_short_if_1h_pump_above_pct": 2.5,
+  "require_htf_ema_vwap_alignment": false,
   "sl_atr_multiplier": 1.8,
   "sl_roi_min": 0.088,
   "sl_roi_max": 0.088,
@@ -15,10 +15,263 @@
   "tp2_roi": 0.12,
   "tp1_close_pct": 0.6,
   "tp2_close_pct": 0.4,
-  "post_close_symbol_cooldown_minutes": 30,
+  "post_close_symbol_cooldown_minutes": 15,
   "max_margin_usdt": 6.0,
-  "diagnosis_summary": "LIVE PF 0.39 (6W/9L) is driven by inverted R:R: avg loss 0.31 USDT > avg win 0.18 USDT, with 9 losses concentrated in unaligned counter-trend SHORTs (AVAX -12.01%, PEPE -7.55%, JUP -6.46%) plus 3 premature manual exits and 2 revenge re-entries. DEMO confirms the same pathology: 5 revenge re-entries and a manual DOT exit at -27.96% ROI, while disciplined aligned exits (DOGE +7.59%, +9.61% TP; SOL +4.12% SL-trailing) prove the edge exists only with HTF EMA/VWAP alignment and rule-based exits. Fix: enforce HTF alignment, block SHORTs into >2% 1h pumps, split TP 60% at 8% ROI + 40% runner at 12% ROI, hard SL at 8.8% ROI, 30m post-close cooldown to kill revenge bleed, cap margin at 6.0 USDT.",
-  "expected_impact": "Caps losses at 8.8% ROI (vs current 9-12% blowouts), locks 60% of profit at 8% ROI to eliminate give-back on manual exits, lets 40% runners capture trend continuation, and filters the counter-trend SHORTs responsible for the largest LIVE losses. 30m cooldown plus HTF alignment should cut revenge re-entry bleed and lift win rate toward DEMO's 63%, restoring positive expectancy.",
+  "diagnosis_summary": "Preferred execution profile restored: fixed 8.8% ROI stop, TP1 8.0% ROI (60%), TP2 12.0% ROI runner (40%), active dual-sided LIVE+DEMO entries.",
+  "expected_impact": "Higher hit rate on TP1 while keeping a runner; immediate entries with only a 15m symbol cooldown.",
   "flat_state_bidirectional": true,
-  "post_sl_rules": []
+  "post_sl_rules": [
+    {
+      "side": "LONG",
+      "symbol": "DOT-USDT-SWAP",
+      "exit_reason": "Manual",
+      "net_pnl": -1.269381,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG DOT-USDT-SWAP stopped out (-1.27 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG DOT-USDT-SWAP stopped out (-1.27 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375729.1798553
+    },
+    {
+      "side": "LONG",
+      "symbol": "SOL-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": -1.724335,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG SOL-USDT-SWAP stopped out (-1.72 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG SOL-USDT-SWAP stopped out (-1.72 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375729.3474238
+    },
+    {
+      "side": "SHORT",
+      "symbol": "SOL-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": 1.056885,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT SOL-USDT-SWAP stopped out (+1.06 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT SOL-USDT-SWAP stopped out (+1.06 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375729.4698448
+    },
+    {
+      "side": "LONG",
+      "symbol": "BNBUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.375572,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG BNBUSDT stopped out (-0.38 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG BNBUSDT stopped out (-0.38 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375729.7211654
+    },
+    {
+      "side": "LONG",
+      "symbol": "BTC-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": -18.718121,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG BTC-USDT-SWAP stopped out (-18.72 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG BTC-USDT-SWAP stopped out (-18.72 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375729.8734758
+    },
+    {
+      "side": "LONG",
+      "symbol": "QNTUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.526659,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG QNTUSDT stopped out (-0.53 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG QNTUSDT stopped out (-0.53 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375730.0089185
+    },
+    {
+      "side": "LONG",
+      "symbol": "ADAUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.483609,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG ADAUSDT stopped out (-0.48 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG ADAUSDT stopped out (-0.48 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375730.1708062
+    },
+    {
+      "side": "LONG",
+      "symbol": "DOGE-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": 0.104297,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG DOGE-USDT-SWAP stopped out (+0.10 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG DOGE-USDT-SWAP stopped out (+0.10 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375730.358727
+    },
+    {
+      "side": "LONG",
+      "symbol": "OP-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": 0.186223,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG OP-USDT-SWAP stopped out (+0.19 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG OP-USDT-SWAP stopped out (+0.19 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375730.604939
+    },
+    {
+      "side": "LONG",
+      "symbol": "SOL-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": 0.222837,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG SOL-USDT-SWAP stopped out (+0.22 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG SOL-USDT-SWAP stopped out (+0.22 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375730.8203714
+    },
+    {
+      "side": "SHORT",
+      "symbol": "JUPUSDT",
+      "exit_reason": "Manual",
+      "net_pnl": -0.327931,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT JUPUSDT stopped out (-0.33 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT JUPUSDT stopped out (-0.33 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375730.965827
+    },
+    {
+      "side": "LONG",
+      "symbol": "MORPHOUSDT",
+      "exit_reason": "Breakeven",
+      "net_pnl": -0.037887,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG MORPHOUSDT stopped out (-0.04 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG MORPHOUSDT stopped out (-0.04 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375731.1530693
+    },
+    {
+      "side": "SHORT",
+      "symbol": "BTC-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": 5.598567,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT BTC-USDT-SWAP stopped out (+5.60 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT BTC-USDT-SWAP stopped out (+5.60 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375731.355257
+    },
+    {
+      "side": "SHORT",
+      "symbol": "DOT-USDT-SWAP",
+      "exit_reason": "Manual",
+      "net_pnl": -0.19817,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT DOT-USDT-SWAP stopped out (-0.20 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT DOT-USDT-SWAP stopped out (-0.20 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375731.5054338
+    },
+    {
+      "side": "SHORT",
+      "symbol": "AVAXUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.591392,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT AVAXUSDT stopped out (-0.59 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT AVAXUSDT stopped out (-0.59 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375731.6488528
+    },
+    {
+      "side": "SHORT",
+      "symbol": "1000PEPEUSDT",
+      "exit_reason": "Manual",
+      "net_pnl": -0.394905,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT 1000PEPEUSDT stopped out (-0.39 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT 1000PEPEUSDT stopped out (-0.39 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375731.8619688
+    },
+    {
+      "side": "SHORT",
+      "symbol": "ETC-USDT-SWAP",
+      "exit_reason": "Manual",
+      "net_pnl": -0.004725,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT ETC-USDT-SWAP stopped out (-0.00 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT ETC-USDT-SWAP stopped out (-0.00 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375732.0380719
+    },
+    {
+      "side": "SHORT",
+      "symbol": "ETC-USDT-SWAP",
+      "exit_reason": "Manual",
+      "net_pnl": -0.001223,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT ETC-USDT-SWAP stopped out (-0.00 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT ETC-USDT-SWAP stopped out (-0.00 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375732.1846151
+    },
+    {
+      "side": "SHORT",
+      "symbol": "VVVUSDT",
+      "exit_reason": "Breakeven",
+      "net_pnl": -0.014905,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT VVVUSDT stopped out (-0.01 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT VVVUSDT stopped out (-0.01 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375732.3678794
+    },
+    {
+      "side": "LONG",
+      "symbol": "ETC-USDT-SWAP",
+      "exit_reason": "SL",
+      "net_pnl": 0.107238,
+      "block_if": [
+        "15m_close_below_ema20_and_1h_dump_lt_2p2"
+      ],
+      "reason": "LIVE LONG ETC-USDT-SWAP stopped out (+0.11 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "narrative": "LIVE LONG ETC-USDT-SWAP stopped out (+0.11 USDT). Block the same mistake: 15m_close_below_ema20_and_1h_dump_lt_2p2.",
+      "ts": 1796375732.5057259
+    },
+    {
+      "side": "SHORT",
+      "symbol": "TAOUSDT",
+      "exit_reason": "SL",
+      "net_pnl": -0.390076,
+      "block_if": [
+        "15m_close_above_ema20_and_1h_pump_gt_2p2"
+      ],
+      "reason": "LIVE SHORT TAOUSDT stopped out (-0.39 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "narrative": "LIVE SHORT TAOUSDT stopped out (-0.39 USDT). Block the same mistake: 15m_close_above_ema20_and_1h_pump_gt_2p2.",
+      "ts": 1796375732.6684983
+    }
+  ]
 }

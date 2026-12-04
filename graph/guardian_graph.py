@@ -123,11 +123,9 @@ ACTION_ALIASES: dict[str, str] = {
 # Receiver-native verbs.  The receiver owns the exchange adapters and therefore
 # keeps its existing verbs; canonical cognitive actions are translated here so
 # both services stay decoupled.
-# Automated market closes are disabled by design. Only a human /panel Close
-# (a separate authenticated endpoint) may submit a Manual exit. These actions
-# therefore have no receiver verb and are converted to HOLD before dispatch.
+# Automated blanket closes remain disabled; the Guardian may still request a
+# targeted reduce-only EXIT_ON_BOUNCE through the authenticated guardian path.
 AUTOMATED_CLOSE_ACTIONS = {
-    ACTION_EXIT,
     ACTION_REGIME_FLIP_EXIT,
     ACTION_PROFIT_TAKE_NO_TP,
     "CLOSE",
@@ -140,6 +138,7 @@ RECEIVER_ACTION: dict[str, str] = {
     ACTION_TIGHTEN_BREAKEVEN: "TIGHTEN_SL",
     ACTION_TIGHTEN_LOSS_SL: "TIGHTEN_SL",
     ACTION_RATCHET_PROFIT: "TIGHTEN_SL",
+    ACTION_EXIT: "EXIT_ON_BOUNCE",
 }
 
 INITIAL_SL_ROI_FRACTION = 0.088
@@ -159,18 +158,19 @@ FLIP_DRAWDOWN_MIN_ROI = -8.8
 FLIP_DRAWDOWN_MAX_ROI = -4.0
 FLIP_TIGHTEN_SL_ROI = 0.065
 DANGER_AI_ROI = -6.0               # percent ROI on margin
+ESCALATION_DANGER_ROI = -5.5       # pump/dump + opposite-signal escalation zone
 
 
 def _ambiguous_live_deadlock(state: GuardianState) -> bool:
     """True only when 15m structure genuinely conflicts at a LIVE danger level.
 
-    This is the single trigger for the emergency LLM. Healthy trends, routine
-    SL/TP moves and clean breakouts never satisfy it.
+    This is one trigger for the Guardian LLM. Healthy trends and routine SL/TP
+    moves never satisfy it.
     """
     if str(state.get("mode") or "live").strip().lower() != "live":
         return False
     roi = _f(state.get("unrealized_roi"))
-    if roi > DANGER_AI_ROI:
+    if roi > ESCALATION_DANGER_ROI:
         return False
     tf15 = (state.get("timeframes") or {}).get("15m") or {}
     close15 = _f(tf15.get("close"))
@@ -206,14 +206,30 @@ def _ambiguous_live_deadlock(state: GuardianState) -> bool:
     )
 
 
-def _llm_emergency_allowed(state: GuardianState) -> bool:
-    """Emergency-only LLM gate: LIVE, <= -6% ROI, ambiguous, cooldown passed."""
-    return bool(
-        state.get("ai_allowed", False)
-        and str(state.get("mode") or "live").strip().lower() == "live"
-        and _f(state.get("unrealized_roi")) <= DANGER_AI_ROI
+def _guardian_llm_escalation(state: GuardianState) -> bool:
+    """LIVE pump/dump, opposite signal, or ambiguous danger -> DeepSeek.
+
+    Routine attach/ratchet/restore actions never reach this gate because the
+    deterministic classifier routes them straight to the executor.
+    """
+    if not bool(state.get("ai_allowed", False)):
+        return False
+    if str(state.get("mode") or "live").strip().lower() != "live":
+        return False
+    pump_dump = bool(state.get("hunt_detected"))
+    opposite = bool(
+        state.get("regime_flipped") or state.get("regime_flipped_15m")
+    )
+    ambiguous_danger = (
+        _f(state.get("unrealized_roi")) <= ESCALATION_DANGER_ROI
         and _ambiguous_live_deadlock(state)
     )
+    return bool(pump_dump or opposite or ambiguous_danger)
+
+
+def _llm_emergency_allowed(state: GuardianState) -> bool:
+    """Backward-compatible alias for the Guardian escalation gate."""
+    return _guardian_llm_escalation(state)
 REGIME_FLIP_MIN_HOLD_SECONDS = 900.0  # 15 minutes before discretionary exits
 REGIME_FLIP_MIN_LOSS_ROI = -5.0       # mature flip exit threshold
 EARLY_FLIP_MIN_LOSS_ROI = -5.0        # <15m discretionary exit only beyond -5% ROI
@@ -686,12 +702,12 @@ def deterministic_ai_fallback(state: GuardianState) -> dict[str, Any]:
                 "regime_flipped": False,
             }
         return {
-            "action": ACTION_HOLD,
-            "target_sl_roi": None,
+            "action": ACTION_WIDEN_SL,
+            "target_sl_roi": MAX_DYNAMIC_SL_ROI,
             "confidence": 0.76,
             "reasoning": (
-                f"{state.get('hunt_reason')}; uniform 8.0% ROI SL is fixed — "
-                "widening is disabled, holding the native stop"
+                f"{state.get('hunt_reason')}; pump/dump wick with intact trend — "
+                "deterministic widen within the ATR cap (LLM unavailable)"
             ),
             "regime_flipped": False,
         }
@@ -1022,7 +1038,38 @@ def create_guardian_graph(
         flip_reason = str(state.get("flip_reason") or "")
         flip_15m_reason = str(state.get("flip_15m_reason") or flip_reason)
 
-        # 1. Hard risk cut: never let a LIVE position bleed past the 7.5% cap.
+        # 0. Pump/dump, opposite signal, or ambiguous LIVE danger: escalate to
+        # the DeepSeek Guardian brain. It may atomically FLIP_POSITION, exit on
+        # a failed bounce, or hold the protected SL. Routine SL/TP actions are
+        # still handled deterministically below with zero LLM cost.
+        if _guardian_llm_escalation(state):
+            flips = int(_f(state.get("flip_count_for_symbol_session")))
+            evidence = (
+                hunt_reason
+                or flip_15m_reason
+                or flip_reason
+                or "ambiguous 5m/15m EMA/VWAP/BOS conflict"
+            )
+            return {
+                "zone": "PUMP_DUMP_OPPOSITE_ESCALATION",
+                "route": "ai",
+                "needs_ai": True,
+                "action": (
+                    ACTION_FLIP_POSITION
+                    if (flip or flip_15m or hunt)
+                    else ACTION_HOLD
+                ),
+                "target_sl_roi": None,
+                "confidence": 0.75,
+                "reasoning": (
+                    f"LIVE escalation: {evidence} | ROI={roi:+.2f}% | "
+                    f"flips={flips}/{MAX_FLIPS_PER_SYMBOL}"
+                ),
+                "regime_flip_confirmed": bool(flip or flip_15m),
+                "badge": "🚨 Guardian Escalation | DeepSeek reversal review",
+            }
+
+        # 1. Hard risk cut: never let a LIVE position bleed past the cap.
         if roi <= -(_policy_sl_cap_fraction() * 100.0):
             return {
                 "zone": "HARD_RISK_CUT",
@@ -1413,10 +1460,10 @@ def create_guardian_graph(
     async def langgraph_ai_brain_node(state: GuardianState) -> dict[str, Any]:
         """DeepSeek structured decision node with deterministic fallback."""
         fallback = deterministic_ai_fallback(state)
-        # Emergency-only LLM: routine SL/TP actions are handled deterministically
-        # by the classifier before this node. The LLM is constructed ONLY for a
-        # LIVE <= -6% ROI ambiguous deadlock whose 600s cooldown has elapsed.
-        emergency = _llm_emergency_allowed(state)
+        # Routine SL/TP actions are handled deterministically by the classifier.
+        # The DeepSeek brain is invoked for LIVE pump/dump, opposite signals,
+        # and ambiguous danger (cooldown enforced by ai_allowed).
+        emergency = _guardian_llm_escalation(state)
         llm = _get_llm() if emergency else None
         if llm is None:
             return {
@@ -1427,7 +1474,7 @@ def create_guardian_graph(
                 "badge": _badge_for(fallback["action"], {**state, **fallback}),
             }
 
-        prompt = f"""You are a fast live-perpetual position guardian. Decide whether to protect an open LIVE position from a stop-hunt wick or a confirmed regime flip.
+        prompt = f"""You are the LIVE perpetual-position Guardian brain. A sudden pump/dump, an opposite directional signal, or an ambiguous 5m/15m regime flip is threatening an open position. Decide whether to reverse it atomically, exit on a failed bounce, or hold the exchange SL.
 
 POSITION: {state.get('broker')} {state.get('symbol')} {state.get('side')}
 Entry={_f(state.get('entry_price')):.8g} Mark={_f(state.get('mark_price')):.8g} Lev={_f(state.get('leverage'),1):g}x
@@ -1436,24 +1483,25 @@ Unrealized ROI={_f(state.get('unrealized_roi')):+.2f}% | Current SL={_f(state.ge
 5m: close={((state.get('timeframes') or {}).get('5m') or {}).get('close', 0):.8g} ema20={((state.get('timeframes') or {}).get('5m') or {}).get('ema20', 0):.8g} ema50={((state.get('timeframes') or {}).get('5m') or {}).get('ema50', 0):.8g} ADX={((state.get('timeframes') or {}).get('5m') or {}).get('adx', 0):.1f} ATR%={((state.get('timeframes') or {}).get('5m') or {}).get('atr_pct', 0):.2f} upperWick={((state.get('wick_ratios') or {}).get('5m') or {}).get('upper', 0):.2f} lowerWick={((state.get('wick_ratios') or {}).get('5m') or {}).get('lower', 0):.2f} BOS={((state.get('bos') or {}).get('5m', 'none'))} CHOCH={((state.get('choch') or {}).get('5m', 'none'))} bias={((state.get('structure') or {}).get('5m') or {}).get('bias', 'neutral')} vol={((state.get('structure') or {}).get('5m') or {}).get('volume_ratio', 1):.2f}x
 15m: close={((state.get('timeframes') or {}).get('15m') or {}).get('close', 0):.8g} ema20={((state.get('timeframes') or {}).get('15m') or {}).get('ema20', 0):.8g} ema50={((state.get('timeframes') or {}).get('15m') or {}).get('ema50', 0):.8g} ADX={((state.get('timeframes') or {}).get('15m') or {}).get('adx', 0):.1f} BOS={((state.get('bos') or {}).get('15m', 'none'))} CHOCH={((state.get('choch') or {}).get('15m', 'none'))} bias={((state.get('structure') or {}).get('15m') or {}).get('bias', 'neutral')}
 HTF TREND: {state.get('htf_trend')}
-STOP-HUNT EVIDENCE: {state.get('hunt_reason') or 'none'}
-REGIME-FLIP EVIDENCE: {state.get('flip_reason') or 'none'}
-HARD CAP: target_sl_roi may NEVER exceed {MAX_DYNAMIC_SL_ROI:.3f} ({MAX_DYNAMIC_SL_ROI * 100:.1f}% ROI MAX). WIDEN_SL is STRICTLY FORBIDDEN during a regime flip.
-BREAKEVEN RULE: at ROI >= +{BREAKEVEN_ARM_ROI:.1f}% move the exchange SL to fee-covered +{BREAKEVEN_TARGET_ROI * 100:.1f}% ROI; keep the single 12% TP1 attached.
-MARKET-CLOSE RULE: automated market closes are DISABLED. Never choose CLOSE or EXIT_ON_BOUNCE. REGIME_FLIP_HARD_EXIT is reserved for an unrecoverable venue failure and is converted to HOLD_SL.
-ATOMIC FLIP: when the 15m candle has closed through EMA20/EMA50 + VWAP with a BOS/CHOCH against this position and the position is in loss, choose FLIP_POSITION to atomically close the old side and open the reversed side with a fresh ATR SL + single 12% TP1.
+PUMP/DUMP EVIDENCE: {state.get('hunt_reason') or 'none'}
+OPPOSITE-SIGNAL / REGIME-FLIP EVIDENCE: {state.get('flip_reason') or state.get('flip_15m_reason') or 'none'}
+HARD CAP: target_sl_roi may NEVER exceed {MAX_DYNAMIC_SL_ROI:.3f} ({MAX_DYNAMIC_SL_ROI * 100:.1f}% ROI MAX).
+PREFERRED BRACKET: SL 8.8% ROI, TP1 8.0% ROI (close 60%), TP2 12.0% ROI runner (close 40%).
+ATOMIC FLIP: choose FLIP_POSITION when the 15m candle has closed through EMA20/EMA50 + VWAP with a BOS/CHOCH against this position. The receiver closes the current side reduce-only, confirms size == 0, then opens the opposite side with a fresh ATR SL and TP1. Cap: MAX_FLIPS_PER_SYMBOL=1 per wave.
+EXIT_ON_BOUNCE: choose when a pump/dump or opposite momentum has clearly invalidated the position and the bounce has failed. The receiver closes reduce-only.
+HOLD_SL: choose when the move is noise or the exchange-native SL/TP should be left to work.
 
 Choose exactly one:
-- WIDEN_SL_TO_10_ROI: pure intrabar liquidity sweep, 5m/15m candles have NOT closed against trend; widen only to the 8.0% ROI uniform cap.
-- RESTORE_SL_TO_8_ROI: recovered; restore the tighter 8.0% ROI stop.
+- FLIP_POSITION: atomic reverse after a confirmed opposite signal / 15m structure flip.
+- EXIT_ON_BOUNCE: failed bounce / momentum invalidation; reduce-only market exit.
+- HOLD_SL: keep the current stop and let it work.
+- WIDEN_SL_TO_10_ROI: pure intrabar liquidity sweep with intact trend; widen only to the ATR cap.
+- RESTORE_SL_TO_8_ROI: recovered; restore the tighter 8.8% ROI stop.
 - TIGHTEN_TO_BREAKEVEN: ROI >= +{BREAKEVEN_ARM_ROI:.1f}%; move the exchange SL to +{BREAKEVEN_TARGET_ROI * 100:.1f}% ROI.
 - RATCHET_PROFIT_SL: ROI >= +{PROFIT_LOCK_TRIGGER_ROI:.1f}%; trail the exchange SL to +{RATCHET_TARGET_ROI * 100:.1f}% ROI.
-- FLIP_POSITION: confirmed 15m structural regime flip against a losing position; reverse the position atomically.
-- REGIME_FLIP_HARD_EXIT: reserved as a last resort when the venue cannot process a flip; treated as HOLD_SL.
-- HOLD_SL: keep the current stop and let it work.
 
 Respond with EXACT JSON only:
-{{"action":"WIDEN_SL_TO_10_ROI"|"RESTORE_SL_TO_8_ROI"|"TIGHTEN_TO_BREAKEVEN"|"RATCHET_PROFIT_SL"|"FLIP_POSITION"|"REGIME_FLIP_HARD_EXIT"|"HOLD_SL","target_sl_roi":0.04,"confidence":0.0,"reasoning":"brief","regime_flipped":false}}"""
+{{"action":"FLIP_POSITION"|"EXIT_ON_BOUNCE"|"HOLD_SL"|"WIDEN_SL_TO_10_ROI"|"RESTORE_SL_TO_8_ROI"|"TIGHTEN_TO_BREAKEVEN"|"RATCHET_PROFIT_SL","target_sl_roi":0.04,"confidence":0.0,"reasoning":"brief","regime_flipped":false}}"""
 
         try:
             resp = await asyncio.wait_for(

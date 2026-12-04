@@ -95,10 +95,10 @@ class Settings(BaseSettings):
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
     min_risk_reward: float = Field(default=0.90, description="Minimum blended risk:reward ratio (1:1 primary profile)")
     # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
-    sl_roi_pct: float = Field(default=0.08, description="ATR stop-loss ROI floor (8% of margin -> 1.60% price at 5x)")
+    sl_roi_pct: float = Field(default=0.088, description="Stop-loss ROI fraction (8.8% of margin -> 1.76% price at 5x)")
     max_dynamic_sl_roi: float = Field(default=0.12, description="Absolute hard ceiling for ATR SL ROI (12% of margin max)")
-    tp1_roi_pct: float = Field(default=0.12, description="Single 100% TP1 ROI (12% -> 2.40% price at 5x, zero TP2)")
-    tp2_roi_pct: float = Field(default=0.0, description="TP2 disabled (single-TP profile)")
+    tp1_roi_pct: float = Field(default=0.08, description="TP1 ROI fraction (8.0% -> 1.60% price at 5x, close 60%)")
+    tp2_roi_pct: float = Field(default=0.12, description="TP2 runner ROI fraction (12.0% -> 2.40% price at 5x, close 40%)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")

@@ -70,9 +70,9 @@ def test_metrics_diagnosis_and_fallback_mutation(tmp_path, monkeypatch):
     mutated = fallback_policy_mutation(report, failures, load_policy(force=True))
     assert mutated["require_htf_ema_vwap_alignment"] is False
     assert mutated["block_short_if_1h_pump_above_pct"] <= 2.5
-    assert mutated["single_tp_only"] is True
-    assert mutated["tp1_roi"] == pytest.approx(0.12)
-    assert mutated["tp2_roi"] == pytest.approx(0.0)
+    assert mutated["single_tp_only"] is False
+    assert mutated["tp1_roi"] == pytest.approx(0.08)
+    assert mutated["tp2_roi"] == pytest.approx(0.12)
     assert 0.08 <= mutated["sl_roi_min"] <= mutated["sl_roi_max"] <= 0.12
     assert mutated["post_close_symbol_cooldown_minutes"] == 15
 
@@ -129,11 +129,11 @@ def test_self_improvement_run_mutates_policy(tmp_path, monkeypatch):
             await runner.close()
 
     result = asyncio.run(_run())
-    assert result["proposed_policy"]["single_tp_only"] is True
+    assert result["proposed_policy"]["single_tp_only"] is False
     policy = load_policy(force=True)
-    assert policy["single_tp_only"] is True
-    assert policy["tp1_roi"] == pytest.approx(0.12)
-    assert policy["tp2_roi"] == pytest.approx(0.0)
+    assert policy["single_tp_only"] is False
+    assert policy["tp1_roi"] == pytest.approx(0.08)
+    assert policy["tp2_roi"] == pytest.approx(0.12)
     assert policy["require_htf_ema_vwap_alignment"] is False
     assert policy["post_close_symbol_cooldown_minutes"] == 15
     assert policy["block_short_if_1h_pump_above_pct"] <= 2.5
