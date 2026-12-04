@@ -157,10 +157,29 @@ class WebhookService:
 
             pf_res = evaluate_symbol_prefilter(
                 str(payload.get("symbol") or payload.get("perp_ticker") or ""),
+                side=str(payload.get("side") or payload.get("direction") or ""),
                 allow_secondary_override=bool(payload.get("override_secondary_blacklist")),
             )
             if not pf_res["approved"]:
                 return {"success": False, "error": str(pf_res["reason"])}
+
+            # Enforce SQLite Strategy Brain stopped-strategy guard on NEW entries only.
+            try:
+                from services.strategy_brain_db import get_strategy_brain_db
+
+                brain = get_strategy_brain_db()
+                req_sid = str(payload.get("strategy_id") or "").strip()
+                if req_sid:
+                    allowed, reason = brain.is_strategy_allowed_for_entry(req_sid)
+                    if not allowed:
+                        logger.warning("BRAIN_ENTRY_BLOCKED | strategy_id={} | reason={}", req_sid, reason)
+                        return {"success": False, "error": reason}
+                else:
+                    active_id = str(brain.get_brain_snapshot().get("active_strategy_id") or "").strip()
+                    if active_id:
+                        payload["strategy_id"] = active_id
+            except Exception:
+                pass
 
         # Final policy + Qdrant veto guard for every direct webhook dispatch.
         origin = str(payload.get("origin") or "lg").strip().lower()

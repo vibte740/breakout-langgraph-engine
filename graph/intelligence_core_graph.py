@@ -213,7 +213,7 @@ def run_deterministic_prefilter(
     sym = _norm_symbol(symbol)
     from services.risk_guards import evaluate_symbol_prefilter
 
-    pf_res = evaluate_symbol_prefilter(symbol or sym)
+    pf_res = evaluate_symbol_prefilter(symbol or sym, side=_norm_side(side))
     if not pf_res["approved"]:
         return {
             "passed": False,

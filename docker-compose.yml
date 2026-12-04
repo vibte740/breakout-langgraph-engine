@@ -60,6 +60,7 @@ services:
     container_name: supertrend-scanner
     env_file: .env
     volumes:
+      - ./data:/app/data
       - ./logs:/app/logs
       - trade_database:/data
       - /root/crypto-market-scanner/data:/scanner_data:ro

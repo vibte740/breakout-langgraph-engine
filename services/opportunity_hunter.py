@@ -171,6 +171,25 @@ class OpportunityHunter:
         self._candidates: list[Any] = []
         self._candidates_ts = 0.0
         self._opened_ts: dict[str, float] = {}
+        self._last_active_strategy_id: str | None = None
+        self._active_strategy_config: dict[str, Any] = {}
+        try:
+            from services.strategy_brain_db import get_strategy_brain_db
+
+            get_strategy_brain_db().register_switch_callback(self._on_strategy_switch)
+        except Exception:
+            pass
+
+    def _on_strategy_switch(self, old_id: str | None, new_id: str, mode: str) -> None:
+        """Clear stale entry-scan locks on strategy switch without touching open positions."""
+        self._opened_ts.clear()
+        self._last_active_strategy_id = new_id
+        logger.info(
+            "HUNTER_STRATEGY_SWITCH_SYNC | old={} | new={} | mode={} | cleared_entry_locks=True",
+            old_id or "NONE",
+            new_id,
+            mode,
+        )
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -295,6 +314,19 @@ class OpportunityHunter:
     async def tick(self) -> dict[str, Any]:
         async with self._tick_lock:
             now = self.clock()
+            try:
+                from services.strategy_brain_db import get_strategy_brain_db
+
+                brain_snap = get_strategy_brain_db().get_brain_snapshot()
+                active_sid = brain_snap.get("active_strategy_id")
+                if active_sid and self._last_active_strategy_id and active_sid != self._last_active_strategy_id:
+                    self._opened_ts.clear()
+                if active_sid:
+                    self._last_active_strategy_id = str(active_sid)
+                active_row = brain_snap.get("active_strategy") or {}
+                self._active_strategy_config = dict(active_row.get("config") or {})
+            except Exception:
+                pass
             positions = await self._list_live_positions()
             open_count = len(positions)
             broker_counts = {b: 0 for b in BROKERS}

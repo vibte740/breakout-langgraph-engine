@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
 import threading
 from typing import Iterable
 
@@ -418,6 +419,150 @@ _HOURLY_LOSS_LOCK = threading.Lock()
 # Maps base_asset -> list of (utc_timestamp_seconds, net_pnl, exit_reason)
 _HOURLY_OUTCOMES: dict[str, list[tuple[float, float, str]]] = {}
 
+_JSON_CACHE_LOCK = threading.Lock()
+_GUARD_JSON_CACHE: dict[str, object] = {"path": "", "mtime": -1.0, "data": {}}
+_WHITELIST_JSON_CACHE: dict[str, object] = {"path": "", "mtime": -1.0, "data": {}}
+
+
+def _normalize_side(side: str | None) -> str:
+    s = str(side or "").strip().upper()
+    if s in {"LONG", "BUY"}:
+        return "LONG"
+    if s in {"SHORT", "SELL"}:
+        return "SHORT"
+    return ""
+
+
+def _resolve_guard_json_path() -> Path:
+    env_path = str(os.getenv("HOURLY_SYMBOL_GUARD_PATH", "") or "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path(__file__).resolve().parent.parent / "data" / "hourly_symbol_guard.json"
+
+
+def _resolve_whitelist_json_path() -> Path:
+    env_path = str(os.getenv("HOURLY_SYMBOL_WHITELIST_PATH", "") or "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path(__file__).resolve().parent.parent / "data" / "hourly_symbol_whitelist.json"
+
+
+def _load_cached_json(path: Path, cache: dict[str, object]) -> dict[str, object]:
+    path_str = str(path)
+    try:
+        mtime = path.stat().st_mtime if path.is_file() else -1.0
+    except OSError:
+        mtime = -1.0
+    with _JSON_CACHE_LOCK:
+        if cache.get("path") == path_str and cache.get("mtime") == mtime:
+            cached = cache.get("data")
+            return cached if isinstance(cached, dict) else {}
+    data: dict[str, object] = {}
+    if mtime >= 0.0:
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    with _JSON_CACHE_LOCK:
+        cache["path"] = path_str
+        cache["mtime"] = mtime
+        cache["data"] = data
+    return data
+
+
+def _load_hourly_guard_policy() -> tuple[dict[str, frozenset[int]], dict[str, dict[str, frozenset[int]]]]:
+    """Return ``(symbol_blocked_hours, symbol_side_blocked_hours)`` from ``hourly_symbol_guard.json``."""
+    data = _load_cached_json(_resolve_guard_json_path(), _GUARD_JSON_CACHE)
+    sym_hours: dict[str, set[int]] = {}
+    side_hours: dict[str, dict[str, set[int]]] = {}
+
+    symbols_obj = data.get("symbols")
+    if isinstance(symbols_obj, dict):
+        for raw_sym, cfg in symbols_obj.items():
+            base = normalize_base_asset(raw_sym)
+            if not base or not isinstance(cfg, dict):
+                continue
+            hrs = cfg.get("blocked_hours_utc3")
+            if isinstance(hrs, list):
+                sym_hours.setdefault(base, set()).update(
+                    int(h) for h in hrs if isinstance(h, (int, float)) and 0 <= int(h) <= 23
+                )
+            by_side = cfg.get("blocked_hours_by_side_utc3")
+            if isinstance(by_side, dict):
+                for raw_side, shrs in by_side.items():
+                    s_norm = _normalize_side(raw_side)
+                    if not s_norm or not isinstance(shrs, list):
+                        continue
+                    side_hours.setdefault(base, {}).setdefault(s_norm, set()).update(
+                        int(h) for h in shrs if isinstance(h, (int, float)) and 0 <= int(h) <= 23
+                    )
+
+    manual = data.get("manual_overrides")
+    if isinstance(manual, dict):
+        m_sym = manual.get("blocked_hours_utc3")
+        if isinstance(m_sym, dict):
+            for raw_sym, hrs in m_sym.items():
+                base = normalize_base_asset(raw_sym)
+                if base and isinstance(hrs, list):
+                    sym_hours.setdefault(base, set()).update(
+                        int(h) for h in hrs if isinstance(h, (int, float)) and 0 <= int(h) <= 23
+                    )
+        m_side = manual.get("blocked_hours_by_side_utc3")
+        if isinstance(m_side, dict):
+            for raw_sym, by_side in m_side.items():
+                base = normalize_base_asset(raw_sym)
+                if not base or not isinstance(by_side, dict):
+                    continue
+                for raw_side, shrs in by_side.items():
+                    s_norm = _normalize_side(raw_side)
+                    if s_norm and isinstance(shrs, list):
+                        side_hours.setdefault(base, {}).setdefault(s_norm, set()).update(
+                            int(h) for h in shrs if isinstance(h, (int, float)) and 0 <= int(h) <= 23
+                        )
+        m_allow = manual.get("allowed_hours_utc3")
+        if isinstance(m_allow, dict):
+            for raw_sym, hrs in m_allow.items():
+                base = normalize_base_asset(raw_sym)
+                if base and isinstance(hrs, list):
+                    allow_set = {int(h) for h in hrs if isinstance(h, (int, float)) and 0 <= int(h) <= 23}
+                    if base in sym_hours:
+                        sym_hours[base] -= allow_set
+                    if base in side_hours:
+                        for s_norm in list(side_hours[base].keys()):
+                            side_hours[base][s_norm] -= allow_set
+
+    return (
+        {k: frozenset(v) for k, v in sym_hours.items() if v},
+        {
+            sym: {s: frozenset(hrs) for s, hrs in smap.items() if hrs}
+            for sym, smap in side_hours.items()
+            if any(smap.values())
+        },
+    )
+
+
+def get_hourly_whitelist_focus(hour_utc3: int | None = None) -> list[dict[str, object]]:
+    """Return ranked focus_symbols for the given UTC+3 hour (defaults to current UTC+3 hour)."""
+    if hour_utc3 is None:
+        hour_utc3 = datetime.now(timezone.utc).astimezone(UTC3_TZ).hour
+    h_key = f"{int(hour_utc3) % 24:02d}"
+    data = _load_cached_json(_resolve_whitelist_json_path(), _WHITELIST_JSON_CACHE)
+    hours_obj = data.get("hours")
+    focus: list[dict[str, object]] = []
+    if isinstance(hours_obj, dict):
+        bucket = hours_obj.get(h_key)
+        if isinstance(bucket, dict) and isinstance(bucket.get("focus_symbols"), list):
+            focus = [dict(item) for item in bucket["focus_symbols"] if isinstance(item, dict)]
+    manual = data.get("manual_focus_overrides")
+    if isinstance(manual, dict) and isinstance(manual.get(h_key), list):
+        override_syms = [dict(item) for item in manual[h_key] if isinstance(item, dict)]
+        if override_syms:
+            seen = {str(x.get("symbol") or "").upper() for x in override_syms}
+            focus = override_syms + [x for x in focus if str(x.get("symbol") or "").upper() not in seen]
+    return focus
+
 
 def normalize_base_asset(symbol: str | None) -> str:
     """Normalize any trading pair to its uppercase base asset (strip -SWAP, USDT, PERP, /)."""
@@ -476,8 +621,11 @@ def _parse_hour_tokens(spec: str) -> frozenset[int]:
 
 
 def parse_symbol_blocked_hours_utc3(spec: str | None = None) -> dict[str, frozenset[int]]:
-    """Parse ``SYMBOL_BLOCKED_HOURS_UTC3`` env (JSON or ``SYM:1,17;SYM2:18-20``) over defaults."""
+    """Parse ``SYMBOL_BLOCKED_HOURS_UTC3`` env over defaults and ``hourly_symbol_guard.json``."""
     merged: dict[str, frozenset[int]] = dict(DEFAULT_SYMBOL_BLOCKED_HOURS_UTC3)
+    json_sym_hours, _ = _load_hourly_guard_policy()
+    for sym, hrs in json_sym_hours.items():
+        merged[sym] = hrs | merged.get(sym, frozenset())
     raw = str(
         os.getenv("SYMBOL_BLOCKED_HOURS_UTC3", "") if spec is None else spec
     ).strip()
@@ -556,6 +704,7 @@ def clear_hourly_loss_tracker() -> None:
 def evaluate_symbol_prefilter(
     symbol: str | None,
     *,
+    side: str | None = None,
     now_utc: datetime | None = None,
     blocked_hours_map: dict[str, frozenset[int]] | None = None,
     allow_secondary_override: bool = False,
@@ -584,11 +733,16 @@ def evaluate_symbol_prefilter(
             "window": "",
         }
 
-    # 1. Per-symbol UTC+3 hour-of-day guardrail
+    # 1. Per-symbol (and optional side-specific) UTC+3 hour-of-day guardrail
     rules = blocked_hours_map if blocked_hours_map is not None else parse_symbol_blocked_hours_utc3()
-    blocked_hours = rules.get(base, frozenset())
-    if hour_utc3 in blocked_hours:
-        rem_min, win_label = _remaining_minutes_for_window(now_utc3, blocked_hours)
+    blocked_hours = set(rules.get(base, frozenset()))
+    side_norm = _normalize_side(side)
+    if side_norm and blocked_hours_map is None:
+        _, side_rules = _load_hourly_guard_policy()
+        blocked_hours |= set(side_rules.get(base, {}).get(side_norm, frozenset()))
+    blocked_frozenset = frozenset(blocked_hours)
+    if hour_utc3 in blocked_frozenset:
+        rem_min, win_label = _remaining_minutes_for_window(now_utc3, blocked_frozenset)
         return {
             "approved": False,
             "normalized_symbol": base,

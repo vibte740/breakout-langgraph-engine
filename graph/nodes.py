@@ -681,7 +681,10 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
     async def _evaluate(symbol: str, signal: Any) -> tuple[str, AIGatekeeperDecision | None]:
         from services.risk_guards import evaluate_symbol_prefilter
 
-        pf_res = evaluate_symbol_prefilter(symbol)
+        pf_res = evaluate_symbol_prefilter(
+            symbol,
+            side=getattr(signal, "direction", None) or getattr(signal, "side", None),
+        )
         if not pf_res["approved"]:
             return symbol, AIGatekeeperDecision(
                 symbol=symbol,
@@ -1233,7 +1236,10 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
 
         from services.risk_guards import evaluate_symbol_prefilter
 
-        pf_res = evaluate_symbol_prefilter(symbol)
+        pf_res = evaluate_symbol_prefilter(
+            symbol,
+            side=getattr(signal, "direction", None) or getattr(signal, "side", None),
+        )
         if not pf_res["approved"]:
             logger.info(
                 "SYMBOL_HOUR_BLOCKLISTED | broker=%s | symbol=%s | hour_utc3=%02d:00 | remaining_min=%s | window=%s | reason=%s",
