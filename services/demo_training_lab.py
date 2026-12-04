@@ -425,21 +425,10 @@ class DemoTrainingLab:
                 logger.debug("DemoTrainingLab universe fetch failed: %s", exc)
         if not symbols:
             symbols = list(DEFAULT_FALLBACK_SYMBOLS)
-        # Deduplicate preserving order and enforce hard blacklist
-        from config.blacklist import is_blacklisted, log_blacklist_block
-
+        # Deduplicate preserving order
         seen: set[str] = set()
         out: list[str] = []
         for s in symbols:
-            if is_blacklisted(s):
-                log_blacklist_block(
-                    s,
-                    broker="DEMO",
-                    side="SCAN",
-                    source="demo_training_lab._resolve_symbols",
-                    log=logger,
-                )
-                continue
             norm = _normalize_symbol(s)
             if norm and norm not in seen:
                 seen.add(norm)
@@ -449,15 +438,6 @@ class DemoTrainingLab:
     async def tick(self) -> dict[str, Any]:
         """Run one 24/7 1:1 realistic DEMO scan & bounded execution cycle."""
         async with self._tick_lock:
-            from services.trading_control import get_trading_control
-
-            control = get_trading_control()
-            if control.is_halted():
-                logger.info(
-                    "DEMO_TRAINING_LAB_PAUSED | trading halted (%s)",
-                    control.status().get("reason") or "manual stop",
-                )
-                return {"enabled": True, "status": "halted", "opened": []}
             now = self.clock()
             self.tick_count += 1
             if not bool(getattr(self.settings, "demo_training_lab_enabled", True)):

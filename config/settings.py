@@ -307,7 +307,7 @@ class Settings(BaseSettings):
     margin_mode: str = Field(default="isolated", description="Perpetual margin mode (isolated/cross)")
     top_trending_limit: int = Field(default=20, description="Number of trending coins to monitor")
     min_24h_volume_usd: float = Field(default=50_000_000, description="Minimum 24h quote volume in USD ($50M)")
-    min_market_cap_usd: float = Field(default=1_000_000_000.0, description="Minimum coin market cap in USD ($1B hard floor)")
+    min_market_cap_usd: float = Field(default=500_000_000.0, description="Minimum coin market cap in USD ($500M)")
     max_concurrent_positions: int = Field(default=10, description="Max concurrent open positions across all broker/mode slots")
 
     # Session / funding guard: block late-NY chop and funding-window entries.
@@ -517,8 +517,6 @@ class Settings(BaseSettings):
         self.max_dynamic_sl_roi = min(
             HARD_MAX_SL_ROI, max(self.sl_roi_pct, float(self.max_dynamic_sl_roi))
         )
-        # Hard $1B market cap floor: never allow env overrides below $1,000,000,000.
-        self.min_market_cap_usd = max(1_000_000_000.0, float(self.min_market_cap_usd or 0.0))
         return self
 
     @field_validator("risk_per_trade_pct", "atr_multiplier_sl", "atr_multiplier_tp", "min_risk_reward")

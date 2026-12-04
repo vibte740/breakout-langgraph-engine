@@ -12,17 +12,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Iterable
 
-from config.blacklist import (
-    BLOCKED_BLACKLIST_REASON,
-    BLOCKED_MARKET_CAP_REASON,
-    DEFAULT_BLACKLISTED_BASE_ASSETS,
-    DEFAULT_BLACKLISTED_EXACT_SYMBOLS,
-    MIN_MARKET_CAP_USD,
-    enforce_min_market_cap_floor,
-    is_blacklisted,
-    is_market_cap_eligible,
-)
-
 HARD_MAX_LEVERAGE = 5
 
 DEFAULT_BLOCKED_SYMBOLS = {
@@ -37,18 +26,18 @@ DEFAULT_BLOCKED_SYMBOLS = {
     "XAUUSDT",
     "XAUTUSDT",
     "BLURUSDT",
-} | set(DEFAULT_BLACKLISTED_EXACT_SYMBOLS)
+}
 
-# Explicit low-cap / thin-book / memecoin base assets permanently hard-blocked
-# (unioned with config.blacklist.DEFAULT_BLACKLISTED_BASE_ASSETS).
-LOW_CAP_MEMECOIN_BASES = frozenset(
-    {
-        "ARIA", "AKE", "AGT", "ICNT", "BLESS", "FIGHT", "BULLA", "HANA",
-        "ACT", "WLFI", "VANA", "RIVER", "INIT", "PIEVERSE",
-        "LIGHT", "BARD", "XAU", "XAUT", "BLUR",
-    }
-    | set(DEFAULT_BLACKLISTED_BASE_ASSETS)
-)
+# Explicit low-cap / thin-book / memecoin base assets that must NEVER be
+# traded unless verified market_cap_usd > $500M AND 24h_volume_usd >= $50M
+# AND bid_ask_spread <= 0.04%. These are hard-blocked before entry and before
+# any atomic position flip, so zero scan cycles are wasted on them.
+LOW_CAP_MEMECOIN_BASES = frozenset({
+    "ARIA", "AKE", "AGT", "ICNT", "BLESS", "FIGHT", "BULLA", "HANA",
+    "ACT", "WLFI", "VANA", "RIVER", "INIT", "PIEVERSE",
+    "LIGHT", "BARD", "XAU", "XAUT", "BLUR",
+})
+MIN_MARKET_CAP_USD = 500_000_000.0
 MIN_24H_VOLUME_USD = 50_000_000.0
 MAX_SPREAD_PCT = 0.0004  # 0.04% bid-ask spread cap
 MIN_MARGIN_USDT = 5.0
@@ -85,8 +74,8 @@ def base_asset_of(symbol: str) -> str:
 
 
 def is_low_cap_memecoin(symbol: str) -> bool:
-    """True when a symbol is on the permanent blacklist or low-cap/meme blocklist."""
-    return is_blacklisted(symbol) or base_asset_of(symbol) in LOW_CAP_MEMECOIN_BASES
+    """True when a symbol's base asset is on the permanent low-cap/meme blocklist."""
+    return base_asset_of(symbol) in LOW_CAP_MEMECOIN_BASES
 
 
 def is_symbol_eligible(
@@ -100,22 +89,23 @@ def is_symbol_eligible(
     min_volume_24h_usd: float = MIN_24H_VOLUME_USD,
     max_spread_pct: float = MAX_SPREAD_PCT,
 ) -> tuple[bool, str]:
-    """Return ``(ok, reason)`` for the liquidity / $1B market-cap / blacklist gate."""
-    if is_blacklisted(symbol):
-        return False, BLOCKED_BLACKLIST_REASON
+    """Return ``(ok, reason)`` for the liquidity / blocklist gate."""
     ticker = normalize_ticker(symbol)
     blocked_set = {
         normalize_ticker(s) for s in (blocked or DEFAULT_BLOCKED_SYMBOLS)
     }
     if ticker in blocked_set:
-        return False, BLOCKED_BLACKLIST_REASON
+        return False, "symbol_blocked"
+    # Low-cap / memecoin hard block (never tradable unless verified liquid,
+    # which these sub-$500M names never are).
     if base_asset_of(ticker) in LOW_CAP_MEMECOIN_BASES:
-        return False, BLOCKED_BLACKLIST_REASON
-    cap_ok, cap_reason = is_market_cap_eligible(
-        market_cap_usd, min_market_cap_usd=enforce_min_market_cap_floor(min_market_cap_usd)
-    )
-    if not cap_ok:
-        return False, cap_reason
+        return False, "symbol_blocked_low_cap_memecoin"
+    try:
+        mc = float(market_cap_usd or 0.0)
+    except (TypeError, ValueError):
+        mc = 0.0
+    if mc <= float(min_market_cap_usd):
+        return False, "market_cap_below_500m"
     if volume_24h_usd is not None:
         try:
             vol = float(volume_24h_usd or 0.0)

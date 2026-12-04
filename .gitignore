@@ -37,8 +37,7 @@ Thumbs.db
 *.db
 *.db-shm
 *.db-wal
-data/*
-!data/coin_blacklist.json
+data/
 
 # Checkpoints
 breakout_checkpoints.sqlite*

@@ -1,4 +1,4 @@
-"""Database-backed coin universe reader, perpetual normalizer, hard >=$1B market cap & blacklist filter, and market-condition-aware Tier 1 / Tier 2 ranker."""
+"""Database-backed coin universe reader, perpetual normalizer, and >$500M market cap filter."""
 from __future__ import annotations
 
 import asyncio
@@ -10,22 +10,14 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import httpx
 
-from config.blacklist import (
-    BLOCKED_BLACKLIST_REASON,
-    BLOCKED_MARKET_CAP_REASON,
-    MIN_MARKET_CAP_USD,
-    enforce_min_market_cap_floor,
-    is_blacklisted,
-    is_market_cap_eligible,
-    log_blacklist_block,
-)
 from config.settings import get_settings
 from services.risk_guards import (
     LOW_CAP_MEMECOIN_BASES,
+    MIN_MARKET_CAP_USD,
     is_low_cap_memecoin,
     normalize_ticker,
 )
@@ -34,30 +26,11 @@ logger = logging.getLogger(__name__)
 
 MIN_LIVE_QUOTE_VOLUME_USD = 50_000_000.0
 MAX_SPREAD_PCT = 0.0004
-TIER_2_MIDCAP_MAX_USD = 10_000_000_000.0
-
-# Tier 1 high-liquidity majors (all still subject to >=$1B cap, blacklist, volume & spread rules).
-TIER_1_MAJORS: frozenset[str] = frozenset(
-    {
-        "BTC",
-        "ETH",
-        "SOL",
-        "BNB",
-        "XRP",
-        "ADA",
-        "AVAX",
-        "LINK",
-        "DOT",
-        "NEAR",
-        "LTC",
-        "DOGE",
-    }
-)
 
 
 @dataclass(frozen=True)
 class PerpetualCandidate:
-    """Eligible perpetual contract candidate (strictly >=$1B cap & non-blacklisted)."""
+    """Eligible perpetual contract candidate."""
     exchange: str
     base_asset: str
     perp_ccxt: str       # e.g. "BTC/USDT:USDT"
@@ -65,100 +38,6 @@ class PerpetualCandidate:
     market_type: str = "PERPETUAL"
     market_cap_usd: float = 0.0
     source: str = "db"
-    tier: str = "tier2_midcap"
-    quote_volume_usd: float = 0.0
-    spread_pct: float | None = None
-
-
-def classify_coin_tier(base_asset: str, market_cap_usd: float | None) -> str:
-    """Classify a symbol into ``tier1_major``, ``tier2_midcap`` (>=$1B), or ``ineligible``."""
-    base = str(base_asset or "").strip().upper()
-    if not base or is_blacklisted(base):
-        return "ineligible"
-    cap_ok, _ = is_market_cap_eligible(market_cap_usd)
-    if not cap_ok:
-        return "ineligible"
-    if base in TIER_1_MAJORS:
-        return "tier1_major"
-    return "tier2_midcap"
-
-
-def classify_market_regime(
-    *,
-    adx_15m: float = 0.0,
-    atr_pct_15m: float = 0.0,
-    spread_pct: float = 0.0,
-    momentum_impulse: bool = False,
-) -> str:
-    """Classify live market conditions into ``trending``, ``chop``, or ``neutral``.
-
-    * Trending / Expansion: ``adx_15m >= 22`` or expanding ``atr_pct_15m >= 0.45%``
-      or explicit momentum impulse (while spread remains tight <= 0.04%).
-    * Chop / Low-Vol / High-Noise: ``adx_15m < 20`` or compressed ``atr_pct_15m < 0.25%``
-      or wide spreads (> 0.03%).
-    """
-    adx = float(adx_15m or 0.0)
-    atr = float(atr_pct_15m or 0.0)
-    spread = float(spread_pct or 0.0)
-
-    if spread > MAX_SPREAD_PCT or spread > 0.0003:
-        return "chop"
-    if (adx >= 22.0 or atr >= 0.45 or momentum_impulse) and (atr == 0.0 or atr >= 0.25):
-        return "trending"
-    if adx < 20.0 or (atr > 0.0 and atr < 0.25):
-        return "chop"
-    return "neutral"
-
-
-def rank_universe_candidates(
-    candidates: Sequence[PerpetualCandidate],
-    *,
-    market_regime: str = "neutral",
-    expectancy_scores: Mapping[str, float] | None = None,
-) -> list[PerpetualCandidate]:
-    """Rank eligible ``>=$1B`` perpetual candidates according to live market regime.
-
-    * Strictly drops any blacklisted or sub-$1B candidate (zero exceptions).
-    * ``trending``: prioritizes eligible Tier 2 (``$1B-$10B`` mid-cap / lower-tier)
-      perpetuals ahead of Tier 1 majors where directional expansion is cleaner.
-    * ``chop``: prioritizes Tier 1 high-liquidity majors ahead of Tier 2 mid-caps.
-    * ``neutral``: balances RAG expectancy and liquidity across all ``>=$1B`` coins.
-    """
-    regime = str(market_regime or "neutral").strip().lower()
-    exp = expectancy_scores or {}
-
-    filtered: list[PerpetualCandidate] = []
-    for cand in candidates:
-        if is_blacklisted(cand.perp_ticker) or is_blacklisted(cand.base_asset):
-            continue
-        cap_ok, _ = is_market_cap_eligible(cand.market_cap_usd)
-        if not cap_ok:
-            continue
-        if str(cand.market_type or "PERPETUAL").upper() != "PERPETUAL":
-            continue
-        filtered.append(cand)
-
-    def _score(cand: PerpetualCandidate) -> tuple[float, float, float]:
-        tier = classify_coin_tier(cand.base_asset, cand.market_cap_usd)
-        mc = float(cand.market_cap_usd or 0.0)
-        in_midcap_band = MIN_MARKET_CAP_USD <= mc <= TIER_2_MIDCAP_MAX_USD
-        exp_val = float(exp.get(normalize_ticker(cand.perp_ticker), 0.0))
-        vol_val = float(cand.quote_volume_usd or 0.0)
-
-        if regime == "trending":
-            if tier == "tier2_midcap" and in_midcap_band:
-                tier_priority = 3.0
-            elif tier == "tier2_midcap":
-                tier_priority = 2.5
-            else:
-                tier_priority = 1.5
-            return (tier_priority, exp_val, vol_val or mc)
-        if regime == "chop":
-            tier_priority = 3.0 if tier == "tier1_major" else 1.0
-            return (tier_priority, exp_val, mc)
-        return (1.0, exp_val, vol_val or mc)
-
-    return sorted(filtered, key=_score, reverse=True)
 
 
 def normalize_to_perpetual(raw_symbol: str) -> tuple[str, str, str] | None:
@@ -418,25 +297,12 @@ class CoinUniverseService:
         )
         await self.market_cap_provider.refresh()
 
-        min_cap = enforce_min_market_cap_floor(
-            getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD)
-        )
+        min_cap = float(getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD) or MIN_MARKET_CAP_USD)
         eligible: list[PerpetualCandidate] = []
         seen: set[str] = set()
         rejected_count = 0
 
         for item in raw_candidates:
-            if is_blacklisted(item["raw_symbol"]):
-                rejected_count += 1
-                log_blacklist_block(
-                    item["raw_symbol"],
-                    broker=str(item.get("exchange") or "ALL"),
-                    side="SCAN",
-                    source="coin_universe_service",
-                    log=logger,
-                )
-                continue
-
             norm = normalize_to_perpetual(item["raw_symbol"])
             if not norm:
                 rejected_count += 1
@@ -444,41 +310,19 @@ class CoinUniverseService:
                 continue
 
             base_asset, perp_ccxt, perp_ticker = norm
-            if is_blacklisted(perp_ticker) or is_low_cap_memecoin(perp_ticker):
+            if is_low_cap_memecoin(perp_ticker):
                 rejected_count += 1
-                log_blacklist_block(
-                    perp_ticker,
-                    broker=str(item.get("exchange") or "ALL"),
-                    side="SCAN",
-                    source="coin_universe_service",
-                    log=logger,
-                )
-                continue
-
-            from services.volatility_guard import is_whipsaw_quarantined, log_whipsaw_block
-
-            q_hit, q_rec = is_whipsaw_quarantined(perp_ticker)
-            if q_hit:
-                rejected_count += 1
-                log_whipsaw_block(
-                    perp_ticker,
-                    broker=str(item.get("exchange") or "ALL"),
-                    side="SCAN",
-                    wick_ratio=float((q_rec or {}).get("wick_ratio") or 0.0),
-                    flip_rate=float((q_rec or {}).get("flip_rate") or 0.0),
-                    reason=str((q_rec or {}).get("reason") or "BLOCKED_HIGH_FLUCTUATION_WHIPSAW"),
-                    log=logger,
+                logger.info(
+                    f"Rejected {perp_ticker} ({item['source']}): low-cap/memecoin blocklist"
                 )
                 continue
 
             cap = self.market_cap_provider.get_market_cap(base_asset)
-            cap_ok, cap_reason = is_market_cap_eligible(cap, min_market_cap_usd=min_cap)
-            if not cap_ok:
+            if cap is None or cap <= min_cap:
                 rejected_count += 1
                 cap_str = f"${cap:,.0f}" if cap is not None else "missing/unverified"
                 logger.info(
-                    f"Rejected {perp_ticker} ({item['source']}): {cap_reason} "
-                    f"(market_cap={cap_str} < ${min_cap:,.0f})"
+                    f"Rejected {perp_ticker} ({item['source']}): market_cap={cap_str} <= ${min_cap:,.0f}"
                 )
                 continue
 
@@ -502,9 +346,8 @@ class CoinUniverseService:
                     perp_ccxt=perp_ccxt,
                     perp_ticker=perp_ticker,
                     market_type="PERPETUAL",
-                    market_cap_usd=float(cap),
+                    market_cap_usd=cap,
                     source=item["source"],
-                    tier=classify_coin_tier(base_asset, cap),
                 )
             )
 
@@ -570,9 +413,7 @@ class CoinUniverseService:
             auto-upserted into ``trade.db`` so it is tracked going forward.
         """
         skip = skip_ccxt or set()
-        min_cap = enforce_min_market_cap_floor(
-            getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD)
-        )
+        min_cap = float(getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD) or MIN_MARKET_CAP_USD)
         min_vol = float(getattr(self.settings, "min_live_quote_volume_usd", MIN_LIVE_QUOTE_VOLUME_USD))
         max_spread = float(getattr(self.settings, "max_spread_pct", MAX_SPREAD_PCT))
         min_depth = float(getattr(self.settings, "min_orderbook_depth_usd", 100_000.0))
@@ -637,18 +478,7 @@ class CoinUniverseService:
                 base_asset, perp_ccxt, perp_ticker = norm
                 if perp_ccxt in skip:
                     continue
-                if is_blacklisted(sym) or is_blacklisted(perp_ticker) or is_low_cap_memecoin(perp_ticker):
-                    log_blacklist_block(
-                        perp_ticker,
-                        broker=ex_id,
-                        side="SCAN",
-                        source="live_market_discovery",
-                        log=logger,
-                    )
-                    continue
-                from services.volatility_guard import is_whipsaw_quarantined
-
-                if is_whipsaw_quarantined(perp_ticker)[0]:
+                if is_low_cap_memecoin(perp_ticker):
                     continue
                 try:
                     quote_vol = float(tk.get("quoteVolume") or 0.0)
@@ -667,9 +497,8 @@ class CoinUniverseService:
                 if spread_pct > max_spread:
                     continue
                 cap = self.market_cap_provider.get_market_cap(base_asset)
-                cap_ok, _ = is_market_cap_eligible(cap, min_market_cap_usd=min_cap)
-                if not cap_ok:
-                    # Strict >=$1B gate: missing or sub-$1B market cap is rejected.
+                if cap is None or cap <= min_cap:
+                    # Strict >$500M gate: an unverifiable market cap is rejected.
                     continue
                 ranked.append(
                     {
@@ -686,9 +515,8 @@ class CoinUniverseService:
             ranked.sort(key=lambda x: x["quote_volume_usd"], reverse=True)
             for item in ranked[:max_candidates]:
                 cap = item["market_cap_usd"]
-                cap_ok, _ = is_market_cap_eligible(cap, min_market_cap_usd=min_cap)
-                if not cap_ok:
-                    # Unverifiable/sub-$1B market cap is never admitted live.
+                if cap is None or cap <= min_cap:
+                    # Unverifiable/sub-$500M market cap is never admitted live.
                     continue
                 source = "live_discovery:cap"
                 discovered.append(
@@ -700,9 +528,6 @@ class CoinUniverseService:
                         market_type="PERPETUAL",
                         market_cap_usd=float(cap or 0.0),
                         source=source,
-                        tier=classify_coin_tier(item["base_asset"], cap),
-                        quote_volume_usd=float(item.get("quote_volume_usd") or 0.0),
-                        spread_pct=float(item.get("spread_pct") or 0.0),
                     )
                 )
                 # Track newly discovered large-cap perpetuals for future cycles.
@@ -736,7 +561,7 @@ def upsert_live_whitelist_symbol(
     if not trade_db_path or not os.path.exists(trade_db_path):
         return False
     ticker = str(symbol).strip().upper()
-    if not ticker or is_blacklisted(ticker):
+    if not ticker:
         return False
     try:
         conn = sqlite3.connect(trade_db_path, timeout=10.0)
