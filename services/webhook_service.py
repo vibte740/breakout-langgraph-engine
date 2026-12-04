@@ -148,6 +148,38 @@ class WebhookService:
         if not self.settings.webhook_url:
             return {"success": False, "error": "Webhook URL not configured"}
 
+        # Hard zero-bypass coin blacklist & $1B market-cap gate (LIVE and DEMO).
+        from config.blacklist import (
+            BLOCKED_BLACKLIST_REASON,
+            is_blacklisted,
+            is_market_cap_eligible,
+            log_blacklist_block,
+        )
+
+        raw_sym = str(payload.get("symbol") or payload.get("perp_ticker") or "").strip()
+        is_reduce_only = bool(payload.get("reduce_only")) or str(
+            payload.get("action") or payload.get("side") or ""
+        ).strip().lower() in {"close", "exit", "flatten"}
+        if not is_reduce_only and is_blacklisted(raw_sym):
+            log_blacklist_block(
+                raw_sym,
+                broker=str(payload.get("exchange") or "ALL"),
+                side=str(payload.get("side") or ""),
+                source="webhook_service.send_signal",
+                log=logger,
+            )
+            return {"success": False, "error": BLOCKED_BLACKLIST_REASON}
+        if not is_reduce_only and payload.get("market_cap_usd") is not None:
+            cap_ok, cap_reason = is_market_cap_eligible(payload.get("market_cap_usd"))
+            if not cap_ok:
+                logger.warning(
+                    "WEBHOOK_BLOCKED_CAP | Broker=%s | Symbol=%s | Reason=%s",
+                    str(payload.get("exchange") or "ALL").upper(),
+                    raw_sym,
+                    cap_reason,
+                )
+                return {"success": False, "error": cap_reason}
+
         # Final policy + Qdrant veto guard for every direct webhook dispatch.
         origin = str(payload.get("origin") or "lg").strip().lower()
         requested_mode = str(payload.get("mode") or "LIVE").strip().upper()

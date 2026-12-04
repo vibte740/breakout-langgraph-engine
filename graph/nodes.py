@@ -50,6 +50,7 @@ from services.strategy_brain import (
     get_strategy_brain,
 )
 from services.webhook_service import WebhookService, get_webhook_service
+from services.trading_control import get_trading_control
 
 logger = logging.getLogger(__name__)
 
@@ -89,17 +90,44 @@ def _impulse_limits(settings: Any, direction: str) -> tuple[float, float]:
 # --- Node: Fetch Market Data ---
 async def fetch_market_data_node(state: CoinMonitorState) -> Command:
     """Fetch OHLCV and compute indicators for all symbols."""
+    from config.blacklist import (
+        BLOCKED_BLACKLIST_REASON,
+        is_blacklisted,
+        log_blacklist_block,
+    )
+
     settings = get_settings()
     symbols = state["symbols"]
-    
-    logger.info(f"Fetching market data for {len(symbols)} symbols")
-    
+    exchange_name = str(state.get("exchange", "") or settings.exchange_id)
+
+    market_data_dict: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+    allowed_symbols: list[str] = []
+    for sym in symbols:
+        if is_blacklisted(sym):
+            log_blacklist_block(
+                sym,
+                broker=exchange_name,
+                side="SCAN",
+                source="fetch_market_data_node",
+                log=logger,
+            )
+            errors[sym] = BLOCKED_BLACKLIST_REASON
+            market_data_dict[sym] = None
+            continue
+        allowed_symbols.append(sym)
+
+    if not allowed_symbols:
+        return update_bulk_state(state, market_data=market_data_dict, errors=errors)
+
+    logger.info(f"Fetching market data for {len(allowed_symbols)} symbols")
+
     market_service = await get_market_service()
     strategy_service = create_strategy_service(settings)
-    
+
     # 5m closed-candle confirmation + 15m bias/clear-path context.
     trigger_data = await market_service.fetch_all_market_data(
-        symbols=symbols,
+        symbols=allowed_symbols,
         primary_tf=settings.primary_timeframe,
         confirm_tf=settings.confirmation_timeframe,
         limit=160,
@@ -109,22 +137,19 @@ async def fetch_market_data_node(state: CoinMonitorState) -> Command:
     regime_results = await asyncio.gather(
         *[
             market_service.fetch_ohlcv(symbol, settings.regime_timeframe, 160)
-            for symbol in symbols
+            for symbol in allowed_symbols
         ],
         return_exceptions=True,
     )
-    regime_data = dict(zip(symbols, regime_results))
+    regime_data = dict(zip(allowed_symbols, regime_results))
 
-    market_data_dict = {}
-    errors = {}
-    
     def _closed_df(raw: list[list[float]]) -> pd.DataFrame:
         frame = market_service.ohlcv_to_dataframe(raw)
         if settings.use_closed_candles and len(frame) > 1:
             frame = frame.iloc[:-1]
         return frame
 
-    for symbol in symbols:
+    for symbol in allowed_symbols:
         primary_ohlcv, confirmation_ohlcv = trigger_data.get(symbol, ([], []))
         regime_ohlcv = regime_data.get(symbol)
         if isinstance(regime_ohlcv, Exception):
@@ -329,10 +354,35 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
         funding_guard_enabled=bool(getattr(settings, "funding_guard_enabled", True)),
     )
 
+    from config.blacklist import (
+        BLOCKED_BLACKLIST_REASON,
+        enforce_min_market_cap_floor,
+        is_blacklisted,
+        is_market_cap_eligible,
+        log_blacklist_block,
+    )
+
     breakout_signals = {}
     errors = dict(state.get("errors", {}))
     
     for symbol in symbols:
+        if is_blacklisted(symbol):
+            log_blacklist_block(
+                symbol,
+                broker=str(state.get("exchange", "") or settings.exchange_id),
+                side="EVAL",
+                source="evaluate_breakout_node",
+                log=logger,
+            )
+            record_candidate(
+                symbol=symbol,
+                exchange=state.get("exchange", ""),
+                stage="evaluate",
+                reason=BLOCKED_BLACKLIST_REASON,
+            )
+            breakout_signals[symbol] = None
+            errors[symbol] = BLOCKED_BLACKLIST_REASON
+            continue
         market_data = market_data_dict.get(symbol)
         status_reason = "no_market_data"
         status_direction = ""
@@ -430,12 +480,26 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             except Exception as spread_err:
                 logger.debug(f"Spread check skipped for {ticker}: {spread_err}")
             block_reason = ""
-            if ticker in blocked or is_low_cap_memecoin(ticker):
-                block_reason = "symbol_blocked"
-            elif market_cap <= float(getattr(settings, "min_market_cap_usd", MIN_MARKET_CAP_USD)):
-                block_reason = "market_cap_below_500m"
-            elif spread_pct is not None and spread_pct > float(getattr(settings, "max_spread_pct", 0.0004)):
-                block_reason = "bid_ask_spread_above_0.04pct"
+            if is_blacklisted(ticker) or ticker in blocked or is_low_cap_memecoin(ticker):
+                block_reason = BLOCKED_BLACKLIST_REASON
+                log_blacklist_block(
+                    ticker,
+                    broker=str(state.get("exchange", "") or settings.exchange_id),
+                    side=str(getattr(signal, "direction", "") or ""),
+                    source="evaluate_breakout_node",
+                    log=logger,
+                )
+            else:
+                cap_ok, cap_reason = is_market_cap_eligible(
+                    market_cap,
+                    min_market_cap_usd=enforce_min_market_cap_floor(
+                        getattr(settings, "min_market_cap_usd", MIN_MARKET_CAP_USD)
+                    ),
+                )
+                if not cap_ok:
+                    block_reason = cap_reason
+                elif spread_pct is not None and spread_pct > float(getattr(settings, "max_spread_pct", 0.0004)):
+                    block_reason = "bid_ask_spread_above_0.04pct"
             if block_reason:
                 status_reason = block_reason
                 gate_logger.bind(symbol=symbol, reason=block_reason).warning(
@@ -646,6 +710,27 @@ async def ai_gatekeeper_node(state: CoinMonitorState) -> Command:
     strategy = StrategyService()
 
     async def _evaluate(symbol: str, signal: Any) -> tuple[str, AIGatekeeperDecision | None]:
+        from config.blacklist import (
+            BLOCKED_BLACKLIST_REASON,
+            is_blacklisted,
+            log_blacklist_block,
+        )
+
+        if is_blacklisted(symbol):
+            log_blacklist_block(
+                symbol,
+                broker=str(state.get("exchange", "") or settings.exchange_id),
+                side=str(getattr(signal, "direction", "") or ""),
+                source="ai_gatekeeper_node",
+                log=logger,
+            )
+            return symbol, AIGatekeeperDecision(
+                symbol=symbol,
+                action="reject",
+                confidence=1.0,
+                reasoning=BLOCKED_BLACKLIST_REASON,
+                risk_factors=[BLOCKED_BLACKLIST_REASON],
+            )
         market_data = market_data_dict.get(symbol)
         if not market_data:
             return symbol, None
@@ -1142,6 +1227,14 @@ evaluate_1m_impulse_gate = evaluate_5m_impulse_gate
 async def execute_trade_node(state: CoinMonitorState) -> Command:
     """Create trade decisions and send to webhook for approved signals."""
     settings = get_settings()
+    control = get_trading_control()
+    if control.is_halted():
+        halt = control.status()
+        reason = f"trading_halted: {halt.get('reason') or 'manual stop'}"
+        logger.warning(f"TRADE DISPATCH BLOCKED | {reason}")
+        errors = dict(state.get("errors", {}))
+        errors["trading_halted"] = reason
+        return update_bulk_state(state, errors=errors)
     symbols = state["symbols"]
     market_data_dict = state["market_data"]
     breakout_signals = state["breakout_signals"]
@@ -1178,6 +1271,15 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         funding_guard_enabled=bool(getattr(settings, "funding_guard_enabled", True)),
     )
     
+    from config.blacklist import (
+        BLOCKED_BLACKLIST_REASON,
+        enforce_min_market_cap_floor,
+        is_blacklisted,
+        is_market_cap_eligible,
+        log_blacklist_block,
+        resolve_cached_market_cap_usd,
+    )
+
     for symbol in symbols:
         signal = breakout_signals.get(symbol)
         ai_decision = ai_decisions.get(symbol)
@@ -1185,6 +1287,50 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         
         if not signal or not signal.confirmed:
             trade_decisions[symbol] = None
+            continue
+
+        # Hard zero-bypass coin blacklist & $1B market-cap gate (LIVE and DEMO).
+        if is_blacklisted(symbol) or is_blacklisted(getattr(signal, "symbol", "")):
+            log_blacklist_block(
+                symbol,
+                broker=exchange_name,
+                side=str(getattr(signal, "direction", "") or ""),
+                source="execute_trade_node",
+                log=logger,
+            )
+            trade_decisions[symbol] = None
+            execution_results[symbol] = {
+                "success": False,
+                "error": BLOCKED_BLACKLIST_REASON,
+            }
+            errors[symbol] = BLOCKED_BLACKLIST_REASON
+            continue
+
+        exec_mc = float(
+            getattr(signal, "market_cap_usd", 0.0)
+            or state.get("market_cap_usd")
+            or 0.0
+        )
+        if exec_mc <= 0.0:
+            cached_mc = resolve_cached_market_cap_usd(symbol)
+            if cached_mc is not None:
+                exec_mc = cached_mc
+        cap_ok, cap_reason = is_market_cap_eligible(
+            exec_mc,
+            min_market_cap_usd=enforce_min_market_cap_floor(
+                getattr(settings, "min_market_cap_usd", MIN_MARKET_CAP_USD)
+            ),
+        )
+        if not cap_ok:
+            logger.warning(
+                "EXECUTE_BLOCKED_CAP | Broker=%s | Symbol=%s | Reason=%s",
+                str(exchange_name).upper(),
+                symbol,
+                cap_reason,
+            )
+            trade_decisions[symbol] = None
+            execution_results[symbol] = {"success": False, "error": cap_reason}
+            errors[symbol] = cap_reason
             continue
 
         # CENTRAL STRATEGY BRAIN decision is evaluated at the final pre-dispatch

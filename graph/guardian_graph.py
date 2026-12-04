@@ -1127,13 +1127,16 @@ def create_guardian_graph(
         #     exchange SL. Gated by MAX_FLIPS_PER_SYMBOL, a 10-minute minimum
         #     hold guard, and the >$500M market-cap universe.
         if flip_15m and roi < 0 and str(state.get("mode") or "live").strip().lower() == "live":
+            from config.blacklist import is_blacklisted, is_market_cap_eligible
+
             flips = int(_f(state.get("flip_count_for_symbol_session")))
             mc = _f(state.get("market_cap_usd"))
             age_flip_s = _f(state.get("position_age_seconds"), -1.0)
             flips_ok = flips < MAX_FLIPS_PER_SYMBOL
-            cap_ok = mc > MIN_MARKET_CAP_USD
+            cap_ok, _ = is_market_cap_eligible(mc)
+            not_bl = not is_blacklisted(state.get("symbol"))
             hold_ok = age_flip_s < 0 or age_flip_s >= FLIP_MIN_HOLD_SECONDS
-            if flips_ok and cap_ok and hold_ok:
+            if flips_ok and cap_ok and not_bl and hold_ok:
                 emergency = _llm_emergency_allowed(state)
                 return {
                     "zone": REGIME_FLIP_REVERSAL,
@@ -1925,13 +1928,29 @@ Respond with EXACT JSON only:
                 "notified": False,
             }
 
+        from config.blacklist import (
+            BLOCKED_BLACKLIST_REASON,
+            is_blacklisted,
+            is_market_cap_eligible,
+            log_blacklist_block,
+        )
+
         if mode != "live":
             return _gate("atomic flip only applies to LIVE positions")
         if not broker or not symbol or not old_side:
             return _gate("missing broker/symbol/side")
-        if mc <= MIN_MARKET_CAP_USD:
+        if is_blacklisted(symbol):
+            log_blacklist_block(
+                symbol,
+                broker=broker,
+                side=new_side,
+                source="guardian_graph.flip",
+            )
+            return _gate(BLOCKED_BLACKLIST_REASON)
+        cap_ok, cap_reason = is_market_cap_eligible(mc)
+        if not cap_ok:
             return _gate(
-                f"market cap unverified or <= ${MIN_MARKET_CAP_USD:,.0f} "
+                f"{cap_reason}: market cap unverified or < ${MIN_MARKET_CAP_USD:,.0f} "
                 f"(got {mc:,.0f})"
             )
         if flips >= MAX_FLIPS_PER_SYMBOL:

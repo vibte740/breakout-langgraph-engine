@@ -102,16 +102,41 @@ async def trading_intelligence_core_workflow_node(state: CoinMonitorState) -> di
     if not bool(getattr(settings, "intelligence_core_enabled", True)):
         return {}
 
+    from config.blacklist import (
+        BLOCKED_BLACKLIST_REASON,
+        is_blacklisted,
+        log_blacklist_block,
+    )
+
+    ai_decisions = dict(state.get("ai_decisions") or {})
+    breakout_signals = dict(state.get("breakout_signals") or {})
+    market_data_dict = state.get("market_data") or {}
+    broker = str(state.get("exchange") or "binance").lower()
+
+    # Zero-bypass blacklist check runs BEFORE DEMO short-circuit or LLM runner.
+    blacklist_updated = False
+    for sym, dec in list(ai_decisions.items()):
+        if dec is not None and is_blacklisted(sym):
+            sig_obj = breakout_signals.get(sym)
+            log_blacklist_block(
+                sym,
+                broker=broker,
+                side=str(getattr(sig_obj, "direction", "") or ""),
+                source="trading_intelligence_core_workflow_node",
+                log=logger,
+            )
+            dec.action = "reject"
+            dec.confidence = 1.0
+            dec.reasoning = BLOCKED_BLACKLIST_REASON
+            blacklist_updated = True
+
     mode = str(state.get("mode") or "LIVE").strip().upper()
     origin = str(state.get("origin") or "").strip().lower()
     if (mode == "DEMO" or origin == "lg_demo_trainer") and bool(
         getattr(settings, "skip_llm_for_demo", True)
     ):
-        return {}
+        return {"ai_decisions": ai_decisions} if blacklist_updated else {}
 
-    ai_decisions = dict(state.get("ai_decisions") or {})
-    breakout_signals = dict(state.get("breakout_signals") or {})
-    market_data_dict = state.get("market_data") or {}
     approved_syms = [
         sym
         for sym, dec in ai_decisions.items()
@@ -121,7 +146,7 @@ async def trading_intelligence_core_workflow_node(state: CoinMonitorState) -> di
         and getattr(breakout_signals.get(sym), "confirmed", False)
     ]
     if not approved_syms:
-        return {}
+        return {"ai_decisions": ai_decisions} if blacklist_updated else {}
 
     from graph.intelligence_core_graph import (
         build_market_snapshot,
@@ -130,7 +155,6 @@ async def trading_intelligence_core_workflow_node(state: CoinMonitorState) -> di
     )
 
     runner = await get_intelligence_core_runner(settings=settings)
-    broker = str(state.get("exchange") or "binance").lower()
     avail_margin = float(state.get("live_available_usdt") or 25.0)
     updated_decisions = dict(ai_decisions)
     updated_signals = dict(breakout_signals)
@@ -388,12 +412,58 @@ class BreakoutEngine:
         if not self.app:
             raise RuntimeError("Engine not initialized. Call initialize() first.")
 
+        from config.blacklist import (
+            BLOCKED_BLACKLIST_REASON,
+            is_blacklisted,
+            is_market_cap_eligible,
+            log_blacklist_block,
+        )
+
         settings = get_settings()
         thread_id = build_coin_thread_id(
             exchange=candidate.exchange,
             perp_symbol=candidate.perp_ccxt,
             timeframe=settings.primary_timeframe,
         )
+
+        if is_blacklisted(candidate.perp_ccxt) or is_blacklisted(
+            getattr(candidate, "perp_ticker", "")
+        ):
+            log_blacklist_block(
+                getattr(candidate, "perp_ticker", "") or candidate.perp_ccxt,
+                broker=candidate.exchange,
+                side="CYCLE",
+                source="BreakoutEngine.run_coin_cycle",
+                log=logger,
+            )
+            blocked_state = create_initial_state(
+                symbols=[candidate.perp_ccxt],
+                skip_hourly_scan=True,
+                is_monitor_cycle=True,
+                thread_id=thread_id,
+                exchange=candidate.exchange,
+                market_type="PERPETUAL",
+                market_cap_usd=float(getattr(candidate, "market_cap_usd", 0.0) or 0.0),
+            )
+            blocked_state["errors"] = {candidate.perp_ccxt: BLOCKED_BLACKLIST_REASON}
+            return blocked_state
+
+        cap_ok, cap_reason = is_market_cap_eligible(
+            getattr(candidate, "market_cap_usd", None)
+        )
+        if not cap_ok:
+            blocked_state = create_initial_state(
+                symbols=[candidate.perp_ccxt],
+                skip_hourly_scan=True,
+                is_monitor_cycle=True,
+                thread_id=thread_id,
+                exchange=candidate.exchange,
+                market_type="PERPETUAL",
+                market_cap_usd=float(getattr(candidate, "market_cap_usd", 0.0) or 0.0),
+            )
+            blocked_state["errors"] = {candidate.perp_ccxt: cap_reason}
+            return blocked_state
+
         cfg = {"configurable": {"thread_id": thread_id}}
 
         # Restore per-coin cooldown & position history from AsyncSqliteSaver
@@ -484,6 +554,7 @@ class BreakoutEngine:
         from services.opportunity_hunter import get_opportunity_hunter
         from services.self_improvement_loop import get_self_improvement_loop
         from services.strategy_brain import get_strategy_brain
+        from services.trading_control import get_trading_control
         from services.replenishment import (
             ACTIVE_BROKERS,
             ReplenishTracker,
@@ -513,6 +584,7 @@ class BreakoutEngine:
         prev_open = 0
         stop_event = asyncio.Event()
         brain = get_strategy_brain()
+        control = get_trading_control()
         last_brain_version: int | None = None
 
         logger.info(
@@ -533,6 +605,14 @@ class BreakoutEngine:
             """Every ~1s: sync live positions and enforce the persistent $0.80 floor."""
             while not stop_event.is_set():
                 try:
+                    if control.is_halted():
+                        try:
+                            await asyncio.wait_for(
+                                stop_event.wait(), timeout=max(0.5, fast_interval)
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
                     ms = await get_market_service()
                     sync = await pos_monitor.sync_live_positions(ms)
                     live_counts = await fetch_live_broker_counts(settings)
@@ -811,6 +891,27 @@ class BreakoutEngine:
                 cycles += 1
                 reset_cycle()
                 cycle_started = time.monotonic()
+                # Operator halt: do not scan, evaluate or dispatch anything.
+                # The Telegram control bot stays alive to accept /resume.
+                if control.is_halted():
+                    halt = control.status()
+                    loguru_logger.warning(
+                        "TRADING_HALTED | cycle={cycle} skipped | reason={reason} | "
+                        "send /resume to Telegram to restart",
+                        cycle=cycles,
+                        reason=halt.get("reason") or "manual stop",
+                    )
+                    try:
+                        write_heartbeat()
+                    except Exception as hb_err:
+                        loguru_logger.warning("Heartbeat write error: {err}", err=str(hb_err))
+                    try:
+                        await asyncio.wait_for(
+                            stop_event.wait(), timeout=min(5.0, max(1.0, flat_interval))
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
                 # CENTRAL STRATEGY BRAIN: force a hot-reload read every cycle.
                 # Routine tuning of data/brain_policy.json applies on the next
                 # tick without a restart or code edit.

@@ -52,8 +52,17 @@ def score_candidate_ev(
     snap15: Any,
     snap1h: Any,
     risk_reward: float,
+    tier: str = "",
+    market_regime: str = "",
+    market_cap_usd: float = 0.0,
 ) -> float:
-    """Rank candidate setups by expected value (EV) and momentum/mean-reversion strength."""
+    """Rank candidate setups by expected value (EV), momentum, and market-aware tiering.
+
+    Under trending/expansion conditions, eligible Tier 2 (>=$1B, especially $1B-$10B)
+    perpetuals receive an allocation priority boost when HTF structure aligns.
+    Under chop/low-volatility conditions, Tier 1 high-liquidity majors are favored
+    and Tier 2 mid-caps receive a selectivity penalty.
+    """
     regime_base = {
         "Breakout": 3.0,
         "Pullback": 2.4,
@@ -74,7 +83,24 @@ def score_candidate_ev(
     alignment_bonus = 0.75 if htf_aligned else 0.0
     momentum_term = min(2.0, (max(adx15, adx5) / 25.0)) + 0.45 * max(vol15, vol5)
     rr_term = min(2.0, max(0.0, float(risk_reward)))
-    return round(regime_base + alignment_bonus + momentum_term + rsi_edge + rr_term, 4)
+
+    tier_adj = 0.0
+    t_norm = str(tier or "").strip().lower()
+    m_regime = str(market_regime or "").strip().lower()
+    if t_norm and m_regime:
+        if m_regime == "trending":
+            if t_norm == "tier2_midcap" and htf_aligned:
+                mc = float(market_cap_usd or 0.0)
+                tier_adj = 0.85 if 1_000_000_000.0 <= mc <= 10_000_000_000.0 else 0.55
+            elif t_norm == "tier1_major" and htf_aligned:
+                tier_adj = 0.25
+        elif m_regime == "chop":
+            if t_norm == "tier1_major":
+                tier_adj = 0.50
+            elif t_norm == "tier2_midcap":
+                tier_adj = -0.65
+
+    return round(regime_base + alignment_bonus + momentum_term + rsi_edge + rr_term + tier_adj, 4)
 
 
 def format_supervisor_log(
@@ -294,6 +320,15 @@ class OpportunityHunter:
     # ------------------------------------------------------------------
     async def tick(self) -> dict[str, Any]:
         async with self._tick_lock:
+            from services.trading_control import get_trading_control
+
+            control = get_trading_control()
+            if control.is_halted():
+                logger.info(
+                    "HUNTER_PAUSED | trading halted (%s); no new entries",
+                    control.status().get("reason") or "manual stop",
+                )
+                return {"status": "halted", "opened": [], "reason": "trading_halted"}
             now = self.clock()
             positions = await self._list_live_positions()
             open_count = len(positions)
@@ -409,6 +444,33 @@ class OpportunityHunter:
             for ev_score, _vol, cand, regime, signal, market_data in ranked:
                 broker = str(getattr(cand, "exchange", "") or "").lower()
                 if deficit.get(broker, 0) <= 0:
+                    continue
+                from config.blacklist import (
+                    is_blacklisted,
+                    is_market_cap_eligible,
+                    log_blacklist_block,
+                )
+
+                cand_sym = str(getattr(cand, "perp_ticker", "") or getattr(signal, "symbol", ""))
+                if is_blacklisted(cand_sym) or is_blacklisted(getattr(cand, "perp_ccxt", "")):
+                    log_blacklist_block(
+                        cand_sym,
+                        broker=broker,
+                        side=str(getattr(signal, "direction", "") or ""),
+                        source="opportunity_hunter.tick",
+                        log=logger,
+                    )
+                    continue
+                cap_ok, cap_reason = is_market_cap_eligible(
+                    getattr(cand, "market_cap_usd", None)
+                )
+                if not cap_ok:
+                    logger.info(
+                        "HUNTER_SKIP | %s | %s | %s",
+                        broker.upper(),
+                        cand_sym,
+                        cap_reason,
+                    )
                     continue
                 self._regime_counts[regime] = self._regime_counts.get(regime, 0) + 1
                 # CENTRAL STRATEGY BRAIN: the hunter consults the same
@@ -856,6 +918,43 @@ class OpportunityHunter:
         self, candidate: Any, *, aggressive_flat: bool = False
     ) -> tuple[str, Any, Any, float] | None:
         """Evaluate one candidate through Breakout → Pullback → Range (+ 5m aggressive flat fallback)."""
+        from config.blacklist import (
+            is_blacklisted,
+            is_market_cap_eligible,
+            log_blacklist_block,
+        )
+
+        cand_sym = str(
+            getattr(candidate, "perp_ticker", "")
+            or getattr(candidate, "perp_ccxt", "")
+            or getattr(candidate, "base_asset", "")
+        )
+        cand_broker = str(getattr(candidate, "exchange", "") or "UNKNOWN")
+        if (
+            is_blacklisted(cand_sym)
+            or is_blacklisted(getattr(candidate, "perp_ccxt", ""))
+            or is_blacklisted(getattr(candidate, "base_asset", ""))
+        ):
+            log_blacklist_block(
+                cand_sym,
+                broker=cand_broker,
+                side="SCAN",
+                source="opportunity_hunter.evaluate_candidate",
+                log=logger,
+            )
+            return None
+        cand_cap = getattr(candidate, "market_cap_usd", None)
+        if cand_cap is not None:
+            cap_ok, cap_reason = is_market_cap_eligible(cand_cap)
+            if not cap_ok:
+                logger.info(
+                    "HUNTER_SKIP | %s | %s | %s",
+                    cand_broker.upper(),
+                    cand_sym,
+                    cap_reason,
+                )
+                return None
+
         await self._ensure_services()
         from models.state import BreakoutSignal, MarketData, OHLCV
         from services.live_position_guardian import build_timeframe_snapshot
@@ -1153,6 +1252,32 @@ class OpportunityHunter:
         blended_rr = levels.tp1_roi_pct / max(levels.sl_roi_pct, 1e-9)
         if blended_rr < min_rr:
             return None
+        from services.coin_universe_service import (
+            classify_coin_tier,
+            classify_market_regime,
+        )
+
+        cand_base = str(getattr(candidate, "base_asset", "") or ticker.replace("USDT", ""))
+        cand_mc = float(getattr(candidate, "market_cap_usd", 0.0) or 0.0)
+        cand_tier = getattr(candidate, "tier", "") or classify_coin_tier(cand_base, cand_mc or None)
+        cand_spread = float(getattr(candidate, "spread_pct", 0.0) or 0.0)
+        mkt_regime = classify_market_regime(
+            adx_15m=float(getattr(snap15, "adx", 0.0) or 0.0),
+            atr_pct_15m=float(getattr(snap15, "atr_pct", 0.0) or 0.0),
+            spread_pct=cand_spread,
+            momentum_impulse=(regime == "Breakout"),
+        )
+        # In Chop / Low-Volatility regimes, tighten Tier 2 selectivity: require
+        # stronger volume confirmation (>= 1.8x) and higher-timeframe alignment.
+        if mkt_regime == "chop" and cand_tier == "tier2_midcap":
+            htf_ok = (
+                (_f(getattr(snap1h, "ema20", 0.0)) > _f(getattr(snap1h, "ema50", 0.0)))
+                if direction == "long"
+                else (_f(getattr(snap1h, "ema20", 0.0)) < _f(getattr(snap1h, "ema50", 0.0)))
+            )
+            if float(getattr(snap15, "volume_ratio", 0.0) or 0.0) < 1.8 or not htf_ok:
+                return None
+
         ev_score = score_candidate_ev(
             regime=regime,
             direction=direction,
@@ -1160,6 +1285,9 @@ class OpportunityHunter:
             snap15=snap15,
             snap1h=snap1h,
             risk_reward=blended_rr,
+            tier=cand_tier,
+            market_regime=mkt_regime,
+            market_cap_usd=cand_mc,
         )
         signal = BreakoutSignal(
             symbol=symbol,
@@ -1412,6 +1540,35 @@ class OpportunityHunter:
         self, candidate: Any, signal: Any, market_data: Any, *, is_flat: bool = False
     ) -> dict[str, Any]:
         """Execute with error diagnosis, fail-safe ISOLATED margin abort, and one retry."""
+        from config.blacklist import (
+            BLOCKED_BLACKLIST_REASON,
+            is_blacklisted,
+            is_market_cap_eligible,
+            log_blacklist_block,
+        )
+
+        sym = str(
+            getattr(candidate, "perp_ticker", "")
+            or getattr(candidate, "perp_ccxt", "")
+            or getattr(signal, "symbol", "")
+        )
+        broker = str(getattr(candidate, "exchange", "") or "UNKNOWN")
+        side = str(getattr(signal, "direction", "") or "")
+        if is_blacklisted(sym) or is_blacklisted(getattr(signal, "symbol", "")):
+            log_blacklist_block(
+                sym,
+                broker=broker,
+                side=side,
+                source="opportunity_hunter._execute_with_retry",
+                log=logger,
+            )
+            return {"ok": False, "error": BLOCKED_BLACKLIST_REASON}
+        cand_cap = getattr(candidate, "market_cap_usd", None)
+        if cand_cap is not None:
+            cap_ok, cap_reason = is_market_cap_eligible(cand_cap)
+            if not cap_ok:
+                return {"ok": False, "error": cap_reason}
+
         for attempt in range(2):
             try:
                 raw = await self._execute(candidate, signal, market_data)

@@ -206,15 +206,42 @@ def run_deterministic_prefilter(
     hard-RAG-vetoed candidates before spending any LLM tokens, while never
     over-blocking valid liquid setups.
     """
+    from config.blacklist import (
+        BLOCKED_BLACKLIST_REASON,
+        BLOCKED_MARKET_CAP_REASON,
+        MIN_MARKET_CAP_USD,
+        enforce_min_market_cap_floor,
+        is_blacklisted,
+        is_market_cap_eligible,
+        log_blacklist_block,
+    )
+
     cfg = settings or get_settings()
     reasons: list[str] = []
     warnings: list[str] = []
 
     sym = _norm_symbol(symbol)
+    if is_blacklisted(symbol) or is_blacklisted(sym):
+        log_blacklist_block(
+            symbol or sym,
+            broker=str(market_snapshot.get("broker") or "ALL"),
+            side=_norm_side(side),
+            source="intelligence_core.run_deterministic_prefilter",
+            log=logger,
+        )
+        return {
+            "passed": False,
+            "symbol": sym,
+            "side": _norm_side(side),
+            "reasons": [BLOCKED_BLACKLIST_REASON],
+            "warnings": [],
+            "stage": "deterministic_prefilter",
+        }
+
     blocked_raw = str(getattr(cfg, "blocked_symbols", "") or "")
     blocked_set = {x.strip().upper() for x in blocked_raw.split(",") if x.strip()}
     if sym and sym in blocked_set:
-        reasons.append("blocked_symbol")
+        reasons.append(BLOCKED_BLACKLIST_REASON)
 
     if float(symbol_cooldown_remaining_s or 0.0) > 0:
         reasons.append(f"post_close_cooldown:{int(symbol_cooldown_remaining_s)}s")
@@ -225,10 +252,14 @@ def run_deterministic_prefilter(
     if spread > 0 and max_spread > 0 and spread > max(max_spread * 2.5, 0.0015):
         reasons.append(f"wide_spread:{spread:.5f}")
 
-    mcap = _f(market_snapshot.get("market_cap_usd"), 0.0)
-    min_mcap = _f(getattr(cfg, "min_market_cap_usd", 500_000_000.0), 500_000_000.0)
-    if mcap > 0 and min_mcap > 0 and mcap < min_mcap:
-        reasons.append(f"low_market_cap:{mcap:.0f}")
+    mcap_raw = market_snapshot.get("market_cap_usd")
+    min_mcap = enforce_min_market_cap_floor(
+        _f(getattr(cfg, "min_market_cap_usd", MIN_MARKET_CAP_USD), MIN_MARKET_CAP_USD)
+    )
+    if mcap_raw is not None:
+        cap_ok, cap_reason = is_market_cap_eligible(mcap_raw, min_market_cap_usd=min_mcap)
+        if not cap_ok:
+            reasons.append(cap_reason)
 
     vol24 = _f(market_snapshot.get("volume_24h_usd"), 0.0)
     min_vol24 = _f(getattr(cfg, "min_24h_volume_usd", 50_000_000.0), 50_000_000.0)
@@ -1167,9 +1198,34 @@ class IntelligenceCoreRunner:
         *,
         thread_id: str | None = None,
     ) -> IntelligenceCoreState:
-        app = await self.initialize()
-        sym = _norm_symbol(state.get("symbol"))
+        from config.blacklist import (
+            BLOCKED_BLACKLIST_REASON,
+            is_blacklisted,
+            log_blacklist_block,
+        )
+
+        raw_sym = str(state.get("symbol") or "")
+        sym = _norm_symbol(raw_sym)
         broker = str(state.get("broker") or "binance").lower()
+        if is_blacklisted(raw_sym) or is_blacklisted(sym):
+            log_blacklist_block(
+                raw_sym or sym,
+                broker=broker,
+                side=_norm_side(state.get("candidate_side")),
+                source="IntelligenceCoreRunner.ainvoke",
+                log=logger,
+            )
+            return {
+                **state,
+                "core_decision": {
+                    "final_decision": "SKIP",
+                    "confidence": 1.0,
+                    "core_reasoning": BLOCKED_BLACKLIST_REASON,
+                    "reason": BLOCKED_BLACKLIST_REASON,
+                },
+            }
+
+        app = await self.initialize()
         tid = thread_id or f"intel_core:{broker}:{sym}:{int(time.time() // 60)}"
         cfg = {"configurable": {"thread_id": tid}}
         return await app.ainvoke(state, config=cfg)

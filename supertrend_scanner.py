@@ -85,7 +85,21 @@ def get_whitelist_symbols() -> List[str]:
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
         cur.execute("SELECT symbol FROM live_symbol_whitelist WHERE enabled=1")
-        symbols = [row[0] for row in cur.fetchall()]
+        from config.blacklist import is_blacklisted, log_blacklist_block
+
+        raw_symbols = [row[0] for row in cur.fetchall()]
+        symbols = []
+        for sym in raw_symbols:
+            if is_blacklisted(sym):
+                log_blacklist_block(
+                    sym,
+                    broker="BINANCE",
+                    side="SCAN",
+                    source="supertrend_scanner",
+                    log=log,
+                )
+                continue
+            symbols.append(sym)
         conn.close()
         log.info(f"Loaded {len(symbols)} symbols from whitelist")
         return symbols
