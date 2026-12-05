@@ -48,6 +48,7 @@ async def wake_and_force_scan(
     controller: Any | None = None,
     now_utc: datetime | None = None,
     wait_timeout_sec: float = 1.5,
+    skip_new_entries: bool = False,
 ) -> dict[str, Any]:
     """Unstick loops, clear stale scan/entry locks, and launch an immediate live scan.
 
@@ -115,7 +116,10 @@ async def wake_and_force_scan(
     action_tag = "NO_HUNTER"
     status_out = "triggered"
 
-    if hunter is not None:
+    if skip_new_entries:
+        action_tag = "CLOSE_ALL_NO_NEW_ENTRIES"
+        status_out = "triggered"
+    elif hunter is not None:
         async def _run_background_scan() -> dict[str, Any]:
             nonlocal open_before, candidates_scanned, orders_dispatched, action_tag
             try:
@@ -205,7 +209,16 @@ def create_internal_control_app(
         provided = request.headers.get("X-Webhook-Secret") or request.headers.get("x-webhook-secret")
         if not _secret_ok(provided, expected_secret):
             return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
-        res = await wake_and_force_scan(hunter=hunter, controller=controller)
+        try:
+            req_body = await request.json()
+        except Exception:
+            req_body = {}
+        skip_new = bool(req_body.get("skip_new_entries", False)) if isinstance(req_body, dict) else False
+        res = await wake_and_force_scan(
+            hunter=hunter,
+            controller=controller,
+            skip_new_entries=skip_new,
+        )
         return web.json_response(res, status=200)
 
     app = web.Application()

@@ -97,3 +97,15 @@ async def test_wake_and_force_scan_returns_quickly_on_slow_scan():
     # Let the detached background task finish cleanly
     await asyncio.sleep(1.1)
     assert hunter.tick_called is True
+
+
+@pytest.mark.asyncio
+async def test_wake_and_force_scan_skip_new_entries_does_not_open_trades():
+    from services.internal_control_server import wake_and_force_scan
+
+    hunter = _FakeHunter()
+    res = await wake_and_force_scan(hunter=hunter, skip_new_entries=True)
+    assert res["status"] == "triggered"
+    assert res["action"] == "CLOSE_ALL_NO_NEW_ENTRIES"
+    assert res["orders_dispatched"] == []
+    assert hunter.tick_called is False
