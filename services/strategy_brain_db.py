@@ -104,8 +104,7 @@ def default_strategy_b_config() -> dict[str, Any]:
     cfg.update(
         {
             "strategy_id": STRATEGY_B_ID,
-            "allowed_sides": ["SHORT"],
-            "long_entries_block_reason": "long_entries_disabled_downtrend",
+            "allowed_sides": ["LONG", "SHORT"],
             "timed_positive_exit_enabled": True,
             "timed_positive_max_minutes": 45.0,
             "timed_positive_max_bars": 3,

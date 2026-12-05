@@ -51,10 +51,27 @@ def test_unified_entry_gate_blocks_rogue_scanner_long_and_duplicates(tmp_path, m
     clear_hourly_loss_tracker()
     clear_entry_inflight_locks()
     brain = StrategyBrainDB(db_path=tmp_path / "brain.sqlite")
-    brain.stop_and_switch_strategy("strategy_baseline", STRATEGY_B_ID, reason="SHORT-only test")
+    brain.stop_and_switch_strategy("strategy_baseline", STRATEGY_B_ID, reason="Bidirectional + override test")
     monkeypatch.setattr("services.strategy_brain_db.get_strategy_brain_db", lambda: brain)
 
-    # 1. Rogue SCANNER LONG blocked when allowed_sides=['SHORT']
+    # 0. Default strategy_b allows both LONG and SHORT
+    res_long_default = evaluate_unified_entry_gate(
+        "SOLUSDT",
+        side="LONG",
+        broker="okx",
+        source="SCANNER",
+        open_positions=[],
+        now_utc=datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc),
+    )
+    assert res_long_default["approved"] is True
+
+    # 1. Explicit SHORT-only config still blocks rogue SCANNER LONG
+    brain.register_strategy(
+        STRATEGY_B_ID,
+        "Strategy B (SHORT-only override)",
+        {"allowed_sides": ["SHORT"], "long_entries_block_reason": "long_entries_disabled_downtrend"},
+        status="ACTIVE",
+    )
     res_long = evaluate_unified_entry_gate(
         "SOLUSDT",
         side="LONG",
