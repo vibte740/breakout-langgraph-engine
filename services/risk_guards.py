@@ -358,7 +358,7 @@ def check_lightweight_fluctuation(
         if (rng / o) > 0.015:
             return False, "high_fluctuation_wick_chaos"
 
-    # 3. Heavy wicks (wick > 0.55 * range on >= 60% of last 10 closed bars)
+    # 3. Heavy wicks (wick > 0.68 * range on >= 70% of last 10 closed bars)
     last10 = bars[-10:]
     valid_bars = 0
     heavy_wick_bars = 0
@@ -368,9 +368,9 @@ def check_lightweight_fluctuation(
             continue
         valid_bars += 1
         wick = max(0.0, h - max(o, c)) + max(0.0, min(o, c) - l)
-        if wick > 0.55 * rng:
+        if wick > 0.68 * rng:
             heavy_wick_bars += 1
-    if valid_bars >= 5 and (heavy_wick_bars / valid_bars) >= 0.60:
+    if valid_bars >= 5 and (heavy_wick_bars / valid_bars) >= 0.70:
         return False, "high_fluctuation_wick_chaos"
 
     # 4. Opposite-side spike near Entry/SL on last 3 closed candles

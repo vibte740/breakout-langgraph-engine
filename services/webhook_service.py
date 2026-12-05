@@ -1,13 +1,16 @@
 """Async webhook service for sending trade signals to external trading bot."""
 import asyncio
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any
 import urllib.parse
+import uuid
 
 import httpx
 from tenacity import (
@@ -29,6 +32,101 @@ from services.risk_guards import (
 )
 
 logger = logging.getLogger(__name__)
+
+UTC3_TZ = timezone(timedelta(hours=3))
+DEFAULT_REDIS_QUEUE_TTL_SEC = 240.0
+DEFAULT_MAX_PRICE_DRIFT_PCT = 0.60
+DEFAULT_MAX_ATR_CHASE = 1.2
+
+_PRODUCER_DEDUP_LOCK = threading.Lock()
+_PRODUCER_IDEMP_SEEN: dict[str, float] = {}
+
+
+def clear_producer_idempotency_cache() -> None:
+    """Clear local producer-side idempotency cache (used in tests)."""
+    with _PRODUCER_DEDUP_LOCK:
+        _PRODUCER_IDEMP_SEEN.clear()
+
+
+def build_redis_queue_envelope(
+    payload: dict[str, Any],
+    *,
+    broker: str = "",
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Build deterministic Redis queue metadata for an approved LangGraph setup."""
+    from services.risk_guards import normalize_base_asset
+
+    dt_now = now_utc or datetime.now(timezone.utc)
+    if dt_now.tzinfo is None:
+        dt_now = dt_now.replace(tzinfo=timezone.utc)
+    now_ts = dt_now.timestamp()
+
+    ttl_sec = float(
+        payload.get("queue_ttl_sec")
+        or os.getenv("REDIS_QUEUE_SIGNAL_TTL_SEC", str(DEFAULT_REDIS_QUEUE_TTL_SEC))
+        or DEFAULT_REDIS_QUEUE_TTL_SEC
+    )
+    ttl_sec = max(30.0, min(600.0, ttl_sec))
+    exp_dt = dt_now + timedelta(seconds=ttl_sec)
+
+    b_norm = str(broker or payload.get("broker") or payload.get("exchange") or "all").strip().lower() or "all"
+    sym_base = normalize_base_asset(str(payload.get("symbol") or payload.get("perp_ticker") or ""))
+    side_raw = str(payload.get("side") or payload.get("direction") or "").strip().upper()
+    side_norm = "LONG" if side_raw in {"LONG", "BUY"} else "SHORT" if side_raw in {"SHORT", "SELL"} else side_raw or "UNK"
+
+    raw_candle_ts = payload.get("close_ts") or payload.get("candle_ts")
+    try:
+        candle_sec = float(raw_candle_ts)
+        if candle_sec > 1e12:
+            candle_sec /= 1000.0
+    except (TypeError, ValueError):
+        candle_sec = now_ts
+    # Bucket to 5-minute candle window for deterministic idempotency
+    candle_bucket = int(candle_sec // 300) * 300
+
+    idempotency_key = str(
+        payload.get("idempotency_key")
+        or f"lg:{b_norm}:{sym_base}:{side_norm}:{candle_bucket}"
+    ).strip()
+    signal_id = str(payload.get("signal_id") or f"sig-{uuid.uuid4().hex[:12]}").strip()
+
+    ref_price_raw = (
+        payload.get("setup_reference_price")
+        or payload.get("entry_price")
+        or payload.get("breakout_close")
+        or payload.get("price")
+        or 0.0
+    )
+    try:
+        ref_price = float(ref_price_raw or 0.0)
+    except (TypeError, ValueError):
+        ref_price = 0.0
+
+    max_drift = float(
+        payload.get("max_price_drift_pct")
+        or os.getenv("REDIS_QUEUE_MAX_PRICE_DRIFT_PCT", str(DEFAULT_MAX_PRICE_DRIFT_PCT))
+        or DEFAULT_MAX_PRICE_DRIFT_PCT
+    )
+    max_atr_chase = float(
+        payload.get("max_atr_chase")
+        or os.getenv("REDIS_QUEUE_MAX_ATR_CHASE", str(DEFAULT_MAX_ATR_CHASE))
+        or DEFAULT_MAX_ATR_CHASE
+    )
+
+    return {
+        "queue_mode": "redis",
+        "idempotency_key": idempotency_key,
+        "signal_id": signal_id,
+        "enqueued_at_ts": round(now_ts, 3),
+        "expires_at_ts": round(exp_dt.timestamp(), 3),
+        "queue_ttl_sec": round(ttl_sec, 1),
+        "enqueued_at_utc3": dt_now.astimezone(UTC3_TZ).isoformat(timespec="seconds"),
+        "expires_at_utc3": exp_dt.astimezone(UTC3_TZ).isoformat(timespec="seconds"),
+        "setup_reference_price": ref_price,
+        "max_price_drift_pct": round(max_drift, 4),
+        "max_atr_chase": round(max_atr_chase, 4),
+    }
 
 
 class WebhookService:
@@ -342,6 +440,19 @@ class WebhookService:
             }
             if self.settings.webhook_secret:
                 payload = {**payload, "secret": self.settings.webhook_secret}
+
+            # Enrich non-reduce-only LangGraph entries with unified Redis queue metadata & idempotency.
+            if not is_reduce_only:
+                q_env = build_redis_queue_envelope(payload, broker=broker)
+                idemp_key = q_env["idempotency_key"]
+                now_ts = float(q_env["enqueued_at_ts"])
+                with _PRODUCER_DEDUP_LOCK:
+                    prev_exp = _PRODUCER_IDEMP_SEEN.get(idemp_key, 0.0)
+                    if prev_exp > now_ts:
+                        logger.info("REDIS_QUEUE_PRODUCER_DUP_SKIP | key=%s", idemp_key)
+                        return {"success": False, "skipped": True, "error": "duplicate_signal_id", "idempotency_key": idemp_key}
+                    _PRODUCER_IDEMP_SEEN[idemp_key] = float(q_env["expires_at_ts"])
+                payload = {**payload, **q_env}
 
         # LangGraph LIVE brackets are ATR-calibrated and tick-rounded by the
         # receiver's authoritative validator; the local pre-check compares

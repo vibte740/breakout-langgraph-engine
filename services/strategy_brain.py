@@ -68,7 +68,7 @@ DEFAULT_BRAIN_POLICY: dict[str, Any] = {
         "min_ema_separation_pct": 0.10,
     },
     "guardrails": {
-        "max_chase_atr": 0.45,
+        "max_chase_atr": 0.85,
         "rsi_long_overbought": 74.0,
         "rsi_short_oversold": 26.0,
         "strict_rsi_long": 70.0,
@@ -270,7 +270,7 @@ def _normalize_policy(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     )
 
     guards = merged.setdefault("guardrails", {})
-    guards["max_chase_atr"] = _clamp(guards.get("max_chase_atr"), 0.05, 5.0, 0.45)
+    guards["max_chase_atr"] = _clamp(guards.get("max_chase_atr"), 0.05, 5.0, 0.85)
     guards["rsi_long_overbought"] = _clamp(
         guards.get("rsi_long_overbought"), 55.0, 100.0, 74.0
     )
@@ -1017,7 +1017,7 @@ class StrategyBrain:
         # Chase guard applies to fresh trend/breakout entries. Pullbacks and
         # range scalps are mean-reversion entries whose "trigger" is a support
         # or resistance reference, so a large distance is not a late chase.
-        max_chase = _f(guards.get("max_chase_atr"), 0.45)
+        max_chase = _f(guards.get("max_chase_atr"), 0.85)
         if mode in _TREND_MODES and max_chase > 0 and trigger > 0 and atr > 0 and entry > 0:
             chase = abs(entry - trigger)
             if chase > max_chase * atr:
