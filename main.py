@@ -105,6 +105,19 @@ class EngineRunner:
             except Exception as tg_err:
                 loguru_logger.warning("Startup recovery Telegram alert failed: {err}", err=str(tg_err))
         
+        # Operator control bot: /stop halts trading + flattens all positions,
+        # /resume restarts scanning. It must stay alive while trading is halted,
+        # so it runs alongside the engine rather than inside the cycle loop.
+        control_bot = None
+        try:
+            from services.telegram_control_bot import get_telegram_control_bot
+
+            control_bot = await get_telegram_control_bot()
+            await control_bot.start()
+        except Exception as bot_err:
+            control_bot = None
+            loguru_logger.warning("TELEGRAM_CONTROL_START_FAILED | {err}", err=str(bot_err))
+
         try:
             while not self._shutdown:
                 try:
@@ -126,6 +139,13 @@ class EngineRunner:
         except asyncio.CancelledError:
             logging.info("Engine cancelled")
         finally:
+            if control_bot is not None:
+                try:
+                    await control_bot.stop()
+                except Exception as bot_stop_err:
+                    loguru_logger.warning(
+                        "TELEGRAM_CONTROL_STOP_FAILED | {err}", err=str(bot_stop_err)
+                    )
             await self.engine.stop()
             logging.info("Engine stopped")
     
@@ -169,12 +189,28 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
         checkpoint_db=None if args.memory else settings.checkpoint_db,
         use_memory=args.memory,
     )
-    
+    internal_runner = None
+    try:
+        from services.internal_control_server import start_internal_control_server
+
+        internal_runner = await start_internal_control_server(
+            webhook_secret=getattr(settings, "webhook_secret", None),
+        )
+    except Exception as exc:
+        logging.warning("Internal control server failed to start: %s", exc)
+
     runner = EngineRunner(engine)
-    await runner.start(
-        monitor_interval=args.interval,
-        max_cycles=args.max_cycles,
-    )
+    try:
+        await runner.start(
+            monitor_interval=args.interval,
+            max_cycles=args.max_cycles,
+        )
+    finally:
+        if internal_runner is not None:
+            try:
+                await internal_runner.cleanup()
+            except Exception:
+                pass
 
 
 async def run_test_mode(args: argparse.Namespace) -> None:

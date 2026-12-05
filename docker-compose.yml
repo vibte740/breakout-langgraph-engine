@@ -38,6 +38,9 @@ services:
       - ./logs:/app/logs
       - trade_database:/data
       - /root/crypto-market-scanner/data:/scanner_data:ro
+    networks:
+      - default
+      - webhook_net
     restart: unless-stopped
     labels:
       - "autoheal=true"
@@ -64,6 +67,9 @@ services:
       - ./logs:/app/logs
       - trade_database:/data
       - /root/crypto-market-scanner/data:/scanner_data:ro
+    networks:
+      - default
+      - webhook_net
     restart: unless-stopped
     labels:
       - "autoheal=true"
@@ -96,3 +102,8 @@ services:
 volumes:
   trade_database:
     external: true
+
+networks:
+  webhook_net:
+    external: true
+    name: tv-webhook-receiver_default
