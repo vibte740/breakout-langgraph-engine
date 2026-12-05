@@ -70,3 +70,30 @@ async def test_internal_wake_and_scan_auth_restart_clears_locks_and_scans():
 
         # Confirm in-flight lock was cleared (can be re-acquired immediately)
         assert acquire_entry_inflight_lock("okx", "SOLUSDT", ttl_seconds=60.0) is True
+
+
+@pytest.mark.asyncio
+async def test_wake_and_force_scan_returns_quickly_on_slow_scan():
+    import asyncio
+    import time
+    from services.internal_control_server import wake_and_force_scan
+
+    class _SlowHunter(_FakeHunter):
+        async def tick(self):
+            await asyncio.sleep(1.0)
+            self.tick_called = True
+            return {"open_count": 0, "candidates_scanned": 10, "opened": [], "action": "SCANNED"}
+
+    hunter = _SlowHunter()
+    t0 = time.monotonic()
+    res = await wake_and_force_scan(hunter=hunter, wait_timeout_sec=0.1)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.5
+    assert res["status"] == "triggered_async"
+    assert res["background_scan_started"] is True
+    assert res["loop_restarted"] is True
+    assert hunter._opened_ts == {}
+    # Let the detached background task finish cleanly
+    await asyncio.sleep(1.1)
+    assert hunter.tick_called is True

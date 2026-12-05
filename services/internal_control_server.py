@@ -22,6 +22,7 @@ from aiohttp import web
 logger = logging.getLogger(__name__)
 
 UTC3_TZ = timezone(timedelta(hours=3))
+_BACKGROUND_SCAN_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def _now_utc3_iso(now_utc: datetime | None = None) -> str:
@@ -46,8 +47,14 @@ async def wake_and_force_scan(
     hunter: Any | None = None,
     controller: Any | None = None,
     now_utc: datetime | None = None,
+    wait_timeout_sec: float = 1.5,
 ) -> dict[str, Any]:
-    """Unstick loops, clear stale scan/entry locks, check open positions, and force a live scan."""
+    """Unstick loops, clear stale scan/entry locks, and launch an immediate live scan.
+
+    Returns within ``wait_timeout_sec`` (default 1.5s) with ``status="triggered_async"``
+    if the live market scan continues running in the background so upstream HTTP
+    proxies never hit 504 timeouts.
+    """
     ts_utc3 = _now_utc3_iso(now_utc)
     loop_restarted = False
 
@@ -101,22 +108,24 @@ async def wake_and_force_scan(
             except Exception as exc:
                 logger.warning("WAKE_SCAN_RESTART_ERROR | %s | %s", type(svc).__name__, exc)
 
-    # 3. Check live open positions & force an immediate scan pass
-    open_before = 0
-    candidates_scanned = 0
+    # 3. Check cached open count & launch immediate scan in a detached background task
+    open_before = int(getattr(hunter, "_open_count", 0) or 0) if hunter is not None else 0
+    candidates_scanned = len(getattr(hunter, "_candidates", []) or []) if hunter is not None else 0
     orders_dispatched: list[dict[str, Any]] = []
     action_tag = "NO_HUNTER"
+    status_out = "triggered"
 
     if hunter is not None:
-        try:
-            if hasattr(hunter, "_list_live_positions"):
-                live_pos = await hunter._list_live_positions()
-                open_before = len(live_pos or [])
-        except Exception as exc:
-            logger.warning("WAKE_SCAN_LIST_POS_ERROR | %s", exc)
+        async def _run_background_scan() -> dict[str, Any]:
+            nonlocal open_before, candidates_scanned, orders_dispatched, action_tag
+            try:
+                from services.ccxt_universe_scheduler import get_ccxt_universe_scheduler
 
-        # Force an immediate tick bypassing sleep intervals
-        try:
+                sched = get_ccxt_universe_scheduler()
+                if sched is not None and not getattr(sched._run_lock, "locked", lambda: False)():
+                    asyncio.create_task(sched.trigger_now())
+            except Exception:
+                pass
             tick_res = await hunter.tick()
             if isinstance(tick_res, dict):
                 open_before = int(tick_res.get("open_count", open_before) or open_before)
@@ -130,13 +139,35 @@ async def wake_and_force_scan(
                     or sum(int(v or 0) for v in regimes.values() if isinstance(v, (int, float)))
                 )
                 action_tag = str(tick_res.get("action") or "SCANNED")
+            return tick_res if isinstance(tick_res, dict) else {}
+
+        scan_task = asyncio.create_task(_run_background_scan(), name="manual-wake-scan")
+        _BACKGROUND_SCAN_TASKS.add(scan_task)
+
+        def _on_done(t: asyncio.Task[Any]) -> None:
+            _BACKGROUND_SCAN_TASKS.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.warning("WAKE_SCAN_BG_ERROR | %s", exc)
+                else:
+                    logger.info("WAKE_SCAN_BG_COMPLETE | result=%s", str(t.result())[:240])
+
+        scan_task.add_done_callback(_on_done)
+
+        try:
+            await asyncio.wait_for(asyncio.shield(scan_task), timeout=max(0.05, float(wait_timeout_sec)))
+        except asyncio.TimeoutError:
+            status_out = "triggered_async"
+            action_tag = "SCAN_RUNNING_IN_BACKGROUND"
         except Exception as exc:
             logger.warning("WAKE_SCAN_TICK_ERROR | %s", exc)
             action_tag = f"ERROR:{exc}"
 
     result = {
-        "status": "triggered",
+        "status": status_out,
         "loop_restarted": loop_restarted,
+        "background_scan_started": status_out == "triggered_async",
         "open_positions_before": open_before,
         "candidates_scanned": candidates_scanned,
         "orders_dispatched": orders_dispatched,
