@@ -157,81 +157,54 @@ class MarketCapProvider:
             logger.info(f"Refreshed market cap cache: {len(self._cache)} assets")
 
 
+_CANONICAL_DB_LOGGED = False
+
+
 def read_db_candidates(
-    trade_db_path: str,
-    scanner_db_path: str,
+    trade_db_path: str = "",
+    scanner_db_path: str = "",
+    *,
+    canonical_db_path: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Read active Strategy A/B candidates exclusively from ``data/canonical_strategy_universe.sqlite``.
+
+    Legacy scanner/session databases (``trade.db``, ``momentum.db``, London/NY DBs)
+    are deprecated and no longer read for universe discovery.
     """
-    Read candidate symbols and scanner/supertrend metadata from trade.db and momentum.db.
-    Returns deduplicated dicts with keys: raw_symbol, exchange, source.
-    """
+    global _CANONICAL_DB_LOGGED
+    _ = (trade_db_path, scanner_db_path)
+    from graph.ccxt_universe_subagent import (
+        read_canonical_universe_tickers,
+        resolve_canonical_universe_db_path,
+    )
+
+    db_path = resolve_canonical_universe_db_path(canonical_db_path)
+    if not _CANONICAL_DB_LOGGED:
+        _CANONICAL_DB_LOGGED = True
+        logger.info(
+            "CANONICAL_UNIVERSE_DB_ACTIVE | sole_reference=%s | legacy_scanner_dbs=DEPRECATED",
+            db_path,
+        )
+
+    rows = read_canonical_universe_tickers(db_path=db_path, limit=300)
     merged: dict[str, dict[str, Any]] = {}
-
-    # 1. Read trade.db (live_symbol_whitelist)
-    if trade_db_path and os.path.exists(trade_db_path):
-        try:
-            conn = sqlite3.connect(f"file:{trade_db_path}?mode=ro", uri=True)
-            rows = conn.execute(
-                "SELECT symbol, rank, score FROM live_symbol_whitelist WHERE enabled=1 ORDER BY rank ASC, score DESC"
-            ).fetchall()
-            conn.close()
-            for sym, rank, score in rows:
-                norm = normalize_to_perpetual(sym)
-                if not norm:
-                    continue
-                _, perp_ccxt, _ = norm
-                if perp_ccxt not in merged:
-                    merged[perp_ccxt] = {
-                        "raw_symbol": sym,
-                        "exchange": "",
-                        "source": "trade.db",
-                        "score": float(score or 0.0),
-                    }
-        except Exception as e:
-            logger.error(f"Error reading trade.db ({trade_db_path}): {e}")
-
-    # 2. Read momentum.db (recent market_opportunities, trading_signals, hourly_scalper_watchlist)
-    if scanner_db_path and os.path.exists(scanner_db_path):
-        try:
-            conn = sqlite3.connect(f"file:{scanner_db_path}?mode=ro", uri=True)
-            queries = [
-                (
-                    "momentum.db:trading_signals",
-                    "SELECT symbol, exchange, score FROM trading_signals ORDER BY timestamp_ms DESC LIMIT 200",
-                ),
-                (
-                    "momentum.db:market_opportunities",
-                    "SELECT symbol, exchange, score FROM market_opportunities ORDER BY timestamp_ms DESC LIMIT 200",
-                ),
-                (
-                    "momentum.db:hourly_scalper_watchlist",
-                    "SELECT symbol, exchange, scalp_score FROM hourly_scalper_watchlist ORDER BY created_at_ms DESC LIMIT 200",
-                ),
-            ]
-            for src_name, sql in queries:
-                try:
-                    rows = conn.execute(sql).fetchall()
-                except Exception:
-                    continue
-                for sym, ex_id, score in rows:
-                    norm = normalize_to_perpetual(sym)
-                    if not norm:
-                        continue
-                    _, perp_ccxt, _ = norm
-                    ex_clean = str(ex_id or "").strip().lower()
-                    if perp_ccxt not in merged:
-                        merged[perp_ccxt] = {
-                            "raw_symbol": sym,
-                            "exchange": ex_clean,
-                            "source": src_name,
-                            "score": float(score or 0.0),
-                        }
-                    elif not merged[perp_ccxt]["exchange"] and ex_clean:
-                        merged[perp_ccxt]["exchange"] = ex_clean
-            conn.close()
-        except Exception as e:
-            logger.error(f"Error reading momentum.db ({scanner_db_path}): {e}")
-
+    for row in rows:
+        sym = str(row.get("symbol") or "").upper()
+        norm = normalize_to_perpetual(sym)
+        if not norm:
+            continue
+        _, perp_ccxt, _ = norm
+        ex_clean = str(row.get("exchange") or "").strip().lower()
+        key = f"{ex_clean}:{perp_ccxt}" if ex_clean else perp_ccxt
+        if key not in merged:
+            merged[key] = {
+                "raw_symbol": sym,
+                "exchange": ex_clean,
+                "source": f"canonical_strategy_universe:{row.get('matched_strategy', 'STRATEGY_B')}",
+                "matched_strategy": row.get("matched_strategy"),
+                "side": row.get("side"),
+                "score": float(row.get("score") or 0.0),
+            }
     return list(merged.values())
 
 
@@ -553,39 +526,8 @@ def upsert_live_whitelist_symbol(
     source: str = "live_discovery",
     note: str = "",
 ) -> bool:
-    """Insert/refresh a live-discovered symbol in ``live_symbol_whitelist``.
-
-    Best effort: returns ``False`` when the DB is missing or read-only. Never
-    raises so discovery cannot break a scan cycle.
-    """
-    if not trade_db_path or not os.path.exists(trade_db_path):
-        return False
-    ticker = str(symbol).strip().upper()
-    if not ticker:
-        return False
-    try:
-        conn = sqlite3.connect(trade_db_path, timeout=10.0)
-        try:
-            conn.execute(
-                """
-                INSERT INTO live_symbol_whitelist
-                    (symbol, enabled, rank, score, source, note, updated_at_ms)
-                VALUES (?, 1, NULL, 0.0, ?, ?, ?)
-                ON CONFLICT(symbol) DO UPDATE SET
-                    enabled = 1,
-                    source = excluded.source,
-                    note = excluded.note,
-                    updated_at_ms = excluded.updated_at_ms
-                """,
-                (ticker, source, note, int(time.time() * 1000)),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        logger.info(f"Auto-upserted live-discovered perpetual {ticker} into trade.db")
-        return True
-    except Exception as exc:
-        logger.warning(f"Could not auto-upsert {ticker} into trade.db: {exc}")
-        return False
+    """Deprecated no-op: legacy ``trade.db`` upserts replaced by ``canonical_strategy_universe.sqlite``."""
+    _ = (trade_db_path, symbol, source, note)
+    return False
 
 

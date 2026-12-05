@@ -199,6 +199,15 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
     except Exception as exc:
         logging.warning("Internal control server failed to start: %s", exc)
 
+    ccxt_scheduler = None
+    try:
+        from services.ccxt_universe_scheduler import get_ccxt_universe_scheduler
+
+        ccxt_scheduler = get_ccxt_universe_scheduler()
+        await ccxt_scheduler.start()
+    except Exception as exc:
+        logging.warning("CCXT universe scheduler failed to start: %s", exc)
+
     runner = EngineRunner(engine)
     try:
         await runner.start(
@@ -206,6 +215,11 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
             max_cycles=args.max_cycles,
         )
     finally:
+        if ccxt_scheduler is not None:
+            try:
+                await ccxt_scheduler.stop()
+            except Exception:
+                pass
         if internal_runner is not None:
             try:
                 await internal_runner.cleanup()

@@ -628,6 +628,35 @@ class MarketService:
         """
         ex_ids = exchange_ids or list(self._exchanges.keys())
 
+        # Brokers without local ccxt API keys delegate cleanly to ReceiverGateway
+        # (exchange credentials intentionally live only in tv-webhook-receiver).
+        direct_ids: list[str] = []
+        gateway_ids: set[str] = set()
+        for ex_id in ex_ids:
+            client = self._exchanges.get(ex_id)
+            if client is not None and bool(getattr(client, "apiKey", None)):
+                direct_ids.append(ex_id)
+            else:
+                gateway_ids.add(str(ex_id).lower())
+
+        gateway_positions: list[dict[str, Any]] = []
+        if gateway_ids:
+            try:
+                from services.live_position_guardian import ReceiverGateway
+
+                gw_rows = await ReceiverGateway().list_live_positions()
+                for row in gw_rows or []:
+                    b = str(row.get("broker") or "").lower()
+                    if b in gateway_ids:
+                        gateway_positions.append(row)
+            except Exception as exc:
+                logger.debug("ReceiverGateway fetch_open_positions fallback skipped: %s", exc)
+
+        if not direct_ids:
+            return gateway_positions
+
+        ex_ids = direct_ids
+
         async def _one(ex_id: str) -> list[dict[str, Any]]:
             client = self._exchanges.get(ex_id)
             if client is None:
