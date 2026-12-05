@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hmac
+import inspect
 import logging
 import os
 from typing import Any
@@ -55,6 +56,8 @@ async def wake_and_force_scan(
             from services.opportunity_hunter import get_opportunity_hunter
 
             hunter = get_opportunity_hunter()
+            if inspect.isawaitable(hunter):
+                hunter = await hunter
         except Exception:
             hunter = None
     if controller is None:
@@ -62,6 +65,8 @@ async def wake_and_force_scan(
             from services.position_controller import get_position_controller
 
             controller = get_position_controller()
+            if inspect.isawaitable(controller):
+                controller = await controller
         except Exception:
             controller = None
 
