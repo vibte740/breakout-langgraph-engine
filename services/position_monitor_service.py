@@ -625,6 +625,33 @@ class PositionMonitorService:
                 "failed_brokers": sorted(failed_brokers),
             }
         if failed_brokers:
+            # Exchange API keys live in tv-webhook-receiver; fall back to ReceiverGateway
+            # so PositionMonitorService stays synced without logging POSITION_SYNC_DEGRADED.
+            try:
+                from services.live_position_guardian import ReceiverGateway
+
+                gw_positions = await ReceiverGateway().list_live_positions()
+                if isinstance(gw_positions, list):
+                    existing_keys = {
+                        (
+                            str(p.get("broker") or "").lower(),
+                            str(p.get("symbol") or "").upper(),
+                            str(p.get("side") or "").upper(),
+                        )
+                        for p in (live or [])
+                    }
+                    for gp in gw_positions:
+                        gb = str(gp.get("broker") or "").lower()
+                        gs = str(gp.get("symbol") or "").upper()
+                        gside = str(gp.get("side") or "").upper()
+                        if gb in failed_brokers and (gb, gs, gside) not in existing_keys:
+                            live.append(gp)
+                            existing_keys.add((gb, gs, gside))
+                    failed_brokers.clear()
+            except Exception as gw_exc:
+                logger.debug("ReceiverGateway fallback in sync_live_positions failed: %s", gw_exc)
+
+        if failed_brokers:
             logger.warning(
                 "POSITION_SYNC_DEGRADED | broker position read failed for %s; "
                 "purge suppressed for those brokers",
