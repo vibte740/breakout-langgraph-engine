@@ -49,6 +49,7 @@ def _settings(tmp_path: Path) -> Settings:
         position_checker_entry_cooldown_seconds=0.0,
         position_checker_max_dispatch_attempts=1,
         position_checker_llm_timeout_seconds=0.05,
+        position_checker_require_market_cap=False,
         guardian_max_hold_seconds=60.0,
         dry_run=False,
     )
@@ -293,8 +294,11 @@ async def test_checker_closes_position_at_60s(tmp_path):
             "broker": "binance",
             "symbol": "ETHUSDT",
             "side": "LONG",
+            "strategy": "parallel_scalp_node",
             "qty": 0.1,
             "entry_price": 3000.0,
+            "mark_price": 3030.0,
+            "leverage": 5,
             "opened_at": now - 61.0,
         }
     ]
@@ -311,6 +315,186 @@ async def test_checker_closes_position_at_60s(tmp_path):
     assert payload["closed_60s"] == 1
     assert gateway.closes and gateway.closes[0]["symbol"] == "ETHUSDT"
     assert payload["closed"][0]["held_sec"] >= 60
+
+
+async def test_checker_holds_unprofitable_until_safety_max(tmp_path):
+    settings = _settings(tmp_path)
+    settings.position_checker_profit_lock_seconds = 60.0
+    settings.position_checker_safety_max_seconds = 300.0
+    now = time.time()
+    gateway = _FakeGateway()
+    gateway.positions = [
+        {
+            "broker": "binance",
+            "symbol": "ETHUSDT",
+            "side": "LONG",
+            "strategy": "parallel_scalp_node",
+            "qty": 0.1,
+            "entry_price": 3000.0,
+            "mark_price": 2970.0,
+            "leverage": 5,
+            "opened_at": now - 61.0,
+        }
+    ]
+    checker = PositionChecker(
+        settings=settings,
+        gateway=gateway,
+        hunter=_FakeHunter(),
+        market_service=_FakeMarketService(),
+        queue=OrderListQueue(settings=settings, use_memory=True),
+        llm=_FailingLLM(),
+        state_path=tmp_path / "checker_state.json",
+    )
+    payload = await checker.check(trigger="test")
+    assert payload["closed_60s"] == 0
+    assert not gateway.closes, "losing position must be held beyond 60s"
+
+    gateway.positions[0]["opened_at"] = now - 301.0
+    payload = await checker.check(trigger="test")
+    assert payload["closed_60s"] == 1
+    assert payload["closed"][0]["reason"] == "LIFETIME_180S_TIME_STOP"
+
+
+class _FakeLiveMarketService:
+    """Synthetic 1m/5m uptrend so the zero-idle live scan has candidates."""
+
+    def __init__(self) -> None:
+        self.price = 200.0
+
+    async def fetch_ohlcv(self, symbol, timeframe, limit=80, exchange_id=None):
+        step = 0.05 if timeframe == "1m" else 0.03
+        noise = (0.0, 0.20, -0.15, 0.10)
+        rows = []
+        for idx in range(80):
+            close = 100.0 + idx * step + noise[idx % len(noise)]
+            rows.append(
+                [
+                    idx * 60_000,
+                    close - 0.01,
+                    close + 0.02,
+                    close - 0.02,
+                    close,
+                    1_000.0 + (idx % 5) * 50.0,
+                ]
+            )
+        self.price = rows[-1][4]
+        return rows
+
+    async def fetch_spread_pct(self, symbol, market_type="futures"):
+        return 0.0004
+
+    async def fetch_last_price(self, symbol, exchange_id=None):
+        return self.price
+
+
+class _FakeWebhook:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def send_signal(self, payload):
+        self.sent.append(dict(payload))
+        return {
+            "success": True,
+            "status_code": 200,
+            "response": {"status": "ok", "entry": payload.get("entry")},
+        }
+
+
+async def test_zero_idle_direct_live_scan_fills_target(tmp_path):
+    settings = _settings(tmp_path)
+    settings.position_checker_target_positions = 3
+    settings.position_checker_live_universe = "SOLUSDT,ETHUSDT,XRPUSDT"
+    settings.position_checker_min_rvol = 0.70
+    settings.position_checker_max_spread_pct = 0.0015
+    settings.position_checker_entry_cooldown_seconds = 0.0
+    settings.position_checker_max_entries_per_cycle = 3
+    settings.position_checker_llm_timeout_seconds = 0.05
+    gateway = _FakeGateway()
+    gateway.last_balances = {
+        "binance": {"available": 100.0, "equity": 100.0},
+        "bybit": {"available": 100.0, "equity": 100.0},
+        "okx": {"available": 100.0, "equity": 100.0},
+    }
+    webhook = _FakeWebhook()
+    checker = PositionChecker(
+        settings=settings,
+        gateway=gateway,
+        hunter=_FakeHunter(),
+        market_service=_FakeLiveMarketService(),
+        queue=OrderListQueue(settings=settings, use_memory=True),
+        llm=_FailingLLM(asyncio.TimeoutError("llm timeout")),
+        webhook_service=webhook,
+        state_path=tmp_path / "checker_state.json",
+    )
+    payload = await checker.check(trigger="test", force_llm=True)
+    assert payload["llm_selection"] == "deterministic"
+    assert len(webhook.sent) == 3
+    assert len(payload["opened"]) == 3
+    assert payload["opened"][0]["trigger"] == "direct_live_scan"
+    assert len({row["broker"] for row in payload["opened"]}) >= 2
+    top = webhook.sent[0]
+    assert top["strategy"] == "POSITION_CHECKER"
+    assert top["strategy_id"] == "POSITION_CHECKER"
+    assert top["immediate_sync"] is True
+    assert top["leverage"] == 5
+    # Prices are intentionally omitted: the receiver derives exact tick-rounded
+    # SL/TP from entry + ROI defaults (7.5% / 8.0%) so the strict guard passes.
+    assert "tp1" not in top and "stop_loss" not in top
+    assert top["single_tp"] is True
+    assert top["sl_roi_pct"] == 7.5
+    assert top["tp1_roi_pct"] == 8.0
+    assert top["breakout_candle_close"] > 0
+    assert top["breakout_candle_close_ts"] > 0
+
+
+async def test_llm_direct_selection_used_when_available(tmp_path):
+    settings = _settings(tmp_path)
+    settings.position_checker_target_positions = 2
+    settings.position_checker_live_universe = "SOLUSDT,ETHUSDT"
+    settings.position_checker_entry_cooldown_seconds = 0.0
+    settings.position_checker_max_entries_per_cycle = 2
+    settings.position_checker_llm_timeout_seconds = 0.5
+
+    class _SelectingLLM:
+        async def ainvoke(self, messages):
+            return SimpleNamespace(
+                content=json.dumps(
+                    {
+                        "setups": [
+                            {
+                                "symbol": "ETHUSDT",
+                                "side": "LONG",
+                                "broker": "bybit",
+                                "reason": "clean ema alignment",
+                            }
+                        ],
+                        "reason": "one best setup",
+                    }
+                )
+            )
+
+    gateway = _FakeGateway()
+    gateway.last_balances = {
+        "binance": {"available": 100.0},
+        "bybit": {"available": 100.0},
+        "okx": {"available": 100.0},
+    }
+    webhook = _FakeWebhook()
+    checker = PositionChecker(
+        settings=settings,
+        gateway=gateway,
+        hunter=_FakeHunter(),
+        market_service=_FakeLiveMarketService(),
+        queue=OrderListQueue(settings=settings, use_memory=True),
+        llm=_SelectingLLM(),
+        webhook_service=webhook,
+        state_path=tmp_path / "checker_state.json",
+    )
+    payload = await checker.check(trigger="test", force_llm=True)
+    assert payload["llm_selection"] == "llm"
+    assert len(webhook.sent) == 1
+    assert webhook.sent[0]["symbol"] == "ETHUSDT"
+    assert webhook.sent[0]["exchange"] == "bybit"
 
 
 async def test_a2a_escalation_after_repeated_failures(tmp_path):

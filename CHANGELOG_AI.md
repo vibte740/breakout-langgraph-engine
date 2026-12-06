@@ -5,6 +5,114 @@ Human- and AI-readable. Update this file in the same change as the code.
 
 ---
 
+## 2026-12-06 — v1.6.2 — 5-position floor routing, $0.50 lifetime profit exit, 12s loop
+
+### Why
+
+The graph still ended after `position_checker` regardless of how many positions
+were open, so a flat or thin book could park until the next monitor tick. The
+fee-aware exit also fired on any positive net PnL, which closed marginal
++$0.01–$0.10 trades and paid fees for no useful gain.
+
+### Changed
+
+- **Exact scalp exit ladder** (`npnl` = unrealized PnL minus estimated exit fee):
+  `t>60s & npnl>=+$0.12` → `LIFETIME_60S_PROFIT_EXIT`;
+  `peak>=+$0.06 & npnl<=+$0.02` → `LIFETIME_GIVEBACK_GUARD`;
+  `t>=180s & npnl<+$0.03` → `LIFETIME_180S_TIME_STOP`;
+  `t>=300s` → `LIFETIME_300S_MAX_HOLD_EXIT`. **Scope: scalp lanes only**
+  (`parallel_scalp_node`, `STRATEGY_B/E`, `scalp_*`, `POSITION_CHECKER`,
+  `micro_scalp`). `mtf_regime_momentum_15m` and untagged/EXTERNAL positions
+  keep their own exchange-side TP/SL. Implemented in the receiver 1s reaper
+  and the engine `position_checker` / 1s guardian backup.
+- **Graph routing**: `position_checker` now conditionally routes to the entry
+  pipeline when `open_count < MIN_OPEN_POSITIONS (5)`, otherwise to the new
+  `manage_positions` node. The outer `run_continuous` loop runs every **12s**
+  and re-enters the checker; it no longer parks at `END` after a thin book.
+- **Stale-lock purge**: when below the 5-position floor the checker clears
+  in-memory entry/idempotency locks; confirmed closes also clear the matching
+  LangGraph `guardian`/`position_checker` thread rows best-effort.
+- **Config**: `MIN_OPEN_POSITIONS=5`,
+  `POSITION_CHECKER_LOOP_INTERVAL_SECONDS=12`,
+  `POSITION_CHECKER_PROFIT_LOCK_MIN_NET_PNL_USDT=0.10`,
+  `POSITION_PROFIT_LOCK_MIN_NET_PNL_USDT=0.50`; `MAX_CONCURRENT_POSITIONS`
+  stays `10` (≥ 6).
+
+---
+
+## 2026-12-06 — v1.6.1 — Always-on zero-idle position_checker + fee-aware 60s profit lock
+
+### Why
+
+After the `12:58:52` closes (`LINK-USDT-SWAP`, `QNTUSDT`, `TAOUSDT`) the book
+sat at **0 open positions**. `position_checker` was only a passive per-coin
+graph node and only consumed `vibte:order_list_queue`; when the producer had no
+1.0x setups and the scanner rejected every coin with
+`no_qualifying_setup_on_live_candles`, the queue was empty and nothing refilled
+the book.
+
+### Added
+
+- **Always-on background loop** (`PositionChecker.run_forever` /
+  `start_background`): every **3s** independently of per-coin graph candidates,
+  with a **60s** LLM audit/recovery pass. Wired in
+  `graph/workflow.py::run_continuous` and stopped cleanly with the engine.
+- **Zero-idle direct live scan** in `services/position_checker.py`:
+  - liquid 18-symbol universe (`SOLUSDT … QNTUSDT`)
+  - live 1m/5m closes vs EMA9/EMA21, RSI, `spread <= 0.15%`,
+    `RVOL >= 0.70`
+  - top-8 candidates + broker balances → DeepSeek selection of 3–5
+    directional setups with a **4s** timeout
+  - failure logs `[LLM_FALLBACK_DETERMINISTIC]` and ranks deterministically
+  - direct execution via `POST /webhook/{broker}?sync=true`, tagged
+    `strategy=POSITION_CHECKER` / `strategy_detail`, SL `7.5%` ROI, TP1 `8.0%`
+    ROI, `MIN_MARGIN_USDT=2.5` at 5x isolated, per-broker headroom assignment
+- **Wake & Scan** (`services/internal_control_server.py`) now also triggers an
+  immediate `position_checker` pass (`force_llm=True`) and includes its opened
+  positions in the response/dispatched count.
+- **Direct-scan robustness** (`services/position_checker.py`): warm the
+  exchange market maps before the concurrent 18-symbol fan-out (a cold
+  `MarketService` previously raced on `load_markets()` and returned 0/0
+  candles for all but the first two symbols), apply the engine's
+  `evaluate_symbol_prefilter` guard before ranking, and keep recently rejected
+  symbols out of selection for
+  `POSITION_CHECKER_DIRECT_REJECT_COOLDOWN_SECONDS` (default 90s) so a blocked
+  top candidate rotates to the next one instead of starving the book.
+- **Webhook sync routing** (`services/webhook_service.py`): payloads with
+  `immediate_sync`/`sync` append `?sync=true` so the engine sees the real
+  fill instead of a 202 async ack. `POSITION_CHECKER` uses the $2.50 minimum
+  margin lane.
+
+### Changed
+
+- **Position lifetime** is now fee-aware: at `held >= 60s` close only when net
+  PnL after round-trip taker fees is **positive**; otherwise hold for recovery
+  until the **300s** absolute safety cap, then close regardless of PnL. The
+  receiver reaper implements the same rule (see receiver v2.8.1).
+- `position_checker` now fills up to `position_checker_target_positions`
+  (default 6) even when some positions are already open, instead of only
+  acting on a flat book.
+
+### Tests
+
+- `tests/test_order_queue_pipeline.py` extended: fee-aware hold vs 60s close,
+  300s safety close, zero-idle direct live scan filling 3 positions across
+  brokers, LLM-selected setup, deterministic fallback, sync payload tags.
+- Full engine suite: see `ARCHITECTURE_STATE.md` (green).
+
+### Operational impact
+
+- New settings/env: `POSITION_CHECKER_INTERVAL_SECONDS=3`,
+  `POSITION_CHECKER_AUDIT_SECONDS=60`, `POSITION_CHECKER_TARGET_POSITIONS=6`,
+  `POSITION_CHECKER_MIN_RVOL=0.70`,
+  `POSITION_CHECKER_MAX_SPREAD_PCT=0.0015`,
+  `POSITION_CHECKER_SYNC_EXECUTION=true` and the `position_checker_*`
+  profit-lock/safety/fee fields.
+- The primary scanner/order_list volume gate remains **1.0x**; the 0.70 RVOL
+  gate is only the dedicated zero-idle recovery lane.
+
+---
+
 ## 2026-12-06 — v1.6.0 — Producer/consumer order pipeline, 60s hard cap, 1.0x volume gates
 
 ### Added

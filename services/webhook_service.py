@@ -343,6 +343,15 @@ class WebhookService:
                 brain = get_strategy_brain_db()
                 req_sid = str(payload.get("strategy_id") or "").strip()
                 allowed, reason = brain.is_strategy_allowed_for_entry(req_sid or None, side=side_req or None)
+                # The zero-idle POSITION_CHECKER recovery lane is not one of
+                # the strategy-brain strategies; it has its own EMA/RSI/RVOL,
+                # symbol-hour and broker guard. Do not let the currently active
+                # strategy's allowed_sides veto it (otherwise every LONG is
+                # rejected as long_entries_disabled_downtrend and the book stays
+                # flat even when the scanner found a valid setup).
+                if not allowed and req_sid.upper() == "POSITION_CHECKER":
+                    allowed = True
+                    reason = "zero_idle_lane_bypass"
                 if not allowed:
                     logger.warning(f"BRAIN_ENTRY_BLOCKED | strategy_id={req_sid or 'ACTIVE'} | side={side_req} | reason={reason}")
                     return {"success": False, "error": reason}
@@ -403,6 +412,12 @@ class WebhookService:
 
         # Determine broker-specific sizing
         broker = str(payload.get("exchange") or "").strip().lower()
+        is_position_checker = (
+            str(payload.get("strategy_id") or payload.get("strategy") or "")
+            .strip()
+            .upper()
+            == "POSITION_CHECKER"
+        )
 
         if broker == "binance":
             balance_pct = float(getattr(self.settings, "binance_balance_pct", 0.20) or 0.20)
@@ -423,6 +438,11 @@ class WebhookService:
         if is_demo_trainer:
             # DEMO practice mirrors the live 1:1 $5.00-$6.00 envelope.
             broker_min_margin = 5.0
+            broker_max_margin = 6.0
+        elif is_position_checker:
+            # Zero-idle direct lane: the receiver's small-balance profile is
+            # $2.50 minimum at 5x isolated (max $6.00 margin).
+            broker_min_margin = 2.5
             broker_max_margin = 6.0
         else:
             # Uniform LIVE rails: $5.00-$6.00 margin ($25-$30 notional at 5x).
@@ -561,6 +581,24 @@ class WebhookService:
             )
         else:
             target_url = url or self._resolve_target_url(payload)
+
+        # Direct position_checker orders must execute synchronously so the
+        # engine sees the real fill (and can rotate on failure) instead of a
+        # 202 async ack. Preserve any existing query string.
+        if payload.get("immediate_sync") or payload.get("sync"):
+            parts = urllib.parse.urlsplit(target_url)
+            query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            if not any(k == "sync" for k, _ in query):
+                query.append(("sync", "true"))
+            target_url = urllib.parse.urlunsplit(
+                (
+                    parts.scheme,
+                    parts.netloc,
+                    parts.path,
+                    urllib.parse.urlencode(query),
+                    parts.fragment,
+                )
+            )
 
         # Add signature if secret configured
         headers = {"Content-Type": "application/json"}

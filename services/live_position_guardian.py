@@ -56,6 +56,11 @@ import httpx
 import pandas as pd
 
 from config.settings import get_settings
+from services.lifetime_exit import (
+    DEFAULT_TAKER_FEE_PCT,
+    PROFIT_LOCK_MIN_NET_PNL_USDT,
+    evaluate_lifetime_exit,
+)
 from services.llm_service import extract_json_object
 
 logger = logging.getLogger(__name__)
@@ -64,7 +69,7 @@ logger = logging.getLogger(__name__)
 # Tunables (also exported for tests)
 # ---------------------------------------------------------------------------
 
-GUARDIAN_TICK_SECONDS = 5.0
+GUARDIAN_TICK_SECONDS = 1.0
 INITIAL_SL_ROI = 0.08          # 8.0% ROI = 1.60% price at 5x
 TP1_ROI = 0.12                 # single 100% TP1 = 12.0% ROI
 TP2_ROI = 0.0                  # zero TP2
@@ -1158,6 +1163,7 @@ class LivePositionGuardian:
         self.last_tick_summary: dict[str, Any] = {}
         self._tick_lock = asyncio.Lock()
         self._entry_recorded: set[str] = set()
+        self._peak_net_pnl: dict[str, float] = {}
 
         if graph_runner is not None:
             self.graph = graph_runner
@@ -1300,6 +1306,108 @@ class LivePositionGuardian:
                     if state.first_seen_ts <= 0:
                         state.first_seen_ts = now
                     state.peak_roi_pct = max(state.peak_roi_pct, pos.roi_pct)
+
+                    # 1s unconditional lifetime + net-PnL exit rule. This runs
+                    # before the graph so a scalp can never sit past the
+                    # take-profit / give-back / 180s time-stop / 300s cap.
+                    exit_peak = self._peak_net_pnl.get(key)
+                    lifetime_decision = evaluate_lifetime_exit(
+                        {**dict(raw), "mode": pos.mode},
+                        now=now,
+                        fee_pct=float(
+                            getattr(
+                                self.settings,
+                                "position_checker_fee_pct",
+                                DEFAULT_TAKER_FEE_PCT,
+                            )
+                            or DEFAULT_TAKER_FEE_PCT
+                        ),
+                        profit_lock_seconds=float(
+                            getattr(
+                                self.settings,
+                                "position_checker_profit_lock_seconds",
+                                getattr(self.settings, "guardian_max_hold_seconds", 60.0),
+                            )
+                            or 60.0
+                        ),
+                        max_hold_seconds=float(
+                            getattr(
+                                self.settings,
+                                "position_checker_safety_max_seconds",
+                                300.0,
+                            )
+                            or 300.0
+                        ),
+                        min_net_pnl_usdt=float(
+                            getattr(
+                                self.settings,
+                                "position_checker_profit_lock_min_net_pnl_usdt",
+                                PROFIT_LOCK_MIN_NET_PNL_USDT,
+                            )
+                            or PROFIT_LOCK_MIN_NET_PNL_USDT
+                        ),
+                        peak_net_pnl_usdt=exit_peak,
+                    )
+                    new_peak = lifetime_decision.get("peak_net_pnl_usdt")
+                    if new_peak is not None:
+                        self._peak_net_pnl[key] = float(new_peak)
+                    if lifetime_decision.get("should_close"):
+                        exit_reason = str(lifetime_decision.get("reason") or "")
+                        lifetime_sec = float(
+                            lifetime_decision.get("lifetime_seconds") or 0.0
+                        )
+                        net_pnl = lifetime_decision.get("net_pnl_usdt")
+                        try:
+                            close_result = await self.gateway.apply_action(
+                                pos,
+                                "EXIT_ON_BOUNCE",
+                                sl_roi_pct=None,
+                                reason=exit_reason,
+                            )
+                        except Exception as exc:
+                            close_result = {"ok": False, "error": str(exc)}
+                        logger.warning(
+                            "LIFETIME_EXIT | %s | %s | Lifetime=%.1fs | "
+                            "NetPnL=%s USDT | Reason=%s",
+                            pos.broker,
+                            pos.symbol,
+                            lifetime_sec,
+                            "unknown" if net_pnl is None else f"{net_pnl:+.4f}",
+                            exit_reason,
+                        )
+                        if close_result.get("ok"):
+                            actions.append(
+                                {
+                                    "broker": pos.broker,
+                                    "symbol": pos.symbol,
+                                    "side": pos.side,
+                                    "action": "EXIT_ON_BOUNCE",
+                                    "reason": exit_reason,
+                                    "lifetime_seconds": round(lifetime_sec, 1),
+                                    "net_pnl_usdt": None
+                                    if net_pnl is None
+                                    else round(float(net_pnl), 4),
+                                    "ok": True,
+                                }
+                            )
+                            self._states.pop(key, None)
+                            self._entry_recorded.discard(key)
+                            self._peak_net_pnl.pop(key, None)
+                            try:
+                                from services.position_locks import (
+                                    clear_position_thread_locks,
+                                )
+
+                                clear_position_thread_locks(pos.broker, pos.symbol)
+                            except Exception as lock_exc:
+                                logger.debug(
+                                    "LIFETIME_EXIT lock cleanup skipped: %s", lock_exc
+                                )
+                            continue
+                        errors.append(
+                            f"{pos.broker}:{pos.symbol}: lifetime_exit_failed:"
+                            f"{close_result.get('error') or 'unknown'}"
+                        )
 
                     # AI cooldown: deterministic fallback still runs inside the
                     # graph when the LLM budget is in cooldown, so the position

@@ -95,25 +95,36 @@ Refresh throttle: `order_list_refresh_seconds = 2.0`.
 
 Order of operations per cycle:
 
-1. **60s hard close first.** For every open position with
-   `now - opened_at >= MAX_POSITION_HOLD_SECONDS` (60s), send a reduceOnly
-   market close via the receiver guardian action `EXIT_ON_BOUNCE`. This runs
-   before any new entry and regardless of PnL. The receiver blocks automated
-   `CLOSE`, so `EXIT_ON_BOUNCE` is the supported hard-exit action.
+1. **Fee-aware 60s profit lock first.** At `held >= 60s`, close at market
+   (`reduceOnly` via the receiver guardian action `EXIT_ON_BOUNCE`) when net
+   PnL after the estimated exit fee satisfies the exact ladder (`t>60s & npnl>=+$0.12`; `peak>=+$0.06 & npnl<=+$0.02`; `t>=180s & npnl<+$0.03`; `t>=300s`). If not, hold for
+   recovery until the absolute **300s safety cap**, then close regardless.
+   This runs before any new entry.
 2. **Pop + live re-price.** If a broker has a free slot and headroom, pop the
    top fresh queue order, fetch the exact live market price, and re-anchor
    `entry` / `sl` / `tp` to that price using the queued ROI distances
    (`services/order_utils.reprice_signal_to_market`). Dispatch Market
    immediately — no stale-limit drift.
-3. **Deterministic rotation (Tier 1).** On failure
+3. **Zero-idle direct live scan.** Always-on background loop every **3s**
+   (plus a **60s** LLM audit pass). When `open_count < MIN_OPEN_POSITIONS (5)`, route to the entry scanner; otherwise `manage_positions`. Scan the
+   liquid 18-symbol universe directly from live 1m/5m candles:
+   `close vs EMA9/EMA21`, RSI, `spread <= 0.15%`, `RVOL >= 0.70`. Select 3–5
+   directional setups with a ≤4s DeepSeek pass; on timeout/failure log
+   `[LLM_FALLBACK_DETERMINISTIC]` and rank deterministically. This path does
+   **not** depend on the ready-order queue or the scanner's
+   `no_qualifying_setup_on_live_candles` gate.
+4. **Synchronous execution.** Direct setups are sized to per-broker headroom
+   (`MIN_MARGIN_USDT = 2.5`, 5x isolated, `~90%` headroom cap), tagged
+   `strategy=POSITION_CHECKER` / `strategy_detail`, with SL `7.5%` ROI and TP1
+   `8.0%` ROI, and fired via `POST /webhook/{broker}?sync=true`.
+5. **Deterministic rotation (Tier 1).** On failure
    (`below_min_notional`, `insufficient_balance`, `duplicate_signal_id`,
    `regime_volume`, symbol-rule rejection), rotate to the next eligible
    liquid symbol/broker with headroom. No LLM wait.
-4. **LLM assist (Tier 2).** Only after deterministic rotation fails. DeepSeek
-   gets the exact errors + remaining queue + balances with a hard 4s timeout.
-   Failure logs `[LLM_BYPASSED_FALLBACK_CODE]` and continues Tier 1
-   (`WAIT` / escalate).
-5. **A2A escalation (Tier 3).** After `>= 3` consecutive dispatch failures or
+6. **LLM assist (Tier 2).** After deterministic rotation fails, DeepSeek gets
+   the exact errors + remaining queue + balances with a hard 4s timeout.
+   Failure logs `[LLM_BYPASSED_FALLBACK_CODE]` and continues Tier 1.
+7. **A2A escalation (Tier 3).** After `>= 3` consecutive dispatch failures or
    `>= 5` zero-position cycles with available balance, send a structured
    JSON-RPC task to `A2A_AGENT_ENDPOINTS` (`tasks/send` or `message/send`).
    Per-endpoint timeout `3s`, dedupe cooldown `600s`. No endpoints → no-op.
@@ -154,11 +165,25 @@ Do not lower these for “more signals”. The 60s horizon needs immediate volum
 
 ```
 position_checker_enabled                       default True
+position_checker_interval_seconds              default 3.0
+position_checker_audit_seconds                 default 60.0
+position_checker_target_positions              default 6
 position_checker_max_scan                      default 12
 position_checker_scan_concurrency              default 6
 position_checker_entry_cooldown_seconds        default 15.0
 position_checker_symbol_cooldown_seconds       default 120.0
 position_checker_max_dispatch_attempts         default 3
+position_checker_max_entries_per_cycle         default 5
+position_checker_live_universe                 default 18 liquid symbols
+position_checker_min_rvol                      default 0.70
+position_checker_max_spread_pct                default 0.0015
+position_checker_llm_max_candidates            default 8
+position_checker_min_margin_usdt               default 2.5
+position_checker_min_notional_usdt             default 5.0
+position_checker_profit_lock_seconds           default 60.0
+position_checker_safety_max_seconds            default 300.0
+position_checker_fee_pct                       default 0.055
+position_checker_sync_execution                default True
 position_checker_a2a_failure_threshold         default 3
 position_checker_a2a_zero_cycle_threshold      default 5
 position_checker_llm_timeout_seconds           default 4.0

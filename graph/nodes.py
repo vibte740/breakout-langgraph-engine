@@ -2357,26 +2357,69 @@ async def hermes_posttrade_evaluator_node(state: CoinMonitorState) -> Command:
 
 # --- Node: position_checker (queue consumer + 60s lifecycle enforcer) ---
 async def position_checker_node(state: CoinMonitorState) -> CoinMonitorState:
-    """Pop ready orders, enforce the 60s hard close, never stay flat-idle."""
+    """Pop ready orders, enforce the lifetime exit, never stay flat-idle."""
     settings = get_settings()
     if not bool(getattr(settings, "position_checker_enabled", True)):
         return update_bulk_state(state)
 
     try:
+        import asyncio
+
         from services.position_checker import get_position_checker
 
         checker = get_position_checker(settings=settings)
-        payload = await checker.check(trigger="graph_cycle")
+        payload = await asyncio.wait_for(
+            checker.check(trigger="graph_cycle"),
+            timeout=max(
+                1.0,
+                float(
+                    getattr(settings, "position_checker_cycle_timeout_seconds", 15.0)
+                    or 15.0
+                ),
+            ),
+        )
     except Exception as exc:
         logger.warning("POSITION_CHECKER node error: %s", exc)
         return update_bulk_state(state)
 
+    open_count = int(payload.get("open_count") or 0)
+    minimum = max(1, int(getattr(settings, "min_open_positions", 5) or 5))
+    if open_count < minimum:
+        # A closed slot must be reusable immediately: purge in-memory
+        # entry/idempotency/scan locks (never exchange SL/TP or open positions).
+        try:
+            from services.risk_guards import clear_entry_inflight_locks
+
+            clear_entry_inflight_locks()
+        except Exception as exc:
+            logger.debug("POSITION_CHECKER lock purge skipped: %s", exc)
+
     new_state = state.copy()
     new_state["position_checker_status"] = payload
-    new_state["position_checker_open_count"] = int(payload.get("open_count") or 0)
+    new_state["position_checker_open_count"] = open_count
     new_state["position_checker_action"] = str(payload.get("action") or "NONE")
     new_state["position_checker_llm_recovery"] = str(payload.get("llm_recovery") or "")
     return new_state
+
+
+# --- Node: manage_positions (>= MIN_OPEN_POSITIONS) ---------------
+async def manage_positions_node(state: CoinMonitorState) -> CoinMonitorState:
+    """Fast monitoring pass when the book is already at/above the floor.
+
+    The always-on 1s reaper and 1s guardian are the real exit enforcers; this
+    node gives the graph an explicit monitoring hop instead of re-running the
+    entry scanner on a full book. Errors never break the loop.
+    """
+    try:
+        import asyncio
+
+        from services.live_position_guardian import get_live_position_guardian
+
+        guardian = await get_live_position_guardian(settings=get_settings())
+        await asyncio.wait_for(guardian.tick(), timeout=5.0)
+    except Exception as exc:
+        logger.debug("MANAGE_POSITIONS guardian hop skipped: %s", exc)
+    return update_bulk_state(state)
 
 
 # --- Node: order_list (deterministic-first ready-order queue producer) ---

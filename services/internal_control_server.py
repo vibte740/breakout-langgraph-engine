@@ -199,10 +199,22 @@ async def wake_and_force_scan(
                     parallel_res = await run_parallel_scalp_once()
                 except Exception as exc:
                     logger.warning("WAKE_PARALLEL_SCAN_ERROR | %s", exc)
+            # Wake & Scan must also kick the zero-idle position_checker so a
+            # flat book is refilled from live 1m/5m candidates immediately.
+            checker_res: dict[str, Any] = {}
+            try:
+                from config.settings import get_settings as _get_settings
+                from services.position_checker import get_position_checker
+
+                checker = get_position_checker(settings=_get_settings(), hunter=hunter)
+                checker_res = await checker.check(trigger="wake_scan", force_llm=True)
+            except Exception as exc:
+                logger.warning("WAKE_POSITION_CHECKER_ERROR | %s", exc)
             tick_res = await hunter.tick()
             if isinstance(tick_res, dict):
                 open_before = int(tick_res.get("open_count", open_before) or open_before)
-                opened = tick_res.get("opened") or []
+                opened = list(tick_res.get("opened") or [])
+                opened.extend(list(checker_res.get("opened") or []))
                 if isinstance(opened, list):
                     orders_dispatched = opened
                 regimes = tick_res.get("regimes") or {}
@@ -217,6 +229,7 @@ async def wake_and_force_scan(
                     action_tag = f"{action_tag}+PARALLEL_ENQUEUED_{parallel_enq}"
             tick_res = dict(tick_res) if isinstance(tick_res, dict) else {}
             tick_res["parallel_scan"] = parallel_res
+            tick_res["position_checker"] = checker_res
             return tick_res
 
         scan_task = asyncio.create_task(_run_background_scan(), name="manual-wake-scan")

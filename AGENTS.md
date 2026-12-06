@@ -27,8 +27,8 @@ Containers: `breakout-langgraph-engine`, `supertrend-scanner`,
 
 | Invariant | Value / behavior |
 |---|---|
-| Hard position timeout | `MAX_POSITION_HOLD_SECONDS=60`. Any open position held ≥ 60s is closed at market, `reduceOnly`, regardless of PnL. |
-| Volume gates | `RVOL >= 1.0` everywhere. `MIN_VOLUME_RATIO=1.0`, `MIN_REGIME_VOLUME_RATIO=1.0`, `SHORT_CONTINUATION_MIN_VOLUME_RATIO=1.0`. Do not reintroduce fractional gates. |
+| Hard position timeout | Fee-aware scalp-lane exit ladder (only `parallel_scalp_node`, `STRATEGY_B/E`, `scalp_*`, `POSITION_CHECKER`, `micro_scalp`): `t>60s` and `npnl>=+$0.12` → take profit; `peak>=+$0.06` and `npnl<=+$0.02` → give-back guard; `t>=180s` and `npnl<+$0.03` → time stop; `t>=300s` → hard cap. `npnl` is unrealized PnL minus the estimated exit fee. `mtf_regime_momentum_15m` and untagged/EXTERNAL positions keep their own exchange-side TP/SL. |
+| Volume gates | `RVOL >= 1.0` for the primary scanner/order_list. The dedicated zero-idle `position_checker` recovery scan uses `RVOL >= 0.70` and `spread <= 0.15%` so a flat book is never starved; this recovery lane is not the primary entry gate. |
 | Signal dedupe | `signal_id` is candle-bucketed, so the same symbol cannot be queued twice in the same candle. |
 | Queue | Redis key `vibte:order_list_queue`, max depth `10`, TTL `45s`, replace-on-same-symbol, sorted by conviction. Memory fallback when Redis is down. |
 | Queue payload | `symbol`, `broker`, `side`, `strategy`, `strategy_detail`, `score`, `conviction`, ROI distances, `created_at`, `expires_at`. |
@@ -45,16 +45,27 @@ position_checker  ──▶  order_list  ──▶  hourly_scanner  ──▶  �
 ```
 
 - **`position_checker`** (`services/position_checker.py`, node in
-  `graph/nodes.py`) is the graph entry point.
+  `graph/nodes.py`) is the graph entry point **and** runs as an always-on
+  background loop every **3s** (60s LLM audit pass), independent of per-coin
+  scanner candidates.
   1. Observe open positions on Binance/Bybit/OKX.
-  2. **First** hard-close anything ≥ 60s (`EXIT_ON_BOUNCE` action, since the
-     receiver refuses automated `CLOSE`).
+  2. **First** fee-aware exit enforcement: at `held >= 60s` close when net PnL
+     after fees is above +$0.12 (or give-back/time-stop/hard-cap); then
+     close at market (`reduceOnly`, guardian `EXIT_ON_BOUNCE`).
   3. Pop the top fresh order from `vibte:order_list_queue`, fetch live price,
      re-anchor entry/SL/TP (`services/order_utils.reprice_signal_to_market`),
      dispatch Market immediately.
-  4. On failure rotate deterministically to the next symbol/broker.
-  5. Only after deterministic rotation fails, ask the LLM (≤ 4s); on failure
-     continue Tier 1.
+  4. **Zero-idle direct scan** when the book is below
+     `position_checker_target_positions` (5–6): scan the liquid 18-symbol
+     universe directly from live 1m/5m candles (close vs EMA9/EMA21, RSI,
+     spread ≤ 0.15%, RVOL ≥ 0.70), select 3–5 setups with a ≤4s LLM pass, and
+     fall back immediately to deterministic ranking
+     (`[LLM_FALLBACK_DETERMINISTIC]`). Execute via
+     `POST /webhook/{broker}?sync=true` with `strategy=POSITION_CHECKER`,
+     SL 7.5% ROI / TP1 8.0% ROI and per-broker headroom sizing.
+  5. Graph routing: `open_count < MIN_OPEN_POSITIONS(5)` → entry scanner; otherwise → `manage_positions`; the outer 12s loop re-enters the checker.
+  6. On failure rotate deterministically; use the LLM recovery path only
+     after deterministic rotation fails.
   6. Escalate to A2A after the failure/zero-cycle thresholds.
 - **`order_list`** (`services/order_list_producer.py`) refreshes the queue from
   the deterministic hunter pipeline (EMA 9/21/50, RSI slope, ATR, RVOL ≥ 1.0,
@@ -104,7 +115,7 @@ python3 -m pytest -q
 python3 -m pytest -q tests/test_order_queue_pipeline.py
 
 # Run the engine locally
-python3 main.py monitor --interval 45
+python3 main.py monitor --interval 12
 python3 main.py scan
 
 # Containers

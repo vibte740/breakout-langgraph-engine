@@ -55,7 +55,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    command: ["python", "main.py", "monitor", "--interval", "45"]
+    command: ["python", "main.py", "monitor", "--interval", "12"]
 
   # Supertrend Scanner (runs every 5 minutes via cron)
   supertrend-scanner:

@@ -392,6 +392,12 @@ class Settings(BaseSettings):
     min_market_cap_usd: float = Field(default=500_000_000.0, description="Market cap used for ranking; enforcement is controlled by universe_require_market_cap")
     universe_require_market_cap: bool = Field(default=False, description="Hard-reject coins below min_market_cap_usd (default: liquidity/spread only)")
     max_concurrent_positions: int = Field(default=10, description="Max concurrent open positions across all broker/mode slots")
+    min_open_positions: int = Field(default=5, description="Always-on floor for concurrent open positions (zero-idle routing)")
+    position_checker_loop_interval_seconds: float = Field(default=12.0, description="Monitor loop cadence while the book is at/above min_open_positions")
+    position_checker_cycle_timeout_seconds: float = Field(default=45.0, description="Hard timeout for one position_checker cycle so the loop can never stall")
+    position_checker_scan_timeout_seconds: float = Field(default=25.0, description="Hard timeout for the concurrent live-candidate scan")
+    position_checker_scan_interval_seconds: float = Field(default=12.0, description="Cache/reuse live-scan candidates for this many seconds")
+    position_checker_db_max_age_seconds: float = Field(default=900.0, description="Max age of canonical universe DB rows used as direct-scan candidates")
 
     # Session / funding guard: block late-NY chop and funding-window entries.
     trading_hours_enabled: bool = Field(default=True, description="Enable the UTC trading-hours guard")
@@ -411,11 +417,36 @@ class Settings(BaseSettings):
 
     # Zero-idle position_checker node (LLM-assisted recovery).
     position_checker_enabled: bool = Field(default=True, description="Enable the zero-idle position_checker graph node")
+    position_checker_interval_seconds: float = Field(default=3.0, description="Background position_checker cadence (seconds)")
+    position_checker_audit_seconds: float = Field(default=60.0, description="LLM audit/recovery pass cadence (seconds)")
+    position_checker_target_positions: int = Field(default=6, description="Zero-idle target concurrent live positions (5-6)")
     position_checker_max_scan: int = Field(default=12, description="Max scanner candidates evaluated per flat-book recovery")
     position_checker_scan_concurrency: int = Field(default=6, description="Concurrent candidate evaluations in position_checker")
     position_checker_entry_cooldown_seconds: float = Field(default=15.0, description="Minimum seconds between flat-book recovery dispatches")
     position_checker_symbol_cooldown_seconds: float = Field(default=120.0, description="Per-symbol re-entry cooldown inside position_checker")
     position_checker_max_dispatch_attempts: int = Field(default=3, description="Max deterministic entry attempts before LLM diagnosis")
+    position_checker_max_entries_per_cycle: int = Field(default=5, description="Max new positions opened per position_checker cycle")
+    position_checker_only_priority_universe: bool = Field(default=True, description="Restrict direct-scan DB candidates to the configured liquid universe")
+    position_checker_live_universe: str = Field(
+        default=(
+            "SOLUSDT,ETHUSDT,XRPUSDT,DOGEUSDT,WLDUSDT,STRKUSDT,ZECUSDT,HYPEUSDT,"
+            "SUIUSDT,ONDOUSDT,LINKUSDT,AVAXUSDT,ARBUSDT,NEARUSDT,HBARUSDT,TAOUSDT,"
+            "DOTUSDT,QNTUSDT"
+        ),
+        description="Liquid symbols scanned directly when the ready-order queue is empty",
+    )
+    position_checker_min_rvol: float = Field(default=0.70, description="Zero-idle live-scan minimum RVOL (recovery gate)")
+    position_checker_max_spread_pct: float = Field(default=0.0015, description="Zero-idle live-scan maximum spread fraction (0.15%)")
+    position_checker_min_margin_usdt: float = Field(default=2.5, description="Minimum live margin per direct position (5x isolated)")
+    position_checker_min_notional_usdt: float = Field(default=5.0, description="Minimum notional for a direct live position")
+    position_checker_require_market_cap: bool = Field(default=True, description="Require a verified >$500M market cap for direct live entries")
+    position_checker_direct_reject_cooldown_seconds: float = Field(default=90.0, description="Seconds to skip a direct-scan symbol after a rejected dispatch")
+    position_checker_llm_max_candidates: int = Field(default=8, description="Top live candidates sent to the LLM selector")
+    position_checker_profit_lock_seconds: float = Field(default=60.0, description="Minimum hold before fee-aware profit lock")
+    position_checker_profit_lock_min_net_pnl_usdt: float = Field(default=0.12, description="Minimum net PnL (USDT) to take the 60s profit exit")
+    position_checker_safety_max_seconds: float = Field(default=300.0, description="Absolute safety cap for a held position")
+    position_checker_fee_pct: float = Field(default=0.055, description="Taker fee percent per side for net-profit locking")
+    position_checker_sync_execution: bool = Field(default=True, description="Dispatch direct orders with POST /webhook/{broker}?sync=true")
     position_checker_a2a_failure_threshold: int = Field(default=3, description="Consecutive dispatch failures before Tier-3 A2A escalation")
     position_checker_a2a_zero_cycle_threshold: int = Field(default=5, description="Zero-position cycles (with balance) before A2A escalation")
     position_checker_llm_timeout_seconds: float = Field(default=4.0, description="Hard non-blocking timeout for position_checker DeepSeek assist")

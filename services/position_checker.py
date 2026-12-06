@@ -36,9 +36,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import sqlite3
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping
@@ -46,6 +49,14 @@ from typing import Any, Callable, Iterable, Mapping
 from loguru import logger
 
 from config.settings import get_settings
+from services.lifetime_exit import (
+    DEFAULT_TAKER_FEE_PCT,
+    PROFIT_LOCK_MIN_NET_PNL_USDT,
+    REASON_FAST_PROFIT,
+    REASON_MAX_HOLD,
+    evaluate_lifetime_exit,
+    position_net_pnl_usdt,
+)
 from services.order_list_queue import OrderListQueue
 from services.order_utils import f, reprice_signal_to_market
 
@@ -70,6 +81,27 @@ Rules:
 - If every failure is a hard safety block (halted, zero balance everywhere,
   empty queue), answer WAIT with the root cause.
 - Never propose more than one position."""
+
+
+_LLM_LIVE_SELECT_SYSTEM_PROMPT = """You are the zero-idle live selection brain
+for a low-latency perpetual-futures scalping engine. The ready-order queue is
+empty, so you receive a live 1m/5m candidate list that already passed:
+close vs EMA9/EMA21 alignment, RSI, spread <= 0.15% and RVOL >= 0.70.
+
+Choose the best 3-5 directional setups (LONG or SHORT) that fit the funded
+broker headroom. Answer with STRICT JSON only:
+{"setups":[{"symbol":"<TICKER>","side":"LONG"|"SHORT",
+  "broker":"binance"|"bybit"|"okx","reason":"<short>"}],"reason":"<short>"}
+
+Rules:
+- Only use symbols from the provided candidate list; never invent a symbol.
+- Only use a broker whose available balance is >= 2.50 USDT.
+- Return at most the requested max_new_setups and never duplicate a symbol.
+- Prefer clean EMA alignment, strong RVOL and tight spread.
+- Positions are fee-aware profit-locked after 60s and force-closed at 300s:
+  favour immediate, liquid moves.
+- If unsure, return fewer setups; never return an empty list if candidates
+  exist."""
 
 
 def _data_dir() -> Path:
@@ -138,6 +170,131 @@ def _open_symbol_set(positions: Iterable[Mapping[str, Any]]) -> set[str]:
     return out
 
 
+def _closed_closes(rows: Iterable[Iterable[Any]], *, skip_last: bool = True) -> list[float]:
+    """Return close prices, dropping the still-forming final candle by default."""
+    out: list[float] = []
+    data = list(rows or [])
+    if skip_last:
+        data = data[:-1]
+    for row in data:
+        try:
+            close = float(row[4])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if close > 0:
+            out.append(close)
+    return out
+
+
+def _closed_volumes(rows: Iterable[Iterable[Any]], *, skip_last: bool = True) -> list[float]:
+    out: list[float] = []
+    data = list(rows or [])
+    if skip_last:
+        data = data[:-1]
+    for row in data:
+        try:
+            vol = float(row[5])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if math.isfinite(vol) and vol >= 0:
+            out.append(vol)
+    return out
+
+
+def _ema(values: Iterable[float], period: int) -> float:
+    seq = [float(v) for v in values if math.isfinite(float(v))]
+    if not seq:
+        return 0.0
+    period = max(1, int(period))
+    alpha = 2.0 / (period + 1.0)
+    out = seq[0]
+    for value in seq[1:]:
+        out = alpha * value + (1.0 - alpha) * out
+    return out
+
+
+def _rsi(values: Iterable[float], period: int = 14) -> float:
+    seq = [float(v) for v in values if math.isfinite(float(v))]
+    period = max(2, int(period))
+    if len(seq) <= period:
+        return 50.0
+    gains = 0.0
+    losses = 0.0
+    for idx in range(1, period + 1):
+        delta = seq[idx] - seq[idx - 1]
+        if delta >= 0:
+            gains += delta
+        else:
+            losses -= delta
+    avg_gain = gains / period
+    avg_loss = losses / period
+    for idx in range(period + 1, len(seq)):
+        delta = seq[idx] - seq[idx - 1]
+        gain = max(delta, 0.0)
+        loss = max(-delta, 0.0)
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+    if avg_loss <= 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _rvol(volumes: Iterable[float], lookback: int = 20) -> float:
+    seq = [float(v) for v in volumes if math.isfinite(float(v)) and float(v) >= 0]
+    lookback = max(2, int(lookback))
+    if len(seq) < 2:
+        return 0.0
+    current = seq[-1]
+    baseline = seq[-(lookback + 1) : -1] or seq[:-1]
+    if not baseline:
+        return 0.0
+    average = sum(baseline) / len(baseline)
+    if average <= 0:
+        return 0.0
+    return current / average
+
+
+def _position_net_pnl_usdt(pos: Mapping[str, Any], fee_pct: float) -> float | None:
+    """Net PnL after round-trip taker fees (+ funding when exposed)."""
+    return position_net_pnl_usdt(pos, fee_pct=fee_pct)
+
+
+def _ticker_from_position(pos: Mapping[str, Any]) -> str:
+    sym = str(pos.get("symbol") or pos.get("perp_ticker") or "").upper()
+    return sym.replace("/USDT:USDT", "USDT").replace("/", "")
+
+
+def _base_asset(symbol: Any) -> str:
+    raw = str(symbol or "").strip().upper()
+    raw = raw.replace("/USDT:USDT", "USDT").replace("-USDT-SWAP", "USDT")
+    raw = raw.replace("-USDT", "USDT").replace("/", "")
+    if raw.endswith("USDT") and len(raw) > 4:
+        return raw[:-4]
+    return raw
+
+
+def _load_market_cap_cache() -> dict[str, float]:
+    try:
+        cache_path = _data_dir() / "market_cap_cache.json"
+        cached = json.loads(cache_path.read_text())
+        raw = cached.get("cache") if isinstance(cached, dict) else {}
+        return {
+            str(k).strip().upper(): float(v)
+            for k, v in (raw or {}).items()
+            if str(k).strip()
+        }
+    except Exception:
+        return {}
+
+
+def _market_cap_for(symbol: Any, caps: Mapping[str, float]) -> float:
+    base = _base_asset(symbol)
+    if not base:
+        return 0.0
+    return f(caps.get(base))
+
+
 @dataclass
 class CheckerResult:
     open_count: int = 0
@@ -151,6 +308,9 @@ class CheckerResult:
     closed: list[dict[str, Any]] = field(default_factory=list)
     rejections: list[str] = field(default_factory=list)
     queue_depth: int = 0
+    target_positions: int = 0
+    direct_candidates: list[dict[str, Any]] = field(default_factory=list)
+    llm_selection: str = "not_called"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -165,6 +325,9 @@ class CheckerResult:
             "closed": list(self.closed[-8:]),
             "rejections": list(self.rejections[-12:]),
             "queue_depth": self.queue_depth,
+            "target_positions": self.target_positions,
+            "direct_candidates": list(self.direct_candidates[-12:]),
+            "llm_selection": self.llm_selection,
         }
 
 
@@ -181,6 +344,7 @@ class PositionChecker:
         queue: OrderListQueue | None = None,
         llm: Any | None = None,
         a2a: Any | None = None,
+        webhook_service: Any | None = None,
         state_path: Path | str | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -192,6 +356,7 @@ class PositionChecker:
         self._llm = llm
         self._llm_failed = False
         self.a2a = a2a
+        self._webhook_service = webhook_service
         self.state_path = (
             Path(state_path) if state_path else resolve_position_checker_state_path()
         )
@@ -201,8 +366,23 @@ class PositionChecker:
         self._symbol_ts: dict[str, float] = {}
         self._consecutive_failures = 0
         self._zero_cycles = 0
+        self._last_llm_select_ts = 0.0
+        self._last_audit_ts = 0.0
+        self._market_warmed = False
+        self._live_scan_cache: list[dict[str, Any]] = []
+        self._live_scan_cache_ts = 0.0
+        self._hold_log_ts: dict[str, float] = {}
+        # Symbols whose direct dispatch was rejected/could not fill. Keeping
+        # them out of the next selection lets the scanner rotate to the next
+        # candidates instead of retrying the same blocked top-5 every 3s.
+        self._direct_reject_ts: dict[str, float] = {}
+        self._direct_scan_ts = 0.0
+        self._direct_scan_rows: list[dict[str, Any]] = []
+        self._peak_net_pnl: dict[str, float] = {}
         self.tick_count = 0
         self.last_result: dict[str, Any] = {}
+        self._task: asyncio.Task[Any] | None = None
+        self._stop_event: asyncio.Event | None = None
 
     # -- dependencies ---------------------------------------------------
     async def _ensure_hunter(self) -> Any | None:
@@ -213,7 +393,7 @@ class PositionChecker:
 
             self.hunter = await get_opportunity_hunter(settings=self.settings)
         except Exception as exc:
-            logger.warning("%s hunter unavailable: %s", CHECKER_LOG_TAG, exc)
+            logger.warning(f"{CHECKER_LOG_TAG} hunter unavailable: {exc}")
         return self.hunter
 
     async def _ensure_market_service(self) -> Any | None:
@@ -228,7 +408,7 @@ class PositionChecker:
 
                 self._market_service = await get_market_service()
         except Exception as exc:
-            logger.warning("%s market service unavailable: %s", CHECKER_LOG_TAG, exc)
+            logger.warning(f"{CHECKER_LOG_TAG} market service unavailable: {exc}")
         return self._market_service
 
     async def _ensure_gateway(self) -> Any | None:
@@ -243,7 +423,7 @@ class PositionChecker:
 
             self.gateway = ReceiverGateway(self.settings)
         except Exception as exc:
-            logger.warning("%s gateway unavailable: %s", CHECKER_LOG_TAG, exc)
+            logger.warning(f"{CHECKER_LOG_TAG} gateway unavailable: {exc}")
         return self.gateway
 
     async def _ensure_a2a(self) -> Any | None:
@@ -254,8 +434,27 @@ class PositionChecker:
 
             self.a2a = get_a2a_escalator(settings=self.settings)
         except Exception as exc:
-            logger.warning("%s A2A escalator unavailable: %s", CHECKER_LOG_TAG, exc)
+            logger.warning(f"{CHECKER_LOG_TAG} A2A escalator unavailable: {exc}")
         return self.a2a
+
+    async def _ensure_webhook(self) -> Any | None:
+        cached = self._webhook_service
+        if cached is not None and (
+            not hasattr(cached, "_client")
+            or getattr(cached, "_client", None) is not None
+        ):
+            return cached
+        try:
+            from services.webhook_service import WebhookService
+
+            # Own client per checker: the process-wide singleton may be bound
+            # to another event loop or closed by a prior cycle, which previously
+            # surfaced as "WebhookService not initialized" and stalled entries.
+            self._webhook_service = WebhookService(settings=self.settings)
+            await self._webhook_service.__aenter__()
+        except Exception as exc:
+            logger.warning(f"{CHECKER_LOG_TAG} webhook service unavailable: {exc}")
+        return self._webhook_service
 
     def _get_llm(self) -> Any | None:
         if self._llm is not None:
@@ -281,7 +480,7 @@ class PositionChecker:
             )
         except Exception as exc:
             self._llm_failed = True
-            logger.warning("%s DeepSeek init failed: %s", CHECKER_LOG_TAG, exc)
+            logger.warning(f"{CHECKER_LOG_TAG} DeepSeek init failed: {exc}")
         return self._llm
 
     # -- live snapshot --------------------------------------------------
@@ -292,14 +491,31 @@ class PositionChecker:
         try:
             rows = await gateway.list_live_positions() or []
         except Exception as exc:
-            logger.warning("%s list_live_positions failed: %s", CHECKER_LOG_TAG, exc)
+            logger.warning(f"{CHECKER_LOG_TAG} list_live_positions failed: {exc}")
             return [], {}
         positions = [dict(row) for row in rows if f(row.get("qty")) > 0]
         balances = getattr(gateway, "last_balances", None) or {}
         snapshot = getattr(gateway, "last_snapshot", None)
         if not balances and isinstance(snapshot, dict):
             balances = snapshot.get("balances") or {}
-        return positions, dict(balances or {})
+        balances = dict(balances or {})
+        if not balances:
+            market_service = await self._ensure_market_service()
+            for broker in BROKERS:
+                if market_service is None:
+                    break
+                try:
+                    available = await asyncio.wait_for(
+                        market_service.fetch_account_balance_usdt(broker), timeout=2.0
+                    )
+                except Exception:
+                    continue
+                if available and available > 0:
+                    balances[broker] = {
+                        "available": float(available),
+                        "equity": float(available),
+                    }
+        return positions, balances
 
     @staticmethod
     def _balance_rows(balances: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -329,13 +545,49 @@ class PositionChecker:
                 counts[broker] += 1
         return counts
 
-    # -- Tier 1a: 60-second hard close ----------------------------------
-    async def _enforce_60s(
+    # -- Tier 1a: unconditional lifetime + net-PnL exit rule -------------
+    async def _enforce_exits(
         self, positions: list[dict[str, Any]], result: CheckerResult
     ) -> list[dict[str, Any]]:
-        max_hold = max(
+        profit_lock_sec = max(
             1.0,
-            f(getattr(self.settings, "guardian_max_hold_seconds", 60.0), 60.0),
+            f(
+                getattr(
+                    self.settings,
+                    "position_checker_profit_lock_seconds",
+                    getattr(self.settings, "guardian_max_hold_seconds", 60.0),
+                ),
+                60.0,
+            ),
+        )
+        safety_max_sec = max(
+            profit_lock_sec,
+            f(
+                getattr(self.settings, "position_checker_safety_max_seconds", 300.0),
+                300.0,
+            ),
+        )
+        fee_pct = max(
+            0.0,
+            f(
+                getattr(
+                    self.settings,
+                    "position_checker_fee_pct",
+                    DEFAULT_TAKER_FEE_PCT,
+                ),
+                DEFAULT_TAKER_FEE_PCT,
+            ),
+        )
+        min_net_pnl = max(
+            0.0,
+            f(
+                getattr(
+                    self.settings,
+                    "position_checker_profit_lock_min_net_pnl_usdt",
+                    PROFIT_LOCK_MIN_NET_PNL_USDT,
+                ),
+                PROFIT_LOCK_MIN_NET_PNL_USDT,
+            ),
         )
         now = self.clock()
         survivors: list[dict[str, Any]] = []
@@ -344,9 +596,43 @@ class PositionChecker:
             held = _held_seconds(pos, now)
             sym = str(pos.get("symbol") or "").upper()
             broker = str(pos.get("broker") or "").strip().lower()
-            if held < max_hold:
+            peak_key = f"{broker}:{sym}:{str(pos.get('side') or '').upper()}"
+            peak = self._peak_net_pnl.get(peak_key)
+            decision = evaluate_lifetime_exit(
+                pos,
+                now=now,
+                fee_pct=fee_pct,
+                profit_lock_seconds=profit_lock_sec,
+                max_hold_seconds=safety_max_sec,
+                min_net_pnl_usdt=min_net_pnl,
+                peak_net_pnl_usdt=peak,
+            )
+            lifetime = decision.get("lifetime_seconds")
+            if lifetime is not None:
+                held = float(lifetime)
+            net_pnl = decision.get("net_pnl_usdt")
+            new_peak = decision.get("peak_net_pnl_usdt")
+            if new_peak is not None:
+                self._peak_net_pnl[peak_key] = float(new_peak)
+            if not decision.get("should_close"):
+                if held < profit_lock_sec:
+                    survivors.append(pos)
+                    continue
+                # Still inside the recovery window: hold until the 300s cap.
+                # Never log this every tick.
+                last_log = self._hold_log_ts.get(f"{broker}:{sym}", 0.0)
+                if now - last_log >= 30.0:
+                    self._hold_log_ts[f"{broker}:{sym}"] = now
+                    net_txt = "unknown" if net_pnl is None else f"{net_pnl:.4f}"
+                    logger.info(
+                        f"{CHECKER_LOG_TAG} HOLD_FOR_RECOVERY | broker={broker} "
+                        f"symbol={sym} side={pos.get('side')} held={held:.1f}s "
+                        f"net_pnl_usdt={net_txt} safety_max={safety_max_sec:.0f}s"
+                    )
                 survivors.append(pos)
                 continue
+            reason = str(decision.get("reason") or "")
+
             if gateway is None:
                 result.rejections.append(f"close_unavailable_no_gateway:{sym}")
                 survivors.append(pos)
@@ -365,7 +651,7 @@ class PositionChecker:
                     live,
                     HARD_CLOSE_ACTION,
                     sl_roi_pct=None,
-                    reason="position_checker_60s_hard_close",
+                    reason=reason,
                 )
             except Exception as exc:
                 close_result = {"ok": False, "error": str(exc)}
@@ -377,15 +663,33 @@ class PositionChecker:
                         "broker": broker,
                         "side": str(pos.get("side") or ""),
                         "held_sec": round(held, 1),
+                        "reason": reason,
+                        "net_pnl_usdt": None
+                        if net_pnl is None
+                        else round(net_pnl, 4),
                     }
                 )
-                logger.warning(
-                    "%s HARD_60S_CLOSE | broker=%s symbol=%s side=%s held=%.1fs",
-                    CHECKER_LOG_TAG,
-                    broker,
-                    sym,
-                    pos.get("side"),
-                    held,
+                self._hold_log_ts.pop(f"{broker}:{sym}", None)
+                self._peak_net_pnl.pop(peak_key, None)
+                try:
+                    from services.position_locks import clear_position_thread_locks
+
+                    clear_position_thread_locks(broker, sym)
+                except Exception as lock_exc:
+                    logger.debug(
+                        "%s lifetime lock cleanup skipped: %s",
+                        CHECKER_LOG_TAG,
+                        lock_exc,
+                    )
+                log_fn = (
+                    logger.warning
+                    if reason == REASON_FAST_PROFIT
+                    else logger.critical
+                )
+                net_txt = "unknown" if net_pnl is None else f"{net_pnl:+.4f}"
+                log_fn(
+                    f"LIFETIME_EXIT | {broker} | {sym} | Lifetime={held:.1f}s | "
+                    f"NetPnL={net_txt} USDT | Reason={reason}"
                 )
             else:
                 survivors.append(pos)
@@ -393,14 +697,17 @@ class PositionChecker:
                     f"close_failed:{sym}:{close_result.get('error') or 'unknown'}"
                 )
                 logger.warning(
-                    "%s HARD_60S_CLOSE_RETRY_LATER | broker=%s symbol=%s err=%s "
-                    "(receiver 1s reaper remains primary closer)",
-                    CHECKER_LOG_TAG,
-                    broker,
-                    sym,
-                    close_result.get("error"),
+                    f"{CHECKER_LOG_TAG} LIFETIME_CLOSE_RETRY_LATER | broker={broker} "
+                    f"symbol={sym} reason={reason} err={close_result.get('error')} "
+                    f"(receiver 1s reaper remains primary closer)"
                 )
         return survivors
+
+    # Backwards-compatible alias for older callers/tests.
+    async def _enforce_60s(
+        self, positions: list[dict[str, Any]], result: CheckerResult
+    ) -> list[dict[str, Any]]:
+        return await self._enforce_exits(positions, result)
 
     # -- Tier 1b: queue consumption -------------------------------------
     def _slot_deficit(
@@ -504,6 +811,968 @@ class PositionChecker:
         if isinstance(raw, dict):
             return raw
         return {"ok": bool(raw)}
+
+    # -- Tier 1c: zero-idle direct live-market scan ---------------------
+    def _target_positions(self) -> int:
+        target = int(
+            getattr(self.settings, "position_checker_target_positions", 6) or 6
+        )
+        minimum = int(getattr(self.settings, "min_open_positions", 5) or 5)
+        target = max(minimum, target)
+        cap = int(getattr(self.settings, "max_concurrent_positions", 10) or 10)
+        return max(1, min(target, cap))
+
+    def _priority_symbols(self) -> list[str]:
+        raw = str(
+            getattr(self.settings, "position_checker_live_universe", "") or ""
+        ).strip()
+        if not raw:
+            raw = str(
+                getattr(self.settings, "order_list_priority_symbols", "") or ""
+            )
+        symbols: list[str] = []
+        seen: set[str] = set()
+        for item in raw.split(","):
+            sym = item.strip().upper()
+            sym = sym.replace("/USDT:USDT", "USDT").replace("/", "")
+            if sym and sym not in seen:
+                seen.add(sym)
+                symbols.append(sym)
+        return symbols
+
+    def _scan_universe_db(self, now: float) -> list[dict[str, Any]]:
+        """Fallback candidate source: the scanner's own qualified universe DB.
+
+        The OHLCV fan-out is rate-limited heavily when the hunter/micro loops are
+        busy. The CCXT universe subagent already writes a fresh, ranked,
+        qualified ticker table every few minutes, so use it first and keep the
+        live OHLCV scan only as a fallback.
+        """
+        raw_path = (
+            os.getenv("CANONICAL_STRATEGY_UNIVERSE_DB", "").strip()
+            or os.getenv("CANONICAL_UNIVERSE_DB", "").strip()
+            or str(_data_dir() / "canonical_strategy_universe.sqlite")
+        )
+        path = Path(raw_path)
+        if not path.exists():
+            return []
+        min_rvol = max(
+            0.0,
+            f(getattr(self.settings, "position_checker_min_rvol", 0.70), 0.70),
+        )
+        max_spread_fraction = max(
+            0.0,
+            f(
+                getattr(self.settings, "position_checker_max_spread_pct", 0.0015),
+                0.0015,
+            ),
+        )
+        max_age = max(
+            60.0,
+            f(
+                getattr(self.settings, "position_checker_db_max_age_seconds", 900.0),
+                900.0,
+            ),
+        )
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT exchange, symbol, perp_ccxt, matched_strategy, side,
+                           score, last_price, atr_1m_pct, volume_ratio_15m,
+                           spread_pct, updated_at_utc3
+                    FROM active_strategy_tickers
+                    WHERE side IN ('LONG','SHORT')
+                      AND last_price > 0
+                    ORDER BY score DESC
+                    LIMIT 80
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.debug("%s UNIVERSE_DB_SCAN_SKIP | %s", CHECKER_LOG_TAG, exc)
+            return []
+
+        market_caps = _load_market_cap_cache()
+        min_market_cap = max(
+            500_000_000.0,
+            f(getattr(self.settings, "min_market_cap_usd", 500_000_000.0), 0.0),
+        )
+
+        priority = set(self._priority_symbols())
+        only_priority = bool(
+            getattr(self.settings, "position_checker_only_priority_universe", True)
+        )
+        by_symbol: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            symbol = str(row["symbol"] or "").strip().upper()
+            if not symbol:
+                continue
+            if only_priority and priority and symbol not in priority:
+                continue
+            if symbol in by_symbol:
+                continue
+            timestamp = 0.0
+            try:
+                dt = datetime.fromisoformat(
+                    str(row["updated_at_utc3"] or "").replace("Z", "+00:00")
+                )
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                timestamp = dt.timestamp()
+            except (TypeError, ValueError):
+                timestamp = 0.0
+            if timestamp <= 0 or now - timestamp > max_age:
+                continue
+            spread_pct_raw = f(row["spread_pct"], 0.0)
+            # DB stores percent (0.075 = 0.075%); gate is a fraction (0.0015).
+            spread_fraction = spread_pct_raw / 100.0 if spread_pct_raw > 0 else 0.0
+            if spread_fraction > max_spread_fraction + 1e-12:
+                continue
+            rvol = f(row["volume_ratio_15m"], 0.0)
+            if rvol < min_rvol:
+                continue
+            side = str(row["side"] or "").strip().upper()
+            if side not in {"LONG", "SHORT"}:
+                continue
+            base = symbol[:-4] if symbol.endswith("USDT") else symbol
+            market_cap = market_caps.get(base, 0.0)
+            if market_cap <= 0 or market_cap <= min_market_cap:
+                continue
+            try:
+                from services.risk_guards import evaluate_symbol_prefilter
+
+                verdict = evaluate_symbol_prefilter(symbol, side=side)
+                if not bool(verdict.get("approved")):
+                    continue
+            except Exception:
+                pass
+            price = f(row["last_price"])
+            if price <= 0:
+                continue
+            score = f(row["score"]) * 10.0 + min(rvol, 10.0) * 5.0
+            market_cap = _market_cap_for(symbol, market_caps)
+            if bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= min_market_cap:
+                continue
+            by_symbol[symbol] = {
+                "symbol": symbol,
+                "side": side,
+                "broker": str(row["exchange"] or "").strip().lower(),
+                "price": round(price, 10),
+                "breakout_candle_close_ts": int(now * 1000),
+                "breakout_candle_close": round(price, 10),
+                "breakout_close": round(price, 10),
+                "ema9": 0.0,
+                "ema21": 0.0,
+                "ema9_5m": 0.0,
+                "rsi": 50.0,
+                "rvol": round(rvol, 3),
+                "spread_pct": round(spread_fraction, 6),
+                "trend_pct": f(row["atr_1m_pct"]),
+                "score": round(score, 3),
+                "market_cap_usd": round(market_cap, 2),
+                "source": "universe_db",
+                "broker": str(row["exchange"] or "").strip().lower(),
+                "scanned_at": now,
+            }
+        out = list(by_symbol.values())
+        out.sort(key=lambda item: -f(item.get("score")))
+        return out[:24]
+
+    async def _scan_live_candidates(self, now: float) -> list[dict[str, Any]]:
+        """Scan the liquid universe directly from live 1m/5m candles.
+
+        This is the anti-stall path: it does not depend on the ready-order
+        queue or the scanner's ``no_qualifying_setup_on_live_candles`` gate.
+        """
+        # Fast path: the scanner's fresh qualified universe DB already carries
+        # exchange, side, price, RVOL, spread and score. Use it first so a flat
+        # book fills immediately; the live OHLCV fan-out below is the fallback.
+        db_rows = self._scan_universe_db(now)
+        if db_rows:
+            return db_rows
+        market_service = await self._ensure_market_service()
+        if market_service is None:
+            return []
+        # Warm the exchange market maps before the concurrent fan-out. A cold
+        # MarketService can race on concurrent load_markets() and silently
+        # resolve most raw tickers to nothing (0/0 candles), which would cap
+        # the idle book at the first one or two symbols.
+        if not getattr(self, "_market_warmed", False):
+            try:
+                for exchange_id in (self.settings.get_enabled_exchanges() or []):
+                    await asyncio.wait_for(
+                        market_service.fetch_tickers(exchange_id), timeout=3.0
+                    )
+            except Exception:
+                pass
+            self._market_warmed = True
+        symbols = self._priority_symbols()
+        if not symbols:
+            return []
+        min_rvol = max(
+            0.0,
+            f(getattr(self.settings, "position_checker_min_rvol", 0.70), 0.70),
+        )
+        max_spread = max(
+            0.0,
+            f(getattr(self.settings, "position_checker_max_spread_pct", 0.0015), 0.0015),
+        )
+        concurrency = max(
+            1,
+            int(getattr(self.settings, "position_checker_scan_concurrency", 6) or 6),
+        )
+        sem = asyncio.Semaphore(concurrency)
+        market_caps = _load_market_cap_cache()
+
+        async def _one(symbol: str) -> dict[str, Any] | None:
+            async with sem:
+                try:
+                    rows_1m, rows_5m, spread = await asyncio.gather(
+                        market_service.fetch_ohlcv(symbol, "1m", 80),
+                        market_service.fetch_ohlcv(symbol, "5m", 80),
+                        market_service.fetch_spread_pct(symbol, "futures"),
+                        return_exceptions=True,
+                    )
+                except Exception:
+                    return None
+            if isinstance(rows_1m, BaseException) or isinstance(rows_5m, BaseException):
+                return None
+            closes_1m = _closed_closes(rows_1m or [])
+            volumes_1m = _closed_volumes(rows_1m or [])
+            closes_5m = _closed_closes(rows_5m or [])
+            if len(closes_1m) < 25 or len(volumes_1m) < 22:
+                return None
+            spread_pct = 0.0 if isinstance(spread, BaseException) else float(spread or 0.0)
+            if spread_pct < 0 or spread_pct > max_spread + 1e-12:
+                return None
+            price = closes_1m[-1]
+            close_ts_ms = int(rows_1m[-2][0]) + 60_000
+            ema9 = _ema(closes_1m, 9)
+            ema21 = _ema(closes_1m, 21)
+            ema9_5m = _ema(closes_5m, 9) if len(closes_5m) >= 9 else 0.0
+            rsi = _rsi(closes_1m, 14)
+            rvol = _rvol(volumes_1m, 20)
+            if price <= 0 or ema9 <= 0 or ema21 <= 0 or rvol < min_rvol:
+                return None
+            long_ok = price > ema9 > ema21 and 35.0 <= rsi <= 85.0
+            short_ok = price < ema9 < ema21 and 15.0 <= rsi <= 65.0
+            if ema9_5m > 0:
+                long_ok = long_ok and price >= ema9_5m
+                short_ok = short_ok and price <= ema9_5m
+            if long_ok == short_ok:
+                return None
+            side = "LONG" if long_ok else "SHORT"
+            try:
+                from services.risk_guards import evaluate_symbol_prefilter
+
+                verdict = evaluate_symbol_prefilter(symbol, side=side)
+                if not bool(verdict.get("approved")):
+                    return None
+            except Exception:
+                pass
+            market_cap = _market_cap_for(symbol, market_caps)
+            if bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= 500_000_000.0:
+                return None
+            trend_pct = abs(price / ema21 - 1.0) * 100.0
+            rsi_bonus = rsi if side == "LONG" else (100.0 - rsi)
+            score = rvol * 100.0 + trend_pct * 50.0 + max(0.0, rsi_bonus - 40.0) * 0.2
+            return {
+                "symbol": symbol,
+                "side": side,
+                "price": round(price, 10),
+                "breakout_candle_close_ts": close_ts_ms,
+                "breakout_candle_close": round(price, 10),
+                "breakout_close": round(price, 10),
+                "ema9": round(ema9, 10),
+                "ema21": round(ema21, 10),
+                "ema9_5m": round(ema9_5m, 10),
+                "rsi": round(rsi, 2),
+                "rvol": round(rvol, 3),
+                "spread_pct": round(spread_pct, 6),
+                "trend_pct": round(trend_pct, 4),
+                "score": round(score, 3),
+                "market_cap_usd": market_cap,
+                "source": "live_scan",
+                "scanned_at": now,
+            }
+
+        scan_timeout = max(
+            2.0,
+            f(
+                getattr(self.settings, "position_checker_scan_timeout_seconds", 20.0),
+                20.0,
+            ),
+        )
+        try:
+            tasks = [asyncio.create_task(_one(sym)) for sym in symbols]
+            done, pending = await asyncio.wait(tasks, timeout=scan_timeout)
+            for task in pending:
+                task.cancel()
+            results = []
+            for task in done:
+                try:
+                    results.append(task.result())
+                except Exception as exc:
+                    results.append(exc)
+            if pending:
+                logger.warning(
+                    f"{CHECKER_LOG_TAG} LIVE_SCAN_PARTIAL | timeout={scan_timeout:.1f}s "
+                    f"done={len(done)} pending={len(pending)}"
+                )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"{CHECKER_LOG_TAG} LIVE_SCAN_TIMEOUT | timeout={scan_timeout:.1f}s "
+                f"symbols={len(symbols)}"
+            )
+            results = []
+        candidates: list[dict[str, Any]] = []
+        for item in results:
+            if isinstance(item, BaseException) or item is None:
+                continue
+            candidates.append(item)
+        if not candidates:
+            db_rows = self._scan_universe_db(now)
+            if db_rows:
+                return db_rows
+        if not candidates and self._live_scan_cache and now - self._live_scan_cache_ts <= 30.0:
+            return list(self._live_scan_cache)
+        if candidates:
+            self._live_scan_cache = list(candidates)
+            self._live_scan_cache_ts = now
+        candidates.sort(key=lambda row: -f(row.get("score")))
+        return candidates
+
+    async def _llm_select_setups(
+        self,
+        candidates: list[dict[str, Any]],
+        balances: Mapping[str, Any],
+        *,
+        open_count: int,
+        target: int,
+        max_entries: int,
+    ) -> tuple[list[dict[str, Any]], str]:
+        llm = self._get_llm()
+        deterministic = [
+            {
+                "symbol": str(row.get("symbol") or "").upper(),
+                "side": str(row.get("side") or "").upper(),
+                "broker": "",
+                "reason": (
+                    f"deterministic ema9/21+rsi={row.get('rsi')} "
+                    f"rvol={row.get('rvol')} spread={row.get('spread_pct')}"
+                ),
+                "source": "deterministic",
+            }
+            for row in candidates[:max_entries]
+        ]
+        if llm is None or not candidates:
+            return deterministic, "deterministic"
+
+        prompt_candidates = [
+            {
+                "symbol": row.get("symbol"),
+                "side": row.get("side"),
+                "price": row.get("price"),
+                "ema9": row.get("ema9"),
+                "ema21": row.get("ema21"),
+                "rsi": row.get("rsi"),
+                "rvol": row.get("rvol"),
+                "spread_pct": row.get("spread_pct"),
+                "score": row.get("score"),
+            }
+            for row in candidates[: max(1, int(getattr(self.settings, "position_checker_llm_max_candidates", 8) or 8))]
+        ]
+        context = {
+            "open_positions": open_count,
+            "target_positions": target,
+            "max_new_setups": max_entries,
+            "broker_balances": self._balance_rows(balances),
+            "candidates": prompt_candidates,
+        }
+        timeout = max(
+            0.25,
+            f(getattr(self.settings, "position_checker_llm_timeout_seconds", 4.0), 4.0),
+        )
+        try:
+            response = await asyncio.wait_for(
+                llm.ainvoke(
+                    [
+                        {"role": "system", "content": _LLM_LIVE_SELECT_SYSTEM_PROMPT},
+                        {
+                            "role": "user",
+                            "content": "LIVE_SELECTION_CONTEXT\n"
+                            + json.dumps(context, indent=2, default=str),
+                        },
+                    ]
+                ),
+                timeout=timeout,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"{CHECKER_LOG_TAG} [LLM_FALLBACK_DETERMINISTIC] "
+                f"reason={type(exc).__name__} timeout={timeout:.1f}s "
+                f"action=deterministic_live_scan_continues"
+            )
+            return deterministic, "deterministic"
+        parsed = _parse_llm_json(response)
+        setups = parsed.get("setups") if isinstance(parsed, dict) else None
+        if not isinstance(setups, list):
+            logger.warning(
+                f"{CHECKER_LOG_TAG} [LLM_FALLBACK_DETERMINISTIC] "
+                f"reason=invalid_json action=deterministic_live_scan_continues"
+            )
+            return deterministic, "deterministic"
+        by_symbol = {row["symbol"]: row for row in candidates}
+        selected: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in setups:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            if sym not in by_symbol or sym in seen:
+                continue
+            side = str(row.get("side") or by_symbol[sym]["side"]).strip().upper()
+            if side not in {"LONG", "SHORT"}:
+                continue
+            seen.add(sym)
+            selected.append(
+                {
+                    "symbol": sym,
+                    "side": side,
+                    "broker": str(row.get("broker") or "").strip().lower(),
+                    "reason": str(row.get("reason") or "llm_selected")[:240],
+                    "source": "llm",
+                }
+            )
+            if len(selected) >= max_entries:
+                break
+        if not selected:
+            logger.warning(
+                f"{CHECKER_LOG_TAG} [LLM_FALLBACK_DETERMINISTIC] "
+                f"reason=empty_selection action=deterministic_live_scan_continues"
+            )
+            return deterministic, "deterministic"
+        return selected, "llm"
+
+    def _assign_broker(
+        self,
+        setup: Mapping[str, Any],
+        *,
+        balances: Mapping[str, Any],
+        counts: Mapping[str, int],
+        target: int,
+    ) -> str | None:
+        min_margin = max(
+            0.0,
+            f(getattr(self.settings, "position_checker_min_margin_usdt", 2.5), 2.5),
+        )
+        preferred = str(setup.get("broker") or "").strip().lower()
+
+        def _available(broker: str) -> float:
+            bal = balances.get(broker) if isinstance(balances, Mapping) else None
+            if not isinstance(bal, Mapping):
+                return 0.0
+            return f(
+                bal.get("available")
+                or bal.get("free")
+                or bal.get("equity")
+                or bal.get("total")
+            )
+
+        # Keep a small buffer above the exchange minimum so the receiver's
+        # 90%-headroom check does not reject an order the engine thought fit.
+        min_headroom = min_margin + 1.5
+
+        def _eligible(broker: str) -> bool:
+            return (
+                broker in BROKERS
+                and int(counts.get(broker, 0) or 0) < target
+                and _available(broker) >= min_headroom
+            )
+
+        if preferred:
+            # Respect the candidate's own exchange listing: a symbol that is
+            # only listed on Binance must never be rerouted to Bybit/OKX just
+            # because that broker has more headroom.
+            return preferred if _eligible(preferred) else None
+        ranked = sorted(
+            BROKERS,
+            key=lambda b: (int(counts.get(b, 0) or 0), -_available(b)),
+        )
+        for broker in ranked:
+            if _eligible(broker):
+                return broker
+        return None
+
+    async def _dispatch_direct_setup(
+        self,
+        setup: Mapping[str, Any],
+        *,
+        entry_price: float,
+        now: float,
+    ) -> dict[str, Any]:
+        symbol = str(setup.get("symbol") or "").strip().upper()
+        side = str(setup.get("side") or "").strip().upper()
+        broker = str(setup.get("broker") or "").strip().lower()
+        if not symbol or side not in {"LONG", "SHORT"} or broker not in BROKERS:
+            return {"ok": False, "error": "invalid_direct_setup"}
+        market_cap = f(setup.get("market_cap_usd"), 0.0)
+        if bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= 500_000_000.0:
+            return {"ok": False, "error": "market_cap_unverified"}
+        # The DB/scan price can be minutes old. Re-anchor to the exact live
+        # mark so the receiver's anti-chase drift guard does not reject a valid
+        # setup with `mark_drift_exceeds_*pct`.
+        try:
+            market_service = await self._ensure_market_service()
+            if market_service is not None:
+                live_price = await asyncio.wait_for(
+                    market_service.fetch_last_price(symbol, broker), timeout=3.0
+                )
+                if live_price > 0:
+                    entry_price = float(live_price)
+        except Exception as exc:
+            logger.debug("%s direct live price failed %s: %s", CHECKER_LOG_TAG, symbol, exc)
+        if entry_price <= 0:
+            return {"ok": False, "error": "live_price_unavailable"}
+        leverage = max(
+            1,
+            int(getattr(self.settings, "order_list_leverage", 5) or 5),
+        )
+        sl_roi = max(1.0, f(getattr(self.settings, "order_list_sl_roi_pct", 7.5), 7.5))
+        tp1_roi = max(1.0, f(getattr(self.settings, "order_list_tp1_roi_pct", 8.0), 8.0))
+        move_sl = (sl_roi / 100.0) / leverage
+        move_tp = (tp1_roi / 100.0) / leverage
+        if side == "LONG":
+            sl_price = entry_price * (1.0 - move_sl)
+            tp1_price = entry_price * (1.0 + move_tp)
+        else:
+            sl_price = entry_price * (1.0 + move_sl)
+            tp1_price = entry_price * (1.0 - move_tp)
+        bucket = int(now // 60)
+        payload: dict[str, Any] = {
+            "session_id": f"position_checker:{broker}:{symbol}:{bucket}",
+            "thread_id": f"position_checker:{broker}:{symbol}",
+            "market_type": "PERPETUAL",
+            "exchange": broker,
+            "symbol": symbol,
+            "side": side,
+            "action": "buy" if side == "LONG" else "sell",
+            "entry": round(entry_price, 10),
+            "entry_price": round(entry_price, 10),
+            "breakout_candle_close_ts": int(now * 1000),
+            "breakout_candle_close": round(entry_price, 10),
+            "breakout_close": round(entry_price, 10),
+            "sl_roi_pct": sl_roi,
+            "tp1_roi_pct": tp1_roi,
+            "tp2_roi_pct": 0.0,
+            "single_tp": True,
+            "tp1_close_pct": 1.0,
+            "tp2_close_pct": 0.0,
+            "leverage": leverage,
+            "margin_mode": "isolated",
+            "strategy": "POSITION_CHECKER",
+            "strategy_id": "POSITION_CHECKER",
+            "market_cap_usd": f(setup.get("market_cap_usd"), 0.0),
+            "strategy_detail": (
+                f"zero_idle_live|{setup.get('source', 'deterministic')}|"
+                f"rsi={setup.get('rsi', '-')}|rvol={setup.get('rvol', '-')}|"
+                f"spread={setup.get('spread_pct', '-')}|{str(setup.get('reason') or '')[:120]}"
+            ),
+            "setup_type": "position_checker_live",
+            "origin": "lg",
+            "mode": "LIVE",
+            "size_mode": "balance_pct",
+            "balance_pct": 0.25,
+            "timeframe": "1m",
+            "trigger_timeframe": "1m",
+            "regime_timeframe": "5m",
+            "min_margin_usdt": f(getattr(self.settings, "position_checker_min_margin_usdt", 2.5), 2.5),
+            "max_margin_usdt": 6.0,
+            "immediate_sync": True,
+            "sync": True,
+            "signal_id": f"pc-{broker}-{symbol}-{side}-{bucket}",
+            "confidence": 0.72,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now)),
+        }
+        webhook = await self._ensure_webhook()
+        if webhook is None:
+            return {"ok": False, "error": "webhook_unavailable"}
+        try:
+            result = await asyncio.wait_for(webhook.send_signal(payload), timeout=8.0)
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": "webhook_timeout"}
+        except Exception as exc:
+            return {"ok": False, "error": f"webhook_error:{exc}"}
+        body = result.get("response") if isinstance(result.get("response"), dict) else {}
+        status = str(body.get("status") or "").lower()
+        accepted = {"ok", "executed", "partial_brackets", "accepted", "dry_run"}
+        if not result.get("success"):
+            return {
+                "ok": False,
+                "error": str(result.get("error") or "webhook_rejected"),
+                "status": status,
+                "body": body,
+            }
+        if status and status not in accepted:
+            return {
+                "ok": False,
+                "error": str(body.get("error") or body.get("detail") or status),
+                "status": status,
+                "body": body,
+            }
+        return {
+            "ok": True,
+            "status": status or "accepted",
+            "entry_price": f(body.get("entry"), entry_price),
+            "order_id": body.get("order_id") or body.get("orderId"),
+            "body": body,
+        }
+
+    async def _fill_from_live(
+        self,
+        result: CheckerResult,
+        positions: list[dict[str, Any]],
+        balances: Mapping[str, Any],
+        *,
+        force_llm: bool,
+    ) -> None:
+        # Refresh the live book immediately before sizing/dispatch. The
+        # hunter/master-controller may have opened positions since the cycle
+        # started; stale headroom is the main cause of receiver min-margin
+        # rejections.
+        try:
+            fresh_positions, fresh_balances = await self._open_positions()
+            if fresh_positions or fresh_balances:
+                positions = fresh_positions
+                balances = fresh_balances
+        except Exception:
+            pass
+        target = self._target_positions()
+        result.target_positions = target
+        result.open_count = len(positions)
+        if not bool(getattr(self.settings, "position_checker_enabled", True)):
+            result.status = "DISABLED"
+            result.action = "WAIT"
+            result.llm_recovery = "disabled"
+            return
+        if bool(getattr(self.settings, "dry_run", False)):
+            result.status = "DRY_RUN"
+            result.action = "WOULD_SCAN"
+            result.llm_recovery = "dry_run"
+            return
+        open_count = len(positions)
+        if open_count >= target:
+            return
+        had_open = bool(result.opened)
+        now = self.clock()
+        cooldown = max(
+            0.0,
+            f(
+                getattr(self.settings, "position_checker_entry_cooldown_seconds", 15.0),
+                15.0,
+            ),
+        )
+        if self._last_entry_ts and now - self._last_entry_ts < cooldown:
+            result.status = "COOLDOWN"
+            result.action = "WAIT"
+            result.llm_recovery = "cooldown"
+            return
+        scan_interval = max(
+            1.0,
+            f(
+                getattr(self.settings, "position_checker_scan_interval_seconds", 12.0),
+                12.0,
+            ),
+        )
+        use_cache = (
+            self._direct_scan_rows
+            and (now - self._direct_scan_ts) < scan_interval
+        )
+        if use_cache:
+            candidates = list(self._direct_scan_rows)
+        else:
+            candidates = await self._scan_live_candidates(now)
+            if candidates:
+                self._direct_scan_ts = now
+                self._direct_scan_rows = list(candidates)
+            elif self._direct_scan_rows and (now - self._direct_scan_ts) < 60.0:
+                # A timed-out/rate-limited scan must not blank the book when a
+                # recent valid candidate set is still available.
+                candidates = list(self._direct_scan_rows)
+        result.direct_candidates = [
+            {
+                "symbol": row.get("symbol"),
+                "side": row.get("side"),
+                "price": row.get("price"),
+                "rsi": row.get("rsi"),
+                "rvol": row.get("rvol"),
+                "spread_pct": row.get("spread_pct"),
+                "score": row.get("score"),
+            }
+            for row in candidates[:12]
+        ]
+        if not candidates:
+            result.rejections.append("live_scan_no_candidates")
+            if had_open:
+                return
+            result.status = "NO_TRADE"
+            result.action = "WAIT"
+            result.llm_recovery = "live_scan_no_candidates"
+            return
+
+        reject_cooldown = max(
+            0.0,
+            f(
+                getattr(
+                    self.settings,
+                    "position_checker_direct_reject_cooldown_seconds",
+                    90.0,
+                ),
+                90.0,
+            ),
+        )
+        ranked = [
+            row
+            for row in candidates
+            if now - self._direct_reject_ts.get(str(row.get("symbol")), 0.0)
+            >= reject_cooldown
+        ]
+        if not ranked:
+            result.rejections.append("all_live_candidates_in_reject_cooldown")
+            if had_open:
+                return
+            result.status = "NO_TRADE"
+            result.action = "WAIT"
+            result.llm_recovery = "live_scan_reject_cooldown"
+            return
+
+        max_entries = max(
+            1,
+            min(
+                target - open_count,
+                int(
+                    getattr(
+                        self.settings, "position_checker_max_entries_per_cycle", 5
+                    )
+                    or 5
+                ),
+            ),
+        )
+        audit_sec = max(
+            1.0,
+            f(getattr(self.settings, "position_checker_audit_seconds", 60.0), 60.0),
+        )
+        use_llm = force_llm or (now - self._last_llm_select_ts >= audit_sec)
+        if use_llm:
+            selected, source = await self._llm_select_setups(
+                ranked,
+                balances,
+                open_count=open_count,
+                target=target,
+                max_entries=max_entries,
+            )
+            self._last_llm_select_ts = now
+            self._last_audit_ts = now
+            result.llm_selection = source
+        else:
+            selected = [
+                {
+                    "symbol": row["symbol"],
+                    "side": row["side"],
+                    "broker": "",
+                    "reason": (
+                        f"deterministic ema9/21+rsi={row.get('rsi')} "
+                        f"rvol={row.get('rvol')}"
+                    ),
+                    "source": "deterministic",
+                }
+                for row in ranked[: max(max_entries, min(len(ranked), max_entries * 3))]
+            ]
+            result.llm_selection = "deterministic_fast_tick"
+
+        counts = self._broker_counts(positions)
+        existing = _open_symbol_set(positions)
+        # Snapshot lag can hide a just-opened symbol for a cycle; keep a short
+        # local lock so the same symbol is never opened on a second broker.
+        for locked_sym, opened_ts in self._symbol_ts.items():
+            if now - opened_ts < 120.0:
+                existing.add(locked_sym)
+        min_notional = max(
+            0.0,
+            f(
+                getattr(self.settings, "position_checker_min_notional_usdt", 5.0),
+                5.0,
+            ),
+        )
+        price_by_symbol = {row["symbol"]: row for row in ranked}
+        planned: list[dict[str, Any]] = []
+
+        def _plan(setup: Mapping[str, Any], *, annotate: bool = True) -> bool:
+            sym = str(setup.get("symbol") or "").strip().upper()
+            if not sym or sym in existing:
+                return False
+            row = price_by_symbol.get(sym)
+            if row is None:
+                return False
+            broker = self._assign_broker(
+                setup, balances=balances, counts=counts, target=target
+            )
+            if broker is None:
+                if annotate:
+                    result.rejections.append(f"no_funded_broker:{sym}")
+                return False
+            available = 0.0
+            bal = balances.get(broker) if isinstance(balances, Mapping) else None
+            if isinstance(bal, Mapping):
+                available = f(
+                    bal.get("available")
+                    or bal.get("free")
+                    or bal.get("equity")
+                    or bal.get("total")
+                )
+            leverage = max(
+                1, int(getattr(self.settings, "order_list_leverage", 5) or 5)
+            )
+            if available * leverage < min_notional:
+                if annotate:
+                    result.rejections.append(
+                        f"min_notional_exceeds_headroom:{sym}:{broker}:"
+                        f"{available * leverage:.2f}<{min_notional:.2f}"
+                    )
+                return False
+            existing.add(sym)
+            counts[broker] = int(counts.get(broker, 0) or 0) + 1
+            planned.append(
+                {
+                    **setup,
+                    "broker": broker,
+                    "rsi": row.get("rsi"),
+                    "rvol": row.get("rvol"),
+                    "spread_pct": row.get("spread_pct"),
+                    "breakout_candle_close_ts": row.get("breakout_candle_close_ts"),
+                    "breakout_candle_close": row.get("breakout_candle_close"),
+                    "breakout_close": row.get("breakout_close"),
+                    "market_cap_usd": row.get("market_cap_usd"),
+                }
+            )
+            return True
+
+        for setup in selected:
+            if len(planned) >= max_entries:
+                break
+            _plan(setup)
+
+        # If the LLM selection (or broker/preflight checks) produced no
+        # fills, fall back to the next deterministic candidates so a single
+        # veto never leaves the book empty.
+        if not planned:
+            for row in ranked:
+                if len(planned) >= max_entries:
+                    break
+                sym = str(row.get("symbol") or "").upper()
+                if sym in existing:
+                    continue
+                _plan(
+                    {
+                        "symbol": sym,
+                        "side": row.get("side"),
+                        "broker": "",
+                        "reason": (
+                            f"deterministic_fallback ema9/21+rsi={row.get('rsi')} "
+                            f"rvol={row.get('rvol')}"
+                        ),
+                        "source": "deterministic",
+                    }
+                )
+
+        if not planned:
+            logger.warning(
+                "%s LIVE_SCAN_NO_FILL_DEBUG | ranked=%d selected=%d existing=%d "
+                "open=%d target=%d max_entries=%d balances=%s",
+                CHECKER_LOG_TAG,
+                len(ranked),
+                len(selected),
+                len(existing),
+                open_count,
+                target,
+                max_entries,
+                list(balances.keys()) if isinstance(balances, Mapping) else "?",
+            )
+            if had_open:
+                return
+            result.status = "NO_TRADE"
+            result.action = "WAIT"
+            result.llm_recovery = "live_scan_no_fill"
+            return
+
+        sem = asyncio.Semaphore(1)
+
+        async def _run(setup: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            async with sem:
+                row = price_by_symbol.get(str(setup.get("symbol") or "").upper()) or {}
+                dispatch = await self._dispatch_direct_setup(
+                    setup,
+                    entry_price=f(row.get("price")),
+                    now=self.clock(),
+                )
+                return dict(setup), dispatch
+
+        outcomes = await asyncio.gather(*[_run(item) for item in planned])
+        opened = 0
+        for setup, dispatch in outcomes:
+            sym = str(setup.get("symbol") or "").upper()
+            broker = str(setup.get("broker") or "").lower()
+            if dispatch.get("ok"):
+                opened += 1
+                self._direct_reject_ts.pop(sym, None)
+                self._symbol_ts[sym] = self.clock()
+                result.opened.append(
+                    {
+                        "symbol": sym,
+                        "broker": broker,
+                        "side": setup.get("side"),
+                        "strategy": "POSITION_CHECKER",
+                        "strategy_detail": "zero_idle_live",
+                        "entry": price_by_symbol.get(sym, {}).get("price"),
+                        "live_entry": dispatch.get("entry_price"),
+                        "rsi": setup.get("rsi"),
+                        "rvol": setup.get("rvol"),
+                        "source": setup.get("source"),
+                        "trigger": "direct_live_scan",
+                    }
+                )
+                logger.info(
+                    f"{CHECKER_LOG_TAG} DIRECT_LIVE_ENTRY | broker={broker} "
+                    f"symbol={sym} side={setup.get('side')} "
+                    f"source={setup.get('source')} rvol={setup.get('rvol')} "
+                    f"rsi={setup.get('rsi')} "
+                    f"live_entry={f(dispatch.get('entry_price')):.8f}"
+                )
+            else:
+                self._direct_reject_ts[sym] = self.clock()
+                result.rejections.append(
+                    f"direct_dispatch_failed:{broker}:{sym}:"
+                    f"{dispatch.get('error') or dispatch.get('status') or 'unknown'}"
+                )
+        result.open_count = len(positions) + opened
+        if opened:
+            self._last_entry_ts = self.clock()
+            self._consecutive_failures = 0
+            self._zero_cycles = 0
+            result.status = "OPENED"
+            result.action = "DIRECT_LIVE_SCAN_ENTRY"
+            result.llm_recovery = (
+                "llm_selected" if result.llm_selection == "llm" else "deterministic"
+            )
+        else:
+            self._consecutive_failures += 1
+            result.status = "NO_TRADE"
+            result.action = "WAIT"
+            result.llm_recovery = "direct_dispatch_failed"
 
     # -- Tier 2: non-blocking LLM assist --------------------------------
     async def _llm_diagnose(
@@ -629,7 +1898,7 @@ class PositionChecker:
         try:
             escalation = await a2a.escalate(context)
         except Exception as exc:
-            logger.warning("%s A2A escalate failed: %s", CHECKER_LOG_TAG, exc)
+            logger.warning(f"{CHECKER_LOG_TAG} A2A escalate failed: {exc}")
             return False
         sent = int(escalation.get("sent") or 0)
         result.a2a_escalated = sent > 0
@@ -639,7 +1908,7 @@ class PositionChecker:
         return result.a2a_escalated
 
     # -- public cycle ---------------------------------------------------
-    async def check(self, *, trigger: str = "cycle") -> dict[str, Any]:
+    async def check(self, *, trigger: str = "cycle", force_llm: bool = False) -> dict[str, Any]:
         async with self._lock:
             self.tick_count += 1
             result = CheckerResult()
@@ -648,20 +1917,44 @@ class PositionChecker:
             try:
                 positions, balances = await self._open_positions()
                 result.open_count = len(positions)
+                result.target_positions = self._target_positions()
 
-                # 1) 60-second hard close first, regardless of PnL.
-                positions = await self._enforce_60s(positions, result)
+                # 1) Fee-aware 60s profit lock first, then 300s safety cap.
+                positions = await self._enforce_exits(positions, result)
                 result.open_count = len(positions)
 
-                if positions:
+                # 2) Ready-order queue fills the first slot(s) from flat.
+                if not positions:
+                    self._zero_cycles += 1
+                    await self._consume_queue(result, balances)
+                else:
+                    self._zero_cycles = 0
+                    state_trigger = "positions_open"
                     result.status = "MANAGING_POSITIONS"
                     result.action = "MONITORING"
                     result.llm_recovery = "not_needed"
-                    self._zero_cycles = 0
-                    state_trigger = "positions_open"
-                else:
-                    self._zero_cycles += 1
-                    await self._consume_queue(result, balances)
+
+                # 3) Zero-idle: if the book is still below target, scan live
+                #    1m/5m candles directly instead of waiting for the queue
+                #    or the scanner's no_qualifying_setup gate.
+                effective_positions = list(positions)
+                for opened in result.opened:
+                    effective_positions.append(
+                        {
+                            "broker": opened.get("broker"),
+                            "symbol": opened.get("symbol"),
+                            "side": opened.get("side"),
+                            "qty": 1.0,
+                        }
+                    )
+                if len(effective_positions) < result.target_positions:
+                    await self._fill_from_live(
+                        result,
+                        effective_positions,
+                        balances,
+                        force_llm=force_llm,
+                    )
+                    # _fill_from_live refreshes and reports the live count.
 
                 queue_depth = await self.queue.depth(now_ts=now)
                 result.queue_depth = queue_depth
@@ -682,7 +1975,7 @@ class PositionChecker:
                 result.llm_recovery = "error"
                 result.llm_reason = str(exc)
                 self._consecutive_failures += 1
-                logger.warning("%s cycle error: %s", CHECKER_LOG_TAG, exc)
+                logger.warning(f"{CHECKER_LOG_TAG} cycle error: {exc}")
                 try:
                     await self._maybe_escalate(
                         result,
@@ -707,17 +2000,14 @@ class PositionChecker:
             try:
                 _atomic_write_json(self.state_path, payload)
             except Exception as exc:
-                logger.debug("%s state write failed: %s", CHECKER_LOG_TAG, exc)
+                logger.debug(f"{CHECKER_LOG_TAG} state write failed: {exc}")
             logger.info(
-                "%s open_count=%d llm_recovery=%s action=%s status=%s "
-                "closed60s=%d queue_depth=%d",
-                CHECKER_LOG_TAG,
-                result.open_count,
-                result.llm_recovery,
-                result.action,
-                result.status,
-                result.closed_60s,
-                result.queue_depth,
+                f"{CHECKER_LOG_TAG} open_count={result.open_count} "
+                f"target={result.target_positions} llm_recovery={result.llm_recovery} "
+                f"action={result.action} status={result.status} "
+                f"closed60s={result.closed_60s} queue_depth={result.queue_depth} "
+                f"direct_candidates={len(result.direct_candidates)} "
+                f"llm_selection={result.llm_selection}"
             )
             return payload
 
@@ -734,8 +2024,8 @@ class PositionChecker:
         cooldown = max(
             0.0,
             f(
-                getattr(self.settings, "position_checker_entry_cooldown_seconds", 15.0)
-                or 15.0,
+                getattr(self.settings, "position_checker_entry_cooldown_seconds", 15.0),
+                15.0,
             ),
         )
         if now - self._last_entry_ts < cooldown:
@@ -798,14 +2088,10 @@ class PositionChecker:
                 result.action = "QUEUE_MARKET_ENTRY"
                 result.llm_recovery = "not_needed"
                 logger.info(
-                    "%s QUEUE_MARKET_ENTRY | broker=%s symbol=%s side=%s strategy=%s "
-                    "live_entry=%.8f",
-                    CHECKER_LOG_TAG,
-                    popped.get("broker"),
-                    popped.get("symbol"),
-                    popped.get("side"),
-                    popped.get("strategy"),
-                    live_price_hint(dispatch),
+                    f"{CHECKER_LOG_TAG} QUEUE_MARKET_ENTRY | "
+                    f"broker={popped.get('broker')} symbol={popped.get('symbol')} "
+                    f"side={popped.get('side')} strategy={popped.get('strategy')} "
+                    f"live_entry={live_price_hint(dispatch):.8f}"
                 )
                 if dispatched >= 1:
                     break
@@ -886,6 +2172,109 @@ class PositionChecker:
             decision.get("root_cause") or "deterministic_wait"
         )[:120]
 
+    # -- background loop ------------------------------------------------
+    async def run_forever(
+        self,
+        *,
+        interval_seconds: float | None = None,
+        audit_seconds: float | None = None,
+        stop_event: asyncio.Event | None = None,
+    ) -> None:
+        """Run the checker independently of the per-coin LangGraph cycles.
+
+        Every ``interval_seconds`` (default 3s) it enforces exits and fills the
+        book. A full LLM audit/recovery pass runs every ``audit_seconds``
+        (default 60s); fast ticks keep the deterministic path warm.
+        """
+        interval = max(
+            0.5,
+            float(
+                interval_seconds
+                if interval_seconds is not None
+                else getattr(self.settings, "position_checker_interval_seconds", 3.0)
+                or 3.0
+            ),
+        )
+        audit = max(
+            interval,
+            float(
+                audit_seconds
+                if audit_seconds is not None
+                else getattr(self.settings, "position_checker_audit_seconds", 60.0)
+                or 60.0
+            ),
+        )
+        self._stop_event = stop_event or asyncio.Event()
+        logger.info(
+            f"{CHECKER_LOG_TAG} BACKGROUND_START | interval={interval:.1f}s "
+            f"audit={audit:.1f}s target={self._target_positions()}"
+        )
+        while not self._stop_event.is_set():
+            started = self.clock()
+            force_llm = (started - self._last_audit_ts) >= audit
+            cycle_timeout = max(
+                1.0,
+                f(
+                    getattr(
+                        self.settings, "position_checker_cycle_timeout_seconds", 28.0
+                    ),
+                    28.0,
+                ),
+            )
+            try:
+                await asyncio.wait_for(
+                    self.check(
+                        trigger="audit" if force_llm else "background",
+                        force_llm=force_llm,
+                    ),
+                    timeout=cycle_timeout,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"{CHECKER_LOG_TAG} BACKGROUND_TICK_TIMEOUT | "
+                    f"timeout={cycle_timeout:.1f}s action=next_tick"
+                )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning(f"{CHECKER_LOG_TAG} BACKGROUND_TICK_ERROR | {exc}")
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=max(0.1, interval - (self.clock() - started)),
+                )
+            except asyncio.TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                break
+        logger.info(f"{CHECKER_LOG_TAG} BACKGROUND_STOP")
+
+    async def start_background(
+        self,
+        *,
+        interval_seconds: float | None = None,
+        audit_seconds: float | None = None,
+        stop_event: asyncio.Event | None = None,
+    ) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._task = asyncio.create_task(
+            self.run_forever(
+                interval_seconds=interval_seconds,
+                audit_seconds=audit_seconds,
+                stop_event=stop_event,
+            ),
+            name="position-checker-background",
+        )
+
+    async def stop_background(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+
 
 def live_price_hint(dispatch: Mapping[str, Any]) -> float:
     for key in ("entry_price", "live_price", "price"):
@@ -907,6 +2296,7 @@ def get_position_checker(
     queue: OrderListQueue | None = None,
     llm: Any | None = None,
     a2a: Any | None = None,
+    webhook_service: Any | None = None,
     state_path: Path | str | None = None,
 ) -> PositionChecker:
     """Return the process-wide ``position_checker`` singleton."""
@@ -920,6 +2310,7 @@ def get_position_checker(
             queue=queue,
             llm=llm,
             a2a=a2a,
+            webhook_service=webhook_service,
             state_path=state_path,
         )
     else:
@@ -931,6 +2322,8 @@ def get_position_checker(
             _CHECKER._market_service = market_service
         if a2a is not None and _CHECKER.a2a is None:
             _CHECKER.a2a = a2a
+        if webhook_service is not None and _CHECKER._webhook_service is None:
+            _CHECKER._webhook_service = webhook_service
     return _CHECKER
 
 

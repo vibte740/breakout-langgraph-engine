@@ -32,6 +32,7 @@ from graph.nodes import (
     hermes_posttrade_evaluator_node,
     position_checker_node,
     order_list_node,
+    manage_positions_node,
 )
 from models.state import CoinMonitorState, create_initial_state
 from graph.nodes_micro_scalp import (
@@ -86,6 +87,27 @@ def is_heartbeat_fresh(path: Path | str | None = None, max_age_seconds: float = 
 def build_coin_thread_id(exchange: str, perp_symbol: str, timeframe: str) -> str:
     """Build deterministic persistent LangGraph thread_id per perpetual coin."""
     return f"perp_breakout:{exchange.lower()}:{perp_symbol}:{timeframe}"
+
+
+def _route_after_position_checker(
+    state: CoinMonitorState,
+) -> Literal["scan_and_enter", "manage_positions"]:
+    """Route after the checker: refill the floor, or monitor when full.
+
+    The graph itself is still a finite cycle; ``BreakoutEngine.run_continuous``
+    is the 10–15s outer loop, so a completed entry/monitor cycle immediately
+    returns to ``position_checker`` instead of parking the book.
+    """
+    settings = get_settings()
+    minimum = max(1, int(getattr(settings, "min_open_positions", 5) or 5))
+    open_count = int(
+        state.get("position_checker_open_count")
+        or state.get("active_positions")
+        or 0
+    )
+    if open_count < minimum:
+        return "scan_and_enter"
+    return "manage_positions"
 
 
 def _route_after_hourly_scanner(state: CoinMonitorState) -> Literal["fetch_market_data", "end"]:
@@ -284,11 +306,23 @@ def create_breakout_workflow() -> StateGraph:
     # (and enforces the 60s hard close) while the producer keeps the queue fed.
     workflow.add_node("position_checker", position_checker_node)
     workflow.add_node("order_list", order_list_node)
+    workflow.add_node("manage_positions", manage_positions_node)
 
     # Define edges
     workflow.set_entry_point("position_checker")
-    workflow.add_edge("position_checker", "order_list")
+    # Always refill toward MIN_OPEN_POSITIONS (5); only route to monitoring
+    # once the book is at or above the floor. The outer run_continuous loop
+    # re-enters position_checker every position_checker_loop_interval_seconds.
+    workflow.add_conditional_edges(
+        "position_checker",
+        _route_after_position_checker,
+        {
+            "scan_and_enter": "order_list",
+            "manage_positions": "manage_positions",
+        },
+    )
     workflow.add_edge("order_list", "hourly_scanner")
+    workflow.add_edge("manage_positions", END)
 
     # Route after hourly scanner
     workflow.add_conditional_edges(
@@ -675,6 +709,27 @@ class BreakoutEngine:
             except Exception as hunter_err:
                 hunter = None
                 logger.warning(f"OPPORTUNITY_HUNTER_START_FAILED: {hunter_err}")
+
+        # Zero-idle position_checker background loop. It runs independently of
+        # per-coin graph candidates, every 3s, with a 60s LLM audit pass. This
+        # is what prevents the book from sitting at 0 when the scanner rejects
+        # every coin with no_qualifying_setup_on_live_candles.
+        checker = None
+        if bool(getattr(settings, "position_checker_enabled", True)):
+            try:
+                from services.position_checker import get_position_checker
+
+                checker = get_position_checker(settings=settings, hunter=hunter)
+                await checker.start_background(stop_event=stop_event)
+                logger.info(
+                    "POSITION_CHECKER_BACKGROUND_STARTED | interval=%ss audit=%ss target=%d",
+                    getattr(settings, "position_checker_interval_seconds", 3.0),
+                    getattr(settings, "position_checker_audit_seconds", 60.0),
+                    getattr(settings, "position_checker_target_positions", 6),
+                )
+            except Exception as checker_err:
+                checker = None
+                logger.warning(f"POSITION_CHECKER_BACKGROUND_START_FAILED: {checker_err}")
 
         # Loss-streak triggered DeepSeek strategy evolution: every few minutes it
         # inspects the last 5/10 closed trades and, when a losing window is
@@ -1142,6 +1197,11 @@ class BreakoutEngine:
                     await hunter.stop()
                 except Exception as hunter_stop_err:
                     logger.warning(f"OPPORTUNITY_HUNTER_STOP_FAILED: {hunter_stop_err}")
+            if checker is not None:
+                try:
+                    await checker.stop_background()
+                except Exception as checker_stop_err:
+                    logger.warning(f"POSITION_CHECKER_STOP_FAILED: {checker_stop_err}")
             if self_improver is not None:
                 try:
                     await self_improver.stop()
