@@ -57,8 +57,9 @@ services:
         max-file: "3"
     command: ["python", "main.py", "monitor", "--interval", "12"]
 
-  # Supertrend Scanner (runs every 5 minutes via cron)
+  # Supertrend Scanner (legacy - disabled under Strategy D exclusive mode)
   supertrend-scanner:
+    profiles: ["legacy"]
     build: .
     container_name: supertrend-scanner
     env_file: .env

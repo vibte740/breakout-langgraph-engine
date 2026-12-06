@@ -199,9 +199,15 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
     except Exception as exc:
         logging.warning("Internal control server failed to start: %s", exc)
 
+    from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+    exclusive_d = is_strategy_d_exclusive_enabled(settings)
+
     parallel_scalp_task = None
     try:
-        if bool(getattr(settings, "parallel_scalp_enabled", False)):
+        if exclusive_d:
+            logging.info("PARALLEL_SCALP_DISABLED | strategy_d_exclusive=True")
+        elif bool(getattr(settings, "parallel_scalp_enabled", False)):
             from graph.parallel_scalp_graph import run_parallel_scalp_forever
 
             parallel_scalp_task = asyncio.create_task(
@@ -218,10 +224,13 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
 
     ccxt_scheduler = None
     try:
-        from services.ccxt_universe_scheduler import get_ccxt_universe_scheduler
+        if exclusive_d or not bool(getattr(settings, "ccxt_universe_scheduler_enabled", True)):
+            logging.info("CCXT_UNIVERSE_SCHEDULER_DISABLED | strategy_d_exclusive=%s", exclusive_d)
+        else:
+            from services.ccxt_universe_scheduler import get_ccxt_universe_scheduler
 
-        ccxt_scheduler = get_ccxt_universe_scheduler()
-        await ccxt_scheduler.start()
+            ccxt_scheduler = get_ccxt_universe_scheduler()
+            await ccxt_scheduler.start()
     except Exception as exc:
         logging.warning("CCXT universe scheduler failed to start: %s", exc)
 

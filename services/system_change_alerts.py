@@ -67,14 +67,20 @@ _IGNORED_DIFF_KEYS = {
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
+def is_system_change_alerts_enabled(settings: Any | None = None) -> bool:
+    """Return True only when system/strategy change Telegram alerts are explicitly enabled."""
+    raw = os.getenv("SYSTEM_CHANGE_ALERTS_ENABLED")
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+    if settings is not None:
+        val = getattr(settings, "system_change_alerts_enabled", None)
+        if val is not None:
+            return bool(val)
+    return False
+
+
 def _enabled() -> bool:
-    return str(os.getenv("SYSTEM_CHANGE_ALERTS_ENABLED", "true")).strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-        "disabled",
-    }
+    return is_system_change_alerts_enabled()
 
 
 def _tests_allowed_to_send() -> bool:

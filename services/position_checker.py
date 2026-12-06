@@ -390,6 +390,14 @@ class PositionChecker:
         self._direct_scan_ts = 0.0
         self._direct_scan_rows: list[dict[str, Any]] = []
         self._peak_net_pnl: dict[str, float] = {}
+        self._strategy_d_seen_candles: dict[tuple[str, str], int] = {}
+        self._strategy_d_sl_cooldown_ts: dict[str, float] = {}
+        self._strategy_d_logged_candles: dict[tuple[str, int], float] = {}
+        self._strategy_d_peak_prices: dict[str, float] = {}
+        self._strategy_d_shadow_ts: float = 0.0
+        self._exit_locks: dict[str, asyncio.Lock] = {}
+        self._adaptive_states: dict[str, Any] = {}
+        self._adaptive_shadow_logged: set[tuple[str, str]] = set()
         self.tick_count = 0
         self.last_result: dict[str, Any] = {}
         self._task: asyncio.Task[Any] | None = None
@@ -608,41 +616,169 @@ class PositionChecker:
             sym = str(pos.get("symbol") or "").upper()
             broker = str(pos.get("broker") or "").strip().lower()
             peak_key = f"{broker}:{sym}:{str(pos.get('side') or '').upper()}"
-            peak = self._peak_net_pnl.get(peak_key)
-            decision = evaluate_lifetime_exit(
-                pos,
-                now=now,
-                fee_pct=fee_pct,
-                profit_lock_seconds=profit_lock_sec,
-                max_hold_seconds=safety_max_sec,
-                min_net_pnl_usdt=min_net_pnl,
-                peak_net_pnl_usdt=peak,
+            strat_blob = " ".join(
+                str(pos.get(k) or "").lower()
+                for k in ("strategy", "strategy_id", "strategy_detail")
             )
-            lifetime = decision.get("lifetime_seconds")
-            if lifetime is not None:
-                held = float(lifetime)
-            net_pnl = decision.get("net_pnl_usdt")
-            new_peak = decision.get("peak_net_pnl_usdt")
-            if new_peak is not None:
-                self._peak_net_pnl[peak_key] = float(new_peak)
-            if not decision.get("should_close"):
-                if held < profit_lock_sec:
+            if "strategy_d" in strat_blob:
+                from services.strategy_d_scalper import (
+                    config_from_settings as _sd_cfg_fn,
+                    evaluate_strategy_d_exit,
+                )
+
+                sd_cfg = _sd_cfg_fn(self.settings)
+                opened_at = now - held if held > 0 else now
+                entry_px = f(pos.get("entry_price") or pos.get("avg_price"))
+                mark_px = f(pos.get("mark_price") or pos.get("last_price") or entry_px)
+                qty_val = abs(f(pos.get("qty") or pos.get("size") or pos.get("contracts")))
+                rows_1m: list[Any] | None = None
+                try:
+                    ms = await self._ensure_market_service()
+                    if ms is not None:
+                        rows_1m = await asyncio.wait_for(
+                            ms.fetch_ohlcv(sym, "1m", 40), timeout=2.5
+                        )
+                except Exception:
+                    rows_1m = None
+                sd_res = evaluate_strategy_d_exit(
+                    side=str(pos.get("side") or "LONG"),
+                    entry_price=entry_px,
+                    mark_price=mark_px,
+                    qty=qty_val,
+                    opened_at=opened_at,
+                    now_ts=now,
+                    closed_candles_1m=rows_1m,
+                    already_closed=False,
+                    peak_price=self._strategy_d_peak_prices.get(peak_key),
+                    config=sd_cfg,
+                )
+                if sd_res.get("peak_price") is not None:
+                    self._strategy_d_peak_prices[peak_key] = float(sd_res["peak_price"])
+                if not sd_res.get("should_close"):
                     survivors.append(pos)
                     continue
-                # Still inside the recovery window: hold until the 300s cap.
-                # Never log this every tick.
-                last_log = self._hold_log_ts.get(f"{broker}:{sym}", 0.0)
-                if now - last_log >= 30.0:
-                    self._hold_log_ts[f"{broker}:{sym}"] = now
-                    net_txt = "unknown" if net_pnl is None else f"{net_pnl:.4f}"
-                    logger.info(
-                        f"{CHECKER_LOG_TAG} HOLD_FOR_RECOVERY | broker={broker} "
-                        f"symbol={sym} side={pos.get('side')} held={held:.1f}s "
-                        f"net_pnl_usdt={net_txt} safety_max={safety_max_sec:.0f}s"
-                    )
-                survivors.append(pos)
-                continue
-            reason = str(decision.get("reason") or "")
+                reason = str(sd_res.get("reason") or "STRATEGY_D_EXIT")
+                net_pnl = sd_res.get("net_pnl_usdt")
+                if net_pnl is not None and float(net_pnl) < 0:
+                    self._strategy_d_sl_cooldown_ts[sym] = now
+            elif bool(getattr(self.settings, "adaptive_position_checker_enabled", False)):
+                ad_decision, ad_state = await self._evaluate_adaptive_for_position(pos, now)
+                if not ad_decision.get("should_close"):
+                    survivors.append(pos)
+                    continue
+                reason = str(ad_decision.get("exit_reason") or "ADAPTIVE_EXIT")
+                net_pnl = ad_decision.get("npnl")
+                pos_id = ad_state.position_id
+                lock = self._exit_locks.setdefault(pos_id, asyncio.Lock())
+                async with lock:
+                    if gateway is None:
+                        result.rejections.append(f"close_unavailable_no_gateway:{sym}")
+                        survivors.append(pos)
+                        continue
+                    try:
+                        from services.live_position_guardian import LivePosition
+
+                        live = LivePosition.from_raw(pos)
+                    except Exception as exc:
+                        result.rejections.append(f"close_parse_error:{sym}:{exc}")
+                        survivors.append(pos)
+                        continue
+                    try:
+                        close_res = await gateway.apply_action(
+                            live, HARD_CLOSE_ACTION, sl_roi_pct=None, reason=reason
+                        )
+                    except Exception as exc:
+                        close_res = {"ok": False, "error": str(exc)}
+                    if close_res.get("ok"):
+                        # Reconcile actual exchange remaining exposure before marking CLOSED
+                        reconciled_rem = await self._reconcile_remaining_qty(broker, sym, str(pos.get("side") or ""))
+                        from services.scalping_db import mark_adaptive_position_closed, record_adaptive_exit_audit
+
+                        mark_adaptive_position_closed(pos_id, remaining_qty=reconciled_rem)
+                        record_adaptive_exit_audit(
+                            ad_decision,
+                            broker=broker,
+                            symbol=sym,
+                            side=str(pos.get("side") or ""),
+                            shadow_only=False,
+                            reconciled_flat=(reconciled_rem <= 0.0),
+                        )
+                        if reconciled_rem > 0.0:
+                            survivors.append({**pos, "qty": reconciled_rem})
+                            continue
+                        result.closed_60s += 1
+                        result.closed.append(
+                            {
+                                "symbol": sym,
+                                "broker": broker,
+                                "side": str(pos.get("side") or ""),
+                                "held_sec": round(held, 1),
+                                "reason": reason,
+                                "net_pnl_usdt": None if net_pnl is None else round(float(net_pnl), 4),
+                            }
+                        )
+                        self._adaptive_states.pop(pos_id, None)
+                    else:
+                        survivors.append(pos)
+                        result.rejections.append(f"adaptive_close_failed:{sym}:{close_res.get('error')}")
+                    continue
+            else:
+                try:
+                    ad_decision, _ = await self._evaluate_adaptive_for_position(pos, now)
+                    if ad_decision.get("should_close"):
+                        s_key = (
+                            str(ad_decision.get("position_id") or ""),
+                            str(ad_decision.get("exit_reason") or ""),
+                        )
+                        if s_key not in self._adaptive_shadow_logged:
+                            self._adaptive_shadow_logged.add(s_key)
+                            from services.scalping_db import record_adaptive_exit_audit
+
+                            record_adaptive_exit_audit(
+                                ad_decision,
+                                broker=broker,
+                                symbol=sym,
+                                side=str(pos.get("side") or ""),
+                                shadow_only=True,
+                                reconciled_flat=False,
+                            )
+                except Exception:
+                    pass
+                peak = self._peak_net_pnl.get(peak_key)
+                decision = evaluate_lifetime_exit(
+                    pos,
+                    now=now,
+                    fee_pct=fee_pct,
+                    profit_lock_seconds=profit_lock_sec,
+                    max_hold_seconds=safety_max_sec,
+                    min_net_pnl_usdt=min_net_pnl,
+                    peak_net_pnl_usdt=peak,
+                )
+                lifetime = decision.get("lifetime_seconds")
+                if lifetime is not None:
+                    held = float(lifetime)
+                net_pnl = decision.get("net_pnl_usdt")
+                new_peak = decision.get("peak_net_pnl_usdt")
+                if new_peak is not None:
+                    self._peak_net_pnl[peak_key] = float(new_peak)
+                if not decision.get("should_close"):
+                    if held < profit_lock_sec:
+                        survivors.append(pos)
+                        continue
+                    # Still inside the recovery window: hold until the 300s cap.
+                    # Never log this every tick.
+                    last_log = self._hold_log_ts.get(f"{broker}:{sym}", 0.0)
+                    if now - last_log >= 30.0:
+                        self._hold_log_ts[f"{broker}:{sym}"] = now
+                        net_txt = "unknown" if net_pnl is None else f"{net_pnl:.4f}"
+                        logger.info(
+                            f"{CHECKER_LOG_TAG} HOLD_FOR_RECOVERY | broker={broker} "
+                            f"symbol={sym} side={pos.get('side')} held={held:.1f}s "
+                            f"net_pnl_usdt={net_txt} safety_max={safety_max_sec:.0f}s"
+                        )
+                    survivors.append(pos)
+                    continue
+                reason = str(decision.get("reason") or "")
 
             if gateway is None:
                 result.rejections.append(f"close_unavailable_no_gateway:{sym}")
@@ -714,6 +850,122 @@ class PositionChecker:
                 )
         return survivors
 
+    async def _reconcile_remaining_qty(self, broker: str, symbol: str, side: str) -> float:
+        """Query live open positions after close to confirm zero remaining exposure."""
+        try:
+            positions, _ = await self._open_positions()
+            for row in positions:
+                if (
+                    str(row.get("broker") or "").strip().lower() == broker
+                    and str(row.get("symbol") or "").strip().upper() == symbol
+                    and str(row.get("side") or "").strip().upper() == side.strip().upper()
+                ):
+                    return abs(f(row.get("qty") or row.get("size") or row.get("contracts")))
+        except Exception:
+            return 0.0
+        return 0.0
+
+    async def _evaluate_adaptive_for_position(
+        self, pos: Mapping[str, Any], now: float
+    ) -> tuple[dict[str, Any], Any]:
+        """Evaluate one open position with the Adaptive Net-Profit engine and persist state."""
+        from services.adaptive_position_checker import (
+            PositionRuntimeState,
+            adaptive_config_from_settings,
+            build_position_id,
+            evaluate_adaptive_exit,
+        )
+        from services.scalping_db import (
+            load_adaptive_position_state,
+            upsert_adaptive_position_state,
+        )
+
+        cfg = adaptive_config_from_settings(self.settings)
+        held = _held_seconds(pos, now)
+        opened_at = now - held if held > 0 else now
+        sym = str(pos.get("symbol") or "").strip().upper()
+        broker = str(pos.get("broker") or "").strip().lower()
+        mode = str(pos.get("mode") or pos.get("account_mode") or "live").strip().lower()
+        side = "LONG" if str(pos.get("side") or "").strip().upper() in {"LONG", "BUY"} else "SHORT"
+        entry_px = f(pos.get("entry_price") or pos.get("avg_price"))
+        qty_val = abs(f(pos.get("qty") or pos.get("size") or pos.get("contracts")))
+        pos_id = build_position_id(pos, opened_at=opened_at)
+
+        st = self._adaptive_states.get(pos_id)
+        if st is None:
+            saved = load_adaptive_position_state(pos_id)
+            if saved is not None:
+                st = PositionRuntimeState(
+                    position_id=pos_id,
+                    broker=str(saved.get("broker") or broker),
+                    mode=str(saved.get("mode") or mode),
+                    symbol=str(saved.get("symbol") or sym),
+                    side=str(saved.get("side") or side),
+                    opened_at=float(saved.get("opened_at") or opened_at),
+                    entry_price=float(saved.get("entry_price") or entry_px),
+                    initial_qty=float(saved.get("initial_qty") or qty_val),
+                    remaining_qty=qty_val,
+                    peak_npnl=float(saved.get("peak_npnl") or 0.0),
+                    profit_floor=saved.get("profit_floor"),
+                    mfe_usdt=float(saved.get("mfe_usdt") or 0.0),
+                    mae_usdt=float(saved.get("mae_usdt") or 0.0),
+                    state=str(saved.get("state") or "OPEN"),
+                    exit_request_id=str(saved.get("exit_request_id") or ""),
+                    last_npnl=saved.get("last_npnl"),
+                    last_updated_ts=float(saved.get("last_updated_ts") or now),
+                )
+            else:
+                st = PositionRuntimeState(
+                    position_id=pos_id,
+                    broker=broker,
+                    mode=mode,
+                    symbol=sym,
+                    side=side,
+                    opened_at=opened_at,
+                    entry_price=entry_px,
+                    initial_qty=qty_val,
+                    remaining_qty=qty_val,
+                )
+
+        bid: float | None = None
+        ask: float | None = None
+        q_ts: float | None = None
+        rows_1m: list[Any] | None = None
+        try:
+            ms = await self._ensure_market_service()
+            if ms is not None:
+                tob, rows_1m = await asyncio.gather(
+                    asyncio.wait_for(ms.fetch_top_of_book(sym, broker), timeout=2.5),
+                    asyncio.wait_for(ms.fetch_ohlcv(sym, "1m", 40), timeout=2.5),
+                    return_exceptions=True,
+                )
+                if isinstance(tob, dict):
+                    bid = tob.get("bid")
+                    ask = tob.get("ask")
+                    q_ts = tob.get("ts")
+                if isinstance(rows_1m, BaseException):
+                    rows_1m = None
+        except Exception:
+            pass
+
+        decision, updated = evaluate_adaptive_exit(
+            pos=pos,
+            state=st,
+            bid_price=bid,
+            ask_price=ask,
+            quote_ts=q_ts,
+            ohlcv_1m=rows_1m,
+            already_closed=False,
+            now_ts=now,
+            config=cfg,
+        )
+        self._adaptive_states[pos_id] = updated
+        try:
+            upsert_adaptive_position_state(updated.to_dict())
+        except Exception:
+            pass
+        return decision, updated
+
     # Backwards-compatible alias for older callers/tests.
     async def _enforce_60s(
         self, positions: list[dict[str, Any]], result: CheckerResult
@@ -758,6 +1010,16 @@ class PositionChecker:
         return {k: v for k, v in deficit.items() if v > 0}
 
     async def _dispatch_order(self, order: Mapping[str, Any]) -> dict[str, Any]:
+        from services.strategy_d_scalper import is_strategy_d_allowed, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            ok, reason = is_strategy_d_allowed(
+                order.get("strategy_id"),
+                strategy=order.get("strategy"),
+                source=order.get("source"),
+            )
+            if not ok:
+                return {"ok": False, "error": reason}
         hunter = await self._ensure_hunter()
         if hunter is None:
             return {"ok": False, "error": "hunter_unavailable"}
@@ -993,12 +1255,185 @@ class PositionChecker:
         out.sort(key=lambda item: -f(item.get("score")))
         return out[:24]
 
+    async def _scan_strategy_d_candidates(
+        self,
+        now: float,
+        *,
+        open_positions: Sequence[Mapping[str, Any]] = (),
+        persist_signals: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Evaluate the liquid universe with Strategy D (closed 1m candles + spread + depth)."""
+        from services.scalping_db import record_strategy_d_signal
+        from services.strategy_d_scalper import (
+            STRATEGY_D_ID,
+            config_from_settings as _sd_cfg_fn,
+            evaluate_strategy_d_signal,
+        )
+
+        market_service = await self._ensure_market_service()
+        if market_service is None:
+            return []
+        cfg = _sd_cfg_fn(self.settings)
+        symbols = self._priority_symbols()
+        if not symbols:
+            return []
+        batch_size = max(1, int(getattr(self.settings, "position_checker_scan_batch_size", 8) or 8))
+        if batch_size < len(symbols):
+            start = self._scan_cursor % len(symbols)
+            symbols = [symbols[(start + idx) % len(symbols)] for idx in range(batch_size)]
+            self._scan_cursor = (start + batch_size) % len(symbols)
+
+        open_syms = _open_symbol_set(open_positions)
+        market_caps = _load_market_cap_cache()
+        concurrency = max(1, int(getattr(self.settings, "position_checker_scan_concurrency", 6) or 6))
+        sem = asyncio.Semaphore(concurrency)
+        enabled_exchanges = list(self.settings.get_enabled_exchanges() or ["binance", "bybit", "okx"])
+
+        async def _eval_one(symbol: str) -> dict[str, Any] | None:
+            async with sem:
+                try:
+                    rows_1m, spread = await asyncio.gather(
+                        market_service.fetch_ohlcv(symbol, "1m", 80),
+                        market_service.fetch_spread_pct(symbol, "futures"),
+                        return_exceptions=True,
+                    )
+                except Exception:
+                    return None
+                if isinstance(rows_1m, BaseException) or not rows_1m:
+                    return None
+                spread_val: float | None = (
+                    None
+                    if isinstance(spread, BaseException) or spread is None
+                    else float(spread)
+                )
+                depth_usd: float | None = None
+                try:
+                    for ex_id in enabled_exchanges:
+                        d = await asyncio.wait_for(
+                            market_service.fetch_orderbook_depth_usd(ex_id, symbol, limit=5),
+                            timeout=2.5,
+                        )
+                        if d and d > 0:
+                            depth_usd = float(d)
+                            break
+                except Exception:
+                    depth_usd = None
+
+                last_closed_ts_ms = (
+                    int(rows_1m[-2][0]) + 60_000
+                    if len(rows_1m) >= 2 and isinstance(rows_1m[-2], (list, tuple))
+                    else 0
+                )
+                dup = any(
+                    self._strategy_d_seen_candles.get((b, symbol), 0) == last_closed_ts_ms and last_closed_ts_ms > 0
+                    for b in BROKERS
+                )
+                in_cd = (now - self._strategy_d_sl_cooldown_ts.get(symbol, 0.0)) < cfg.loss_cooldown_seconds
+                sig = evaluate_strategy_d_signal(
+                    symbol,
+                    rows_1m,
+                    spread_pct=spread_val,
+                    spread_confirmed=(spread_val is not None),
+                    spread_is_fraction=True,
+                    orderbook_depth_usd=depth_usd,
+                    has_open_position=(symbol in open_syms),
+                    is_duplicate_candle=dup,
+                    in_loss_cooldown=in_cd,
+                    now_ts=now,
+                    already_closed=False,
+                    config=cfg,
+                )
+
+                if persist_signals and sig.candle_close_ts_ms > 0:
+                    log_key = (symbol, sig.candle_close_ts_ms)
+                    if log_key not in self._strategy_d_logged_candles:
+                        self._strategy_d_logged_candles[log_key] = now
+                        try:
+                            record_strategy_d_signal(sig.to_dict(), broker="", dispatched=False)
+                        except Exception:
+                            pass
+
+                if not sig.is_executable:
+                    return None
+                try:
+                    from services.risk_guards import evaluate_symbol_prefilter
+
+                    verdict = evaluate_symbol_prefilter(symbol, side=sig.direction)
+                    if not bool(verdict.get("approved")):
+                        return None
+                except Exception:
+                    pass
+                market_cap = _market_cap_for(symbol, market_caps)
+                if bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= 500_000_000.0:
+                    return None
+
+                return {
+                    "symbol": symbol,
+                    "side": sig.direction,
+                    "price": sig.entry_price,
+                    "breakout_candle_close_ts": sig.candle_close_ts_ms,
+                    "breakout_candle_close": sig.entry_price,
+                    "breakout_close": sig.entry_price,
+                    "ema9": sig.ema9,
+                    "ema21": sig.ema21,
+                    "rsi": sig.rsi7,
+                    "rvol": sig.rvol20,
+                    "adx7": sig.adx7,
+                    "atr_percentage": sig.atr_percentage,
+                    "candle_strength": sig.candle_strength,
+                    "spread_pct": round((sig.spread_percentage or 0.0) / 100.0, 6),
+                    "score": sig.signal_score,
+                    "signal_status": sig.signal_status,
+                    "stop_loss": sig.stop_loss,
+                    "take_profit_1": sig.take_profit_1,
+                    "take_profit_2": sig.take_profit_2,
+                    "sl_roi_pct": sig.sl_roi_pct,
+                    "tp1_roi_pct": sig.tp1_roi_pct,
+                    "tp2_roi_pct": sig.tp2_roi_pct,
+                    "expected_net_profit": sig.expected_net_profit,
+                    "estimated_fees": sig.estimated_fees,
+                    "strategy": "STRATEGY_D",
+                    "strategy_id": STRATEGY_D_ID,
+                    "market_cap_usd": market_cap,
+                    "source": "strategy_d_1m",
+                    "scanned_at": now,
+                }
+
+        tasks = [asyncio.create_task(_eval_one(sym)) for sym in symbols]
+        done, pending = await asyncio.wait(tasks, timeout=18.0)
+        for task in pending:
+            task.cancel()
+        out: list[dict[str, Any]] = []
+        for task in done:
+            try:
+                res = task.result()
+                if res is not None:
+                    out.append(res)
+            except Exception:
+                continue
+        out.sort(key=lambda row: -f(row.get("score")))
+        return out
+
     async def _scan_live_candidates(self, now: float) -> list[dict[str, Any]]:
         """Scan the liquid universe directly from live 1m/5m candles.
 
-        This is the anti-stall path: it does not depend on the ready-order
-        queue or the scanner's ``no_qualifying_setup_on_live_candles`` gate.
+        When ``strategy_d_live_execution_enabled`` is True, evaluates exclusively
+        via Strategy D (closed 1m candles). While False (shadow/STANDBY mode),
+        runs a throttled Strategy D diagnostic shadow pass to populate SQLite
+        alongside the existing fallback path.
         """
+        if is_strategy_d_exclusive_enabled(self.settings) or bool(
+            getattr(self.settings, "strategy_d_live_execution_enabled", False)
+        ):
+            return await self._scan_strategy_d_candidates(now, persist_signals=True)
+
+        if now - self._strategy_d_shadow_ts >= 15.0:
+            self._strategy_d_shadow_ts = now
+            try:
+                await self._scan_strategy_d_candidates(now, persist_signals=True)
+            except Exception:
+                pass
+
         # Fast path: the scanner's fresh qualified universe DB already carries
         # exchange, side, price, RVOL, spread and score. Use it first so a flat
         # book fills immediately; the live OHLCV fan-out below is the fallback.
@@ -1068,8 +1503,10 @@ class PositionChecker:
             closes_5m = _closed_closes(rows_5m or [])
             if len(closes_1m) < 25 or len(volumes_1m) < 22:
                 return None
-            spread_pct = 0.0 if isinstance(spread, BaseException) else float(spread or 0.0)
-            if spread_pct < 0 or spread_pct > max_spread + 1e-12:
+            if isinstance(spread, BaseException) or spread is None:
+                return None
+            spread_pct = float(spread)
+            if spread_pct <= 0 or spread_pct > max_spread + 1e-12:
                 return None
             price = closes_1m[-1]
             close_ts_ms = int(rows_1m[-2][0]) + 60_000
@@ -1352,6 +1789,25 @@ class PositionChecker:
         broker = str(setup.get("broker") or "").strip().lower()
         if not symbol or side not in {"LONG", "SHORT"} or broker not in BROKERS:
             return {"ok": False, "error": "invalid_direct_setup"}
+        from services.strategy_d_scalper import is_strategy_d_allowed, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            sd_ok, sd_reason = is_strategy_d_allowed(
+                setup.get("strategy_id"),
+                strategy=setup.get("strategy"),
+                source=setup.get("source"),
+            )
+            if not sd_ok:
+                logger.warning(
+                    "%s %s | broker=%s symbol=%s strategy_id=%s source=%s",
+                    CHECKER_LOG_TAG,
+                    sd_reason,
+                    broker,
+                    symbol,
+                    setup.get("strategy_id"),
+                    setup.get("source"),
+                )
+                return {"ok": False, "error": sd_reason}
         market_cap = f(setup.get("market_cap_usd"), 0.0)
         if bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= 500_000_000.0:
             return {"ok": False, "error": "market_cap_unverified"}
@@ -1374,20 +1830,44 @@ class PositionChecker:
             1,
             int(getattr(self.settings, "order_list_leverage", 5) or 5),
         )
-        sl_roi = max(1.0, f(getattr(self.settings, "order_list_sl_roi_pct", 7.5), 7.5))
-        tp1_roi = max(1.0, f(getattr(self.settings, "order_list_tp1_roi_pct", 8.0), 8.0))
-        move_sl = (sl_roi / 100.0) / leverage
-        move_tp = (tp1_roi / 100.0) / leverage
-        if side == "LONG":
-            sl_price = entry_price * (1.0 - move_sl)
-            tp1_price = entry_price * (1.0 + move_tp)
+        is_strategy_d = (
+            str(setup.get("source") or "") == "strategy_d_1m"
+            or str(setup.get("strategy_id") or "").lower() == "strategy_d"
+        )
+        if is_strategy_d:
+            sl_roi = max(0.5, f(setup.get("sl_roi_pct"), 3.0))
+            tp1_roi = max(0.5, f(setup.get("tp1_roi_pct"), 2.5))
+            tp2_roi = max(0.5, f(setup.get("tp2_roi_pct"), 4.5))
+            move_sl = (sl_roi / 100.0) / leverage
+            move_tp1 = (tp1_roi / 100.0) / leverage
+            move_tp2 = (tp2_roi / 100.0) / leverage
+            if side == "LONG":
+                sl_price = entry_price * (1.0 - move_sl)
+                tp1_price = entry_price * (1.0 + move_tp1)
+                tp2_price = entry_price * (1.0 + move_tp2)
+            else:
+                sl_price = entry_price * (1.0 + move_sl)
+                tp1_price = entry_price * (1.0 - move_tp1)
+                tp2_price = entry_price * (1.0 - move_tp2)
         else:
-            sl_price = entry_price * (1.0 + move_sl)
-            tp1_price = entry_price * (1.0 - move_tp)
+            sl_roi = max(1.0, f(getattr(self.settings, "order_list_sl_roi_pct", 7.5), 7.5))
+            tp1_roi = max(1.0, f(getattr(self.settings, "order_list_tp1_roi_pct", 8.0), 8.0))
+            tp2_roi = 0.0
+            move_sl = (sl_roi / 100.0) / leverage
+            move_tp = (tp1_roi / 100.0) / leverage
+            if side == "LONG":
+                sl_price = entry_price * (1.0 - move_sl)
+                tp1_price = entry_price * (1.0 + move_tp)
+                tp2_price = 0.0
+            else:
+                sl_price = entry_price * (1.0 + move_sl)
+                tp1_price = entry_price * (1.0 - move_tp)
+                tp2_price = 0.0
         bucket = int(now // 60)
+        candle_ts_ms = int(setup.get("breakout_candle_close_ts") or int(now * 1000))
         payload: dict[str, Any] = {
-            "session_id": f"position_checker:{broker}:{symbol}:{bucket}",
-            "thread_id": f"position_checker:{broker}:{symbol}",
+            "session_id": f"{'strategy_d' if is_strategy_d else 'position_checker'}:{broker}:{symbol}:{bucket}",
+            "thread_id": f"{'strategy_d' if is_strategy_d else 'position_checker'}:{broker}:{symbol}",
             "market_type": "PERPETUAL",
             "exchange": broker,
             "symbol": symbol,
@@ -1395,41 +1875,47 @@ class PositionChecker:
             "action": "buy" if side == "LONG" else "sell",
             "entry": round(entry_price, 10),
             "entry_price": round(entry_price, 10),
-            "breakout_candle_close_ts": int(now * 1000),
+            "stop_loss": round(sl_price, 10),
+            "tp1": round(tp1_price, 10),
+            "tp2": round(tp2_price, 10) if tp2_price > 0 else 0.0,
+            "breakout_candle_close_ts": candle_ts_ms,
             "breakout_candle_close": round(entry_price, 10),
             "breakout_close": round(entry_price, 10),
             "sl_roi_pct": sl_roi,
             "tp1_roi_pct": tp1_roi,
-            "tp2_roi_pct": 0.0,
-            "single_tp": True,
-            "tp1_close_pct": 1.0,
-            "tp2_close_pct": 0.0,
+            "tp2_roi_pct": tp2_roi,
+            "single_tp": not is_strategy_d,
+            "tp1_close_pct": 0.50 if is_strategy_d else 1.0,
+            "tp2_close_pct": 0.50 if is_strategy_d else 0.0,
             "leverage": leverage,
             "margin_mode": "isolated",
-            "strategy": "POSITION_CHECKER",
-            "strategy_id": "POSITION_CHECKER",
+            "strategy": "STRATEGY_D" if is_strategy_d else "POSITION_CHECKER",
+            "strategy_id": "strategy_d" if is_strategy_d else "POSITION_CHECKER",
             "market_cap_usd": f(setup.get("market_cap_usd"), 0.0),
             "strategy_detail": (
                 f"zero_idle_live|{setup.get('source', 'deterministic')}|"
-                f"rsi={setup.get('rsi', '-')}|rvol={setup.get('rvol', '-')}|"
-                f"spread={setup.get('spread_pct', '-')}|{str(setup.get('reason') or '')[:120]}"
+                f"score={setup.get('score', '-')}|rsi={setup.get('rsi', '-')}|"
+                f"rvol={setup.get('rvol', '-')}|spread={setup.get('spread_pct', '-')}|"
+                f"{str(setup.get('reason') or '')[:120]}"
             ),
-            "setup_type": "position_checker_live",
-            "origin": "lg",
+            "setup_type": "zero_idle_live" if is_strategy_d else "position_checker_live",
+            "origin": "lg_strategy_d" if is_strategy_d else "lg",
             "mode": "LIVE",
             "size_mode": "balance_pct",
             "balance_pct": 0.25,
             "timeframe": "1m",
             "trigger_timeframe": "1m",
-            "regime_timeframe": "5m",
+            "regime_timeframe": "1m" if is_strategy_d else "5m",
             "min_margin_usdt": f(getattr(self.settings, "position_checker_min_margin_usdt", 2.5), 2.5),
-            "max_margin_usdt": 6.0,
+            "max_margin_usdt": 2.5 if is_strategy_d else 6.0,
             "immediate_sync": True,
             "sync": True,
-            "signal_id": f"pc-{broker}-{symbol}-{side}-{bucket}",
-            "confidence": 0.72,
+            "signal_id": f"{'sd' if is_strategy_d else 'pc'}-{broker}-{symbol}-{side}-{bucket}",
+            "confidence": round(min(0.99, max(0.5, f(setup.get("score"), 72.0) / 100.0)), 3) if is_strategy_d else 0.72,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now)),
         }
+        if is_strategy_d:
+            self._strategy_d_seen_candles[(broker, symbol)] = candle_ts_ms
         webhook = await self._ensure_webhook()
         if webhook is None:
             return {"ok": False, "error": "webhook_unavailable"}
@@ -1682,6 +2168,13 @@ class PositionChecker:
                 {
                     **setup,
                     "broker": broker,
+                    "strategy": row.get("strategy") or setup.get("strategy"),
+                    "strategy_id": row.get("strategy_id") or setup.get("strategy_id"),
+                    "source": row.get("source") or setup.get("source"),
+                    "score": row.get("score"),
+                    "sl_roi_pct": row.get("sl_roi_pct"),
+                    "tp1_roi_pct": row.get("tp1_roi_pct"),
+                    "tp2_roi_pct": row.get("tp2_roi_pct"),
                     "rsi": row.get("rsi"),
                     "rvol": row.get("rvol"),
                     "spread_pct": row.get("spread_pct"),
@@ -1955,52 +2448,61 @@ class PositionChecker:
                 positions = await self._enforce_exits(positions, result)
                 result.open_count = len(positions)
 
-                # 2) Ready-order queue fills the first slot(s) from flat.
-                if not positions:
-                    self._zero_cycles += 1
-                    await self._consume_queue(result, balances)
+                from services.trading_control import is_trading_halted as _is_engine_halted
+
+                if _is_engine_halted():
+                    result.status = "HALTED"
+                    result.action = "TRADING_HALTED"
+                    result.llm_recovery = "halted"
+                    result.llm_reason = "Manual trading halt active"
+                    result.queue_depth = await self.queue.depth(now_ts=now)
                 else:
-                    self._zero_cycles = 0
-                    state_trigger = "positions_open"
-                    result.status = "MANAGING_POSITIONS"
-                    result.action = "MONITORING"
-                    result.llm_recovery = "not_needed"
+                    # 2) Ready-order queue fills the first slot(s) from flat.
+                    if not positions:
+                        self._zero_cycles += 1
+                        await self._consume_queue(result, balances)
+                    else:
+                        self._zero_cycles = 0
+                        state_trigger = "positions_open"
+                        result.status = "MANAGING_POSITIONS"
+                        result.action = "MONITORING"
+                        result.llm_recovery = "not_needed"
 
-                # 3) Zero-idle: if the book is still below target, scan live
-                #    1m/5m candles directly instead of waiting for the queue
-                #    or the scanner's no_qualifying_setup gate.
-                effective_positions = list(positions)
-                for opened in result.opened:
-                    effective_positions.append(
-                        {
-                            "broker": opened.get("broker"),
-                            "symbol": opened.get("symbol"),
-                            "side": opened.get("side"),
-                            "qty": 1.0,
-                        }
-                    )
-                if len(effective_positions) < result.target_positions:
-                    await self._fill_from_live(
-                        result,
-                        effective_positions,
-                        balances,
-                        force_llm=force_llm,
-                    )
-                    # _fill_from_live refreshes and reports the live count.
+                    # 3) Zero-idle: if the book is still below target, scan live
+                    #    1m/5m candles directly instead of waiting for the queue
+                    #    or the scanner's no_qualifying_setup gate.
+                    effective_positions = list(positions)
+                    for opened in result.opened:
+                        effective_positions.append(
+                            {
+                                "broker": opened.get("broker"),
+                                "symbol": opened.get("symbol"),
+                                "side": opened.get("side"),
+                                "qty": 1.0,
+                            }
+                        )
+                    if len(effective_positions) < result.target_positions:
+                        await self._fill_from_live(
+                            result,
+                            effective_positions,
+                            balances,
+                            force_llm=force_llm,
+                        )
+                        # _fill_from_live refreshes and reports the live count.
 
-                queue_depth = await self.queue.depth(now_ts=now)
-                result.queue_depth = queue_depth
-                if (
-                    result.action in {"WAIT", "ERROR", "NONE"}
-                    and self._zero_cycles > 0
-                ):
-                    await self._maybe_escalate(
-                        result,
-                        balances=balances,
-                        rejections=result.rejections,
-                        queue_depth=queue_depth,
-                        trigger=state_trigger,
-                    )
+                    queue_depth = await self.queue.depth(now_ts=now)
+                    result.queue_depth = queue_depth
+                    if (
+                        result.action in {"WAIT", "ERROR", "NONE"}
+                        and self._zero_cycles > 0
+                    ):
+                        await self._maybe_escalate(
+                            result,
+                            balances=balances,
+                            rejections=result.rejections,
+                            queue_depth=queue_depth,
+                            trigger=state_trigger,
+                        )
             except Exception as exc:
                 result.status = "ERROR"
                 result.action = "ERROR"
@@ -2047,6 +2549,12 @@ class PositionChecker:
         self, result: CheckerResult, balances: Mapping[str, Any]
     ) -> None:
         now = self.clock()
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            result.rejections.append(f"{BLOCKED_NON_STRATEGY_D}:queue_disabled")
+            result.queue_depth = await self.queue.depth(now_ts=now)
+            return
         if not bool(getattr(self.settings, "position_checker_enabled", True)):
             result.status = "DISABLED"
             result.action = "WAIT"

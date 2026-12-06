@@ -452,6 +452,46 @@ class Settings(BaseSettings):
     position_checker_a2a_zero_cycle_threshold: int = Field(default=5, description="Zero-position cycles (with balance) before A2A escalation")
     position_checker_llm_timeout_seconds: float = Field(default=4.0, description="Hard non-blocking timeout for position_checker DeepSeek assist")
 
+    # Strategy D (1m Pure Momentum Scalper) settings
+    strategy_d_exclusive_enabled: bool = Field(
+        default=False,
+        description="Hard-lock engine to Strategy D only (disable legacy scanners & block A/B/C)",
+    )
+    ccxt_universe_scheduler_enabled: bool = Field(
+        default=True,
+        description="Enable background CCXT universe scanner scheduler",
+    )
+    strategy_d_live_execution_enabled: bool = Field(default=False, description="Enable live execution for Strategy D (keep False until backtest approved)")
+    strategy_d_min_score: float = Field(default=75.0, description="Minimum 100-point score for Strategy D LONG/SHORT entry")
+    strategy_d_strong_score: float = Field(default=85.0, description="Minimum 100-point score for STRONG_LONG/STRONG_SHORT")
+    strategy_d_tp1_pct: float = Field(default=0.005, description="Strategy D TP1 price move (0.5%)")
+    strategy_d_tp2_pct: float = Field(default=0.009, description="Strategy D TP2 price move (0.8%-1.0%)")
+    strategy_d_sl_atr_mult: float = Field(default=1.5, description="Strategy D ATR14 stop-loss multiplier")
+    strategy_d_max_sl_pct: float = Field(default=0.008, description="Strategy D maximum SL price risk cap (0.8%)")
+    strategy_d_max_spread_pct: float = Field(default=0.08, description="Strategy D max allowed top-of-book spread (%)")
+    strategy_d_min_depth_usd: float = Field(default=50000.0, description="Strategy D minimum L5 orderbook liquidity (USD)")
+    strategy_d_stagnation_bars: int = Field(default=4, description="Strategy D closed 1m candles before stagnation exit (3-5)")
+    strategy_d_max_hold_bars: int = Field(default=10, description="Strategy D max hold duration in 1m candles")
+    strategy_d_loss_cooldown_seconds: float = Field(default=900.0, description="Strategy D post-loss symbol cooldown (seconds)")
+
+    # Adaptive Net-Profit 1m Position Checker settings (keep disabled in LIVE until backtest reviewed)
+    adaptive_position_checker_enabled: bool = Field(default=False, description="Enable live Adaptive Net-Profit Position Checker exits (False = shadow/audit only)")
+    adaptive_pc_early_profit_seconds: float = Field(default=30.0, description="Early net profit evaluation window (seconds)")
+    adaptive_pc_standard_profit_seconds: float = Field(default=60.0, description="Standard net profit evaluation window (seconds)")
+    adaptive_pc_early_profit_target_usdt: float = Field(default=0.12, description="Net PnL target for early/standard capture (USDT)")
+    adaptive_pc_protection_activation_usdt: float = Field(default=0.06, description="Peak net PnL activating profit floor (USDT)")
+    adaptive_pc_trailing_ratio: float = Field(default=0.80, description="Trailing floor ratio above $0.50 peak net PnL")
+    adaptive_pc_stagnation_seconds: float = Field(default=90.0, description="Stagnation exit timeout (seconds)")
+    adaptive_pc_stagnation_min_pnl_usdt: float = Field(default=0.03, description="Minimum net PnL at stagnation timeout (USDT)")
+    adaptive_pc_weak_momentum_seconds: float = Field(default=120.0, description="Weak momentum exit timeout (seconds)")
+    adaptive_pc_time_stop_seconds: float = Field(default=180.0, description="Extended time-stop check (seconds)")
+    adaptive_pc_time_stop_min_pnl_usdt: float = Field(default=0.05, description="Minimum net PnL at 180s time stop (USDT)")
+    adaptive_pc_max_holding_seconds: float = Field(default=300.0, description="Absolute max holding time (seconds)")
+    adaptive_pc_adaptive_protection: bool = Field(default=True, description="Enable stepped monotonic profit-floor protection")
+    adaptive_pc_momentum_extension: bool = Field(default=True, description="Allow strong 1m momentum to extend past 30s/60s target")
+    adaptive_pc_exchange_native_sl_required: bool = Field(default=True, description="Require and preserve exchange-native protective SL")
+    adaptive_pc_reduce_only_exits: bool = Field(default=True, description="Use reduce-only orders for checker exits")
+
     # Ready-order queue producer (deterministic-first).
     order_list_enabled: bool = Field(default=True, description="Enable the order_list ready-order queue producer node")
     order_list_redis_key: str = Field(default="vibte:order_list_queue", description="Redis sorted-set key for ready orders")
@@ -584,6 +624,10 @@ class Settings(BaseSettings):
     okx_demo_base_url: str = Field(default="https://www.okx.com")
 
     # Telegram & Database Paths
+    system_change_alerts_enabled: bool = Field(
+        default=False,
+        description="Send SYSTEM & STRATEGY CHANGE ALERT messages to Telegram",
+    )
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
     telegram_dedup_db: str = Field(default="", description="SQLite path for persistent Telegram alert dedup")

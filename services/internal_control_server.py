@@ -340,6 +340,33 @@ def create_internal_control_app(
             return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
         return web.json_response(hub.snapshot(), status=200)
 
+    async def handle_trading_halt_get(request: web.Request) -> web.Response:
+        if not _authorized(request):
+            return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+        from services.trading_control import get_trading_control
+
+        return web.json_response({"status": "ok", **get_trading_control().status()}, status=200)
+
+    async def handle_trading_halt_post(request: web.Request) -> web.Response:
+        if not _authorized(request):
+            return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+        from services.trading_control import get_trading_control
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        halted = bool(body.get("halted", True)) if isinstance(body, dict) else True
+        reason = (
+            str(body.get("reason") or ("Manual stop from panel" if halted else "")).strip()
+            if isinstance(body, dict)
+            else ("Manual stop from panel" if halted else "")
+        )
+        source = str(body.get("source") or "panel").strip() if isinstance(body, dict) else "panel"
+        ctrl = get_trading_control()
+        state = ctrl.halt(reason=reason, source=source) if halted else ctrl.resume(source=source)
+        return web.json_response({"status": "ok", **state}, status=200)
+
     async def handle_ws_telemetry(request: web.Request) -> web.WebSocketResponse:
         if not _authorized(request):
             return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
@@ -392,6 +419,8 @@ def create_internal_control_app(
     app = web.Application()
     app.router.add_get("/internal/health", handle_health)
     app.router.add_post("/internal/wake-and-scan", handle_wake_and_scan)
+    app.router.add_get("/internal/trading-halt", handle_trading_halt_get)
+    app.router.add_post("/internal/trading-halt", handle_trading_halt_post)
     app.router.add_get("/internal/live-telemetry", handle_live_telemetry)
     app.router.add_get("/internal/ws/telemetry", handle_ws_telemetry)
     app.router.add_get("/internal/stream/telemetry", handle_stream_telemetry)

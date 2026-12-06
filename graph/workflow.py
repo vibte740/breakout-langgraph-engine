@@ -683,9 +683,25 @@ class BreakoutEngine:
                 guardian = None
                 logger.warning(f"LIVE_GUARDIAN_START_FAILED: {guardian_err}")
 
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+        from services.strategy_brain_db import get_strategy_brain_db
+
+        exclusive_d = is_strategy_d_exclusive_enabled(settings)
+        if exclusive_d:
+            try:
+                lock_summary = get_strategy_brain_db().enforce_strategy_d_exclusive()
+                logger.info(
+                    f"STRATEGY_D_EXCLUSIVE_LOCKED | control=SINGLE_ACTIVE | "
+                    f"active={lock_summary.get('active_strategy_id')} | stopped={lock_summary.get('stopped_count')}"
+                )
+            except Exception as lock_err:
+                logger.warning(f"STRATEGY_D_EXCLUSIVE_LOCK_FAILED: {lock_err}")
+
         # Always-on multi-regime opportunity hunter. It owns its own 15s loop
         # and 30s watchdog, so a stalled scan can never freeze entry discovery.
-        if str(os.getenv("HUNTER_ENABLED", "true")).strip().lower() in {
+        if exclusive_d:
+            logger.info("OPPORTUNITY_HUNTER_DISABLED | strategy_d_exclusive=True")
+        elif str(os.getenv("HUNTER_ENABLED", "true")).strip().lower() in {
             "1",
             "true",
             "yes",
@@ -736,7 +752,9 @@ class BreakoutEngine:
         # confirmed, designs and hot-switches a new validated strategy profile.
         # Started before the self-improvement loop because that loop performs a
         # blocking RAG backfill during startup.
-        if bool(getattr(settings, "loss_streak_switcher_enabled", True)):
+        if exclusive_d:
+            logger.info("STRATEGY_EVOLUTION_DISABLED | strategy_d_exclusive=True")
+        elif bool(getattr(settings, "loss_streak_switcher_enabled", True)):
             try:
                 from graph.strategy_evolution_subagent import (
                     get_strategy_evolution_subagent,
@@ -763,7 +781,9 @@ class BreakoutEngine:
                 logger.warning(f"STRATEGY_EVOLUTION_START_FAILED: {se_err}")
 
         # 1s/5s micro-scalp feed + deterministic strategy_a/b/c router (no LLM in hot path).
-        if bool(getattr(settings, "micro_scalp_enabled", True)):
+        if exclusive_d:
+            logger.info("MICRO_RUNNER_DISABLED | strategy_d_exclusive=True")
+        elif bool(getattr(settings, "micro_scalp_enabled", True)):
             try:
                 from services.micro_scalp_runner import MicroScalpRunner
 
@@ -819,7 +839,9 @@ class BreakoutEngine:
                 logger.warning(f"LESSON_NOTIFIER_START_FAILED: {ln_err}")
 
         # 24/7 1:1 Live-Realistic Demo Practice & Qdrant RAG Training Lab.
-        if bool(getattr(settings, "demo_training_lab_enabled", True)):
+        if exclusive_d:
+            logger.info("DEMO_TRAINING_LAB_DISABLED | strategy_d_exclusive=True")
+        elif bool(getattr(settings, "demo_training_lab_enabled", True)):
             try:
                 from services.demo_training_lab import get_demo_training_lab
 
@@ -836,23 +858,26 @@ class BreakoutEngine:
 
         # Deterministic 15-second Flat-State Master Position Controller:
         # computes dynamic per-broker capacity from free USDT headroom.
-        try:
-            from services.position_controller import MasterPositionController
+        if exclusive_d:
+            logger.info("MASTER_CONTROLLER_DISABLED | strategy_d_exclusive=True")
+        else:
+            try:
+                from services.position_controller import MasterPositionController
 
-            master_controller = MasterPositionController(
-                settings=settings,
-                gateway=getattr(guardian, "gateway", None),
-                hunter=hunter,
-                demo_lab=demo_lab,
-                replenish=replenish,
-                tick_seconds=15.0,
-                target_live_slots=10,
-                target_demo_slots=int(getattr(settings, "demo_max_total_open_positions", 6) or 6),
-            )
-            await master_controller.start()
-        except Exception as ctrl_err:
-            master_controller = None
-            logger.warning(f"MASTER_CONTROLLER_START_FAILED: {ctrl_err}")
+                master_controller = MasterPositionController(
+                    settings=settings,
+                    gateway=getattr(guardian, "gateway", None),
+                    hunter=hunter,
+                    demo_lab=demo_lab,
+                    replenish=replenish,
+                    tick_seconds=15.0,
+                    target_live_slots=10,
+                    target_demo_slots=int(getattr(settings, "demo_max_total_open_positions", 6) or 6),
+                )
+                await master_controller.start()
+            except Exception as ctrl_err:
+                master_controller = None
+                logger.warning(f"MASTER_CONTROLLER_START_FAILED: {ctrl_err}")
 
         # Periodic non-blocking Telegram Status Heartbeat (15-30m pulse).
         if bool(getattr(settings, "telegram_heartbeat_enabled", True)):
@@ -1076,59 +1101,63 @@ class BreakoutEngine:
                     # 1b. Slow 5m reversal/trailing pass (fast loop handles the $0.80 floor).
                     await pos_monitor.check_open_positions(market_service)
 
-                    # 2. Refresh the merged DB + live full-market universe on a short TTL.
-                    now = time.monotonic()
-                    if not candidates or now - universe_ts >= settings.universe_refresh_seconds:
-                        candidates = await universe_service.get_eligible_perpetual_coins(
-                            exchanges=market_service._exchanges,
-                            market_service=market_service,
-                        )
-                        universe_ts = now
-                        if candidates:
-                            from collections import Counter
-                            broker_counts = Counter(
-                                str(getattr(c, "exchange", "?")).lower() for c in candidates
-                            )
-                            logger.info(
-                                f"Cycle {cycles}: universe refreshed -> {len(candidates)} eligible "
-                                f"PERPETUAL coins brokers={dict(broker_counts)} "
-                                f"(>${settings.min_market_cap_usd:,.0f} cap or live-verified)"
-                            )
-                        else:
-                            logger.warning(
-                                f"Cycle {cycles}: no eligible >${settings.min_market_cap_usd:,.0f} "
-                                f"perpetual coins found"
-                            )
+                    # 2. Refresh the merged DB + live full-market universe on a short TTL
+                    #    and fan out legacy per-coin LangGraph scans (disabled under Strategy D exclusive).
+                    if exclusive_d:
+                        candidates = []
                     else:
-                        logger.debug(f"Cycle {cycles}: reusing {len(candidates)} cached candidates")
+                        now = time.monotonic()
+                        if not candidates or now - universe_ts >= settings.universe_refresh_seconds:
+                            candidates = await universe_service.get_eligible_perpetual_coins(
+                                exchanges=market_service._exchanges,
+                                market_service=market_service,
+                            )
+                            universe_ts = now
+                            if candidates:
+                                from collections import Counter
+                                broker_counts = Counter(
+                                    str(getattr(c, "exchange", "?")).lower() for c in candidates
+                                )
+                                logger.info(
+                                    f"Cycle {cycles}: universe refreshed -> {len(candidates)} eligible "
+                                    f"PERPETUAL coins brokers={dict(broker_counts)} "
+                                    f"(>${settings.min_market_cap_usd:,.0f} cap or live-verified)"
+                                )
+                            else:
+                                logger.warning(
+                                    f"Cycle {cycles}: no eligible >${settings.min_market_cap_usd:,.0f} "
+                                    f"perpetual coins found"
+                                )
+                        else:
+                            logger.debug(f"Cycle {cycles}: reusing {len(candidates)} cached candidates")
 
-                    # 3. Auto-scan & open whenever any broker/mode is below the
-                    #    per-broker minimum (or the global max is not reached).
-                    if (open_now < max_pos or short_brokers) and candidates:
-                        scan_candidates = candidates
-                        if short_brokers:
-                            preferred = [
-                                c
-                                for c in candidates
-                                if str(getattr(c, "exchange", "")).lower()
-                                in set(short_brokers)
+                        # 3. Auto-scan & open whenever any broker/mode is below the
+                        #    per-broker minimum (or the global max is not reached).
+                        if (open_now < max_pos or short_brokers) and candidates:
+                            scan_candidates = candidates
+                            if short_brokers:
+                                preferred = [
+                                    c
+                                    for c in candidates
+                                    if str(getattr(c, "exchange", "")).lower()
+                                    in set(short_brokers)
+                                ]
+                                if preferred:
+                                    scan_candidates = preferred
+                            # Stream each candidate through DeepSeek + webhook as
+                            # soon as that coin's scan finishes; never wait for the
+                            # slowest ticker before dispatching a valid entry.
+                            stream_tasks = [
+                                asyncio.create_task(_eval_bounded(c, cycles))
+                                for c in scan_candidates
                             ]
-                            if preferred:
-                                scan_candidates = preferred
-                        # Stream each candidate through DeepSeek + webhook as
-                        # soon as that coin's scan finishes; never wait for the
-                        # slowest ticker before dispatching a valid entry.
-                        stream_tasks = [
-                            asyncio.create_task(_eval_bounded(c, cycles))
-                            for c in scan_candidates
-                        ]
-                        for completed in asyncio.as_completed(stream_tasks):
-                            try:
-                                await completed
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as exc:
-                                logger.error(f"Streaming candidate error: {exc}")
+                            for completed in asyncio.as_completed(stream_tasks):
+                                try:
+                                    await completed
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as exc:
+                                    logger.error(f"Streaming candidate error: {exc}")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:

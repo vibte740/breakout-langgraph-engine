@@ -862,6 +862,11 @@ class TelegramService:
         * ``telegram_logs`` audit row via :meth:`send_html_messages`.
         """
         try:
+            from services.system_change_alerts import is_system_change_alerts_enabled
+
+            if not is_system_change_alerts_enabled(self.settings):
+                logger.debug("System strategy change Telegram alert disabled (%s)", event_type)
+                return False
             normalized_diff = normalize_param_diff(param_diff)
             canonical = {
                 "event": str(event_type or ""),

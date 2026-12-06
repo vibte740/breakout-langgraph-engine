@@ -496,6 +496,36 @@ class MarketService:
                 return (ask - bid) / mid
         return None
 
+    async def fetch_top_of_book(
+        self, symbol: str, exchange_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Return executable top-of-book bid/ask/mid/spread_pct or ``None`` if unavailable."""
+        candidates = self._iter_exchanges_for_symbol(symbol, exchange_id)
+        for ex_id, _client, resolved_symbol in candidates:
+            tickers = await self.fetch_tickers(ex_id)
+            ticker = (tickers or {}).get(resolved_symbol)
+            if not isinstance(ticker, dict):
+                continue
+            try:
+                bid = float(ticker.get("bid") or 0.0)
+                ask = float(ticker.get("ask") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if bid <= 0 or ask <= 0 or ask < bid:
+                continue
+            mid = (bid + ask) / 2.0
+            if mid <= 0:
+                continue
+            return {
+                "bid": bid,
+                "ask": ask,
+                "mid": mid,
+                "spread_pct": (ask - bid) / mid,
+                "exchange": ex_id,
+                "ts": time.time(),
+            }
+        return None
+
     async def fetch_multi_timeframe_ohlcv(
         self,
         symbol: str,

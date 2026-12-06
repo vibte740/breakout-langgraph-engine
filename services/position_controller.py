@@ -219,8 +219,11 @@ class PositionController:
         the candidate was rejected.
         """
         from services.coin_universe_service import CoinUniverseService
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
 
         settings = get_settings()
+        if is_strategy_d_exclusive_enabled(settings):
+            return None, BLOCKED_NON_STRATEGY_D
 
         # 1. Build the eligible universe (> $500M cap, perpetual, filtered by DB)
         universe_service = CoinUniverseService(settings=settings)
@@ -524,25 +527,28 @@ class MasterPositionController:
             )
 
             # Immediately wake up the scanner + entry pipeline when below target slots.
-            if need_live:
-                if self.replenish is not None and hasattr(self.replenish, "notify"):
-                    try:
-                        self.replenish.notify()
-                    except Exception:
-                        pass
-                if self.hunter is not None and hasattr(self.hunter, "tick"):
-                    try:
-                        hunter_res = await self.hunter.tick()
-                        opened_live = len((hunter_res or {}).get("opened") or [])
-                    except Exception as exc:
-                        logger.debug(f"CONTROLLER_TICK | hunter tick error: {exc}")
+            from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
 
-            if need_demo and self.demo_lab is not None and hasattr(self.demo_lab, "tick"):
-                try:
-                    demo_res = await self.demo_lab.tick()
-                    opened_demo = len((demo_res or {}).get("opened") or [])
-                except Exception as exc:
-                    logger.debug(f"CONTROLLER_TICK | demo_lab tick error: {exc}")
+            if not is_strategy_d_exclusive_enabled(self.settings):
+                if need_live:
+                    if self.replenish is not None and hasattr(self.replenish, "notify"):
+                        try:
+                            self.replenish.notify()
+                        except Exception:
+                            pass
+                    if self.hunter is not None and hasattr(self.hunter, "tick"):
+                        try:
+                            hunter_res = await self.hunter.tick()
+                            opened_live = len((hunter_res or {}).get("opened") or [])
+                        except Exception as exc:
+                            logger.debug(f"CONTROLLER_TICK | hunter tick error: {exc}")
+
+                if need_demo and self.demo_lab is not None and hasattr(self.demo_lab, "tick"):
+                    try:
+                        demo_res = await self.demo_lab.tick()
+                        opened_demo = len((demo_res or {}).get("opened") or [])
+                    except Exception as exc:
+                        logger.debug(f"CONTROLLER_TICK | demo_lab tick error: {exc}")
 
             if opened_live > 0 or opened_demo > 0:
                 action = "OPENING_NEW"

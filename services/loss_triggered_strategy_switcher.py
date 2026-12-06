@@ -2207,6 +2207,10 @@ ROI fields are fractions of margin such as 0.075 for 7.5%):
         errors: Sequence[str],
     ) -> None:
         """Send the mandatory unified system/strategy change alert."""
+        from services.system_change_alerts import is_system_change_alerts_enabled
+
+        if not is_system_change_alerts_enabled(self.settings):
+            return
         service = self.telegram_service
         if service is None:
             logger.warning(
@@ -2452,6 +2456,16 @@ ROI fields are fractions of margin such as 0.075 for 7.5%):
         ``empty_scan_cycles`` / ``open_positions`` come from the micro runner's
         live counters and drive the zero-setup A -> B -> C cascade.
         """
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            return {
+                "target": "strategy_d",
+                "switch": False,
+                "applied": False,
+                "skipped": True,
+                "reason": BLOCKED_NON_STRATEGY_D,
+            }
         now = self.clock()
         snap = await asyncio.to_thread(self.brain.get_brain_snapshot)
         active_id = str(snap.get("active_strategy_id") or "")
@@ -2538,6 +2552,17 @@ ROI fields are fractions of margin such as 0.075 for 7.5%):
 
     async def run_once(self, trigger: str = "periodic") -> dict[str, Any]:
         """Full inspect -> trigger -> design -> switch pipeline (single-flight)."""
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            return {
+                "trigger": trigger,
+                "triggered": False,
+                "applied": False,
+                "skipped": True,
+                "status": "strategy_d_exclusive_locked",
+                "reason": BLOCKED_NON_STRATEGY_D,
+            }
         if _b(_setting(self.settings, "micro_router_enabled", False), False):
             return await self.run_micro_router(trigger)
         async with self._run_lock:

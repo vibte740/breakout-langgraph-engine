@@ -380,9 +380,11 @@ class OrderListProducer:
     # -- publish --------------------------------------------------------
     async def refresh(self, *, force: bool = False) -> dict[str, Any]:
         async with self._lock:
+            from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
             now = self.clock()
             result = ProducerResult()
-            if not bool(getattr(self.settings, "order_list_enabled", True)):
+            if is_strategy_d_exclusive_enabled(self.settings) or not bool(getattr(self.settings, "order_list_enabled", True)):
                 result.status = "DISABLED"
                 result.llm_status = "disabled"
                 await self._publish(result, now, trigger="disabled")

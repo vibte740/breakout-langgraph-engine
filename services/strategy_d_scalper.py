@@ -1,0 +1,1041 @@
+"""Strategy D — 1-Minute Pure Momentum Scalping Engine.
+
+Deterministic, closed-1m-candle-only momentum scalping signal and exit engine
+used by ``zero_idle_live`` (``PositionChecker``) and the historical 1m
+backtester.  Zero LLM calls in the hot path.
+
+Key guarantees:
+  * Exclusively 1-minute timeframe; unfinished trailing candle is dropped.
+  * Never treats missing/unconfirmed spread as zero spread.
+  * Hard entry gates override the 100-point score (75+ entry, 85+ STRONG).
+  * Fee + slippage + funding expectancy must be strictly positive.
+  * Exchange-native reduce-only SL, TP1 (50%, +0.5%), TP2 (50%, +0.8..1.0%),
+    fee-adjusted breakeven + trailing after TP1, momentum reversal, 3-5 candle
+    stagnation exit, and 10 one-minute candle hard max duration.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import math
+import os
+from typing import Any, Mapping, Sequence
+
+STRATEGY_D_ID = "strategy_d"
+STRATEGY_D_DISPLAY_NAME = "Strategy D — 1m Pure Momentum Scalper"
+STRATEGY_D_TIMEFRAME = "1m"
+BLOCKED_NON_STRATEGY_D = "BLOCKED_NON_STRATEGY_D"
+
+
+def is_strategy_d_exclusive_enabled(settings: Any | None = None) -> bool:
+    """Return True when Strategy D exclusive mode is active via env or settings."""
+    raw = os.getenv("STRATEGY_D_EXCLUSIVE_ENABLED")
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+    if settings is not None:
+        val = getattr(settings, "strategy_d_exclusive_enabled", None)
+        if val is not None:
+            return bool(val)
+    return False
+
+
+def is_strategy_d_allowed(
+    strategy_id: Any = None,
+    *,
+    strategy: Any = None,
+    source: Any = None,
+    allow_manual: bool = False,
+) -> tuple[bool, str]:
+    """Enforce strict Strategy D entry whitelist across engine and dispatcher paths."""
+    sid = str(strategy_id or "").strip().lower()
+    strat = str(strategy or "").strip().lower()
+    src = str(source or "").strip().upper()
+    if src == "SCANNER" or strat == "scanner-panel":
+        return False, BLOCKED_NON_STRATEGY_D
+    if allow_manual and src == "MANUAL" and strat in {"manual-panel", ""}:
+        return True, "OK"
+    if sid == STRATEGY_D_ID or (not sid and strat == STRATEGY_D_ID):
+        return True, "OK"
+    return False, BLOCKED_NON_STRATEGY_D
+
+SIGNAL_STRONG_LONG = "STRONG_LONG"
+SIGNAL_LONG = "LONG"
+SIGNAL_STRONG_SHORT = "STRONG_SHORT"
+SIGNAL_SHORT = "SHORT"
+SIGNAL_WATCHLIST = "WATCHLIST"
+SIGNAL_NO_TRADE = "NO_TRADE"
+
+
+@dataclass(frozen=True)
+class StrategyDConfig:
+    """Typed parameters for Strategy D (1m pure momentum scalper)."""
+
+    # Indicators & closed-candle freshness
+    timeframe: str = STRATEGY_D_TIMEFRAME
+    ema_fast: int = 9
+    ema_slow: int = 21
+    rsi_period: int = 7
+    rvol_period: int = 20
+    atr_period: int = 14
+    adx_period: int = 7
+    min_closed_candles: int = 30
+    max_candle_age_seconds: float = 75.0
+
+    # Directional hard thresholds
+    long_rsi_min: float = 55.0
+    long_rsi_max: float = 75.0
+    short_rsi_min: float = 25.0
+    short_rsi_max: float = 45.0
+    min_rvol: float = 1.30
+    min_body_ratio: float = 0.55
+    min_adx: float = 18.0
+    max_extension_atr: float = 1.50
+    max_extension_pct: float = 0.45  # % above/below EMA9
+
+    # Spread, liquidity, and volatility bounds (percentages in %)
+    max_spread_pct: float = 0.08  # 0.08% == 8 bps
+    min_orderbook_depth_usd: float = 50_000.0
+    min_quote_volume_24h_usd: float = 20_000_000.0
+    require_orderbook_depth: bool = True
+    min_atr_pct: float = 0.06  # 0.06%
+    max_atr_pct: float = 1.20  # 1.20%
+
+    # 100-point scoring thresholds
+    min_entry_score: float = 75.0
+    strong_entry_score: float = 85.0
+    watchlist_min_score: float = 60.0
+
+    # Exits (price-move fractions, e.g. 0.005 == 0.50%)
+    tp1_pct: float = 0.005
+    tp1_close_pct: float = 0.50
+    tp2_pct: float = 0.009  # 0.8% - 1.0% range
+    tp2_close_pct: float = 0.50
+    sl_atr_mult: float = 1.50
+    min_sl_pct: float = 0.0030
+    max_sl_pct: float = 0.0080  # max risk cap (4.0% ROI @ 5x)
+    breakeven_after_tp1: bool = True
+    trailing_after_tp1: bool = True
+    trailing_callback_pct: float = 0.0025
+    stagnation_min_bars: int = 3
+    stagnation_max_bars: int = 5
+    stagnation_bars: int = 4
+    stagnation_min_progress_pct: float = 0.0015
+    max_hold_bars: int = 10
+
+    # Costs & expectancy
+    taker_fee_rate: float = 0.00055  # 0.055% per side
+    slippage_rate: float = 0.00020   # 0.020% per side
+    funding_rate: float = 0.00005    # prorated expected funding
+    min_expected_net_profit_usdt: float = 0.0
+    min_net_rr: float = 0.90
+
+    # Risk controls
+    leverage: int = 5
+    margin_mode: str = "isolated"
+    margin_usdt: float = 2.5
+    loss_cooldown_seconds: float = 900.0
+    no_auto_reentry_after_sl: bool = True
+
+    def effective_leverage(self) -> int:
+        return max(1, min(5, int(self.leverage or 5)))
+
+    def effective_stagnation_bars(self) -> int:
+        lo = max(1, int(self.stagnation_min_bars))
+        hi = max(lo, int(self.stagnation_max_bars))
+        return max(lo, min(hi, int(self.stagnation_bars)))
+
+
+def default_strategy_d_config() -> dict[str, Any]:
+    """Serializable SQLite configuration dict for ``strategy_d``."""
+    cfg = StrategyDConfig()
+    data = asdict(cfg)
+    data.update(
+        {
+            "strategy_id": STRATEGY_D_ID,
+            "display_name": STRATEGY_D_DISPLAY_NAME,
+            "philosophy": (
+                "High-precision 1m closed-candle momentum scalping: EMA9/21 + RSI7 + "
+                "UTC session VWAP + RVOL20 + ADX7 + 100pt score >=75 with strict spread, "
+                "liquidity, net-after-fee expectancy, TP1 50%/BE/trailing, and 10m hard exit."
+            ),
+            "micro_scalp": False,
+            "pure_1m_scalp": True,
+            "allowed_sides": ["LONG", "SHORT"],
+            "order_type": "MARKET",
+            "reduce_only_exits": True,
+            "margin_usdt_min": cfg.margin_usdt,
+            "margin_usdt_max": cfg.margin_usdt,
+            "sl_roi_max": round(cfg.max_sl_pct * cfg.effective_leverage(), 4),
+            "tp1_roi": round(cfg.tp1_pct * cfg.effective_leverage(), 4),
+            "tp2_roi": round(cfg.tp2_pct * cfg.effective_leverage(), 4),
+            "max_hold_seconds": int(cfg.max_hold_bars) * 60,
+            "cooldown_seconds": cfg.loss_cooldown_seconds,
+            "cooldown_minutes": int(round(cfg.loss_cooldown_seconds / 60.0)),
+        }
+    )
+    return data
+
+
+def config_from_settings(settings: Any = None) -> StrategyDConfig:
+    """Build :class:`StrategyDConfig` applying ``Settings`` overrides when present."""
+    if settings is None:
+        return StrategyDConfig()
+
+    def _get(name: str, default: Any) -> Any:
+        val = getattr(settings, name, default)
+        return default if val is None else val
+
+    tp2 = float(_get("strategy_d_tp2_pct", 0.009))
+    tp2 = max(0.008, min(0.010, tp2))
+    stag = int(_get("strategy_d_stagnation_bars", 4))
+    stag = max(3, min(5, stag))
+    lev = max(1, min(5, int(_get("default_leverage", 5) or 5)))
+    margin = float(_get("position_checker_min_margin_usdt", 2.5) or 2.5)
+    return StrategyDConfig(
+        min_entry_score=float(_get("strategy_d_min_score", 75.0)),
+        strong_entry_score=float(_get("strategy_d_strong_score", 85.0)),
+        tp1_pct=float(_get("strategy_d_tp1_pct", 0.005)),
+        tp2_pct=tp2,
+        sl_atr_mult=float(_get("strategy_d_sl_atr_mult", 1.5)),
+        max_sl_pct=float(_get("strategy_d_max_sl_pct", 0.008)),
+        max_spread_pct=float(_get("strategy_d_max_spread_pct", 0.08)),
+        min_orderbook_depth_usd=float(_get("strategy_d_min_depth_usd", 50_000.0)),
+        stagnation_bars=stag,
+        max_hold_bars=max(1, min(10, int(_get("strategy_d_max_hold_bars", 10)))),
+        loss_cooldown_seconds=float(_get("strategy_d_loss_cooldown_seconds", 900.0)),
+        leverage=lev,
+        margin_usdt=margin,
+    )
+
+
+@dataclass
+class ClosedCandle:
+    ts_ms: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+
+
+@dataclass
+class StrategyDSignal:
+    """Structured diagnostic output matching Section 9."""
+
+    symbol: str
+    timeframe: str
+    direction: str
+    signal_score: float
+    ema_direction: str
+    rsi7: float | None
+    rvol20: float | None
+    vwap_position: str
+    adx7: float | None
+    atr_percentage: float | None
+    candle_strength: float | None
+    spread_percentage: float | None
+    expected_net_profit: float
+    estimated_fees: float
+    stop_loss: float | None
+    take_profit_1: float | None
+    take_profit_2: float | None
+    rejection_reason: str
+    signal_status: str
+
+    # Extended runtime / execution metadata
+    candle_close_ts_ms: int = 0
+    entry_price: float = 0.0
+    ema9: float = 0.0
+    ema21: float = 0.0
+    vwap: float = 0.0
+    atr14: float = 0.0
+    sl_roi_pct: float = 0.0
+    tp1_roi_pct: float = 0.0
+    tp2_roi_pct: float = 0.0
+    orderbook_depth_usd: float | None = None
+    quote_volume_24h_usd: float | None = None
+    score_breakdown: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def is_executable(self) -> bool:
+        return self.signal_status in {
+            SIGNAL_STRONG_LONG,
+            SIGNAL_LONG,
+            SIGNAL_STRONG_SHORT,
+            SIGNAL_SHORT,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _f(value: Any, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_closed_candles(
+    ohlcv_rows: Sequence[Sequence[Any]] | None,
+    *,
+    now_ts: float,
+    min_closed: int,
+    max_age_seconds: float,
+    already_closed: bool = False,
+) -> tuple[list[ClosedCandle], str]:
+    """Return validated closed 1m candles, always dropping an unfinished candle."""
+    if not ohlcv_rows:
+        return [], "incomplete_or_stale_1m_data:empty_ohlcv"
+
+    raw = list(ohlcv_rows)
+    if not already_closed:
+        # Live OHLCV feeds include the active, unfinished 1m bar at [-1].
+        raw = raw[:-1]
+
+    if len(raw) < min_closed:
+        return [], f"incomplete_or_stale_1m_data:only_{len(raw)}_closed_bars"
+
+    candles: list[ClosedCandle] = []
+    prev_ts = -1
+    for row in raw:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            return [], "incomplete_or_stale_1m_data:malformed_row"
+        ts_raw = _f(row[0], -1.0)
+        ts_ms = int(ts_raw * 1000) if 0 < ts_raw < 10_000_000_000 else int(ts_raw)
+        op = _f(row[1], -1.0)
+        hi = _f(row[2], -1.0)
+        lo = _f(row[3], -1.0)
+        cl = _f(row[4], -1.0)
+        vol = _f(row[5], -1.0)
+        if (
+            ts_ms <= 0
+            or ts_ms <= prev_ts
+            or op <= 0
+            or hi <= 0
+            or lo <= 0
+            or cl <= 0
+            or hi < lo
+            or hi < max(op, cl) - 1e-12
+            or lo > min(op, cl) + 1e-12
+            or vol < 0
+        ):
+            return [], "incomplete_or_stale_1m_data:invalid_candle_values"
+        prev_ts = ts_ms
+        candles.append(ClosedCandle(ts_ms=ts_ms, open=op, high=hi, low=lo, close=cl, volume=vol))
+
+    last_close_sec = (candles[-1].ts_ms + 60_000) / 1000.0
+    age_sec = float(now_ts) - last_close_sec
+    if age_sec < -65.0:
+        return [], "incomplete_or_stale_1m_data:unfinished_future_candle"
+    if age_sec > float(max_age_seconds):
+        return [], f"incomplete_or_stale_1m_data:stale_by_{age_sec:.1f}s"
+
+    return candles, ""
+
+
+# ---------------------------------------------------------------------------
+# Pure Technical Indicators (Closed 1m Candles)
+# ---------------------------------------------------------------------------
+
+def compute_ema_series(values: Sequence[float], period: int) -> list[float]:
+    if not values or period <= 0:
+        return []
+    k = 2.0 / (period + 1.0)
+    out = [float(values[0])]
+    for price in values[1:]:
+        out.append(float(price) * k + out[-1] * (1.0 - k))
+    return out
+
+
+def compute_wilder_rsi(closes: Sequence[float], period: int = 7) -> float | None:
+    if len(closes) <= period or period <= 0:
+        return None
+    gains: list[float] = []
+    losses: list[float] = []
+    for i in range(1, len(closes)):
+        delta = float(closes[i]) - float(closes[i - 1])
+        gains.append(max(0.0, delta))
+        losses.append(max(0.0, -delta))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_loss <= 1e-12:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def compute_session_vwap(candles: Sequence[ClosedCandle]) -> float | None:
+    """UTC daily session VWAP from closed 1m candles."""
+    if not candles:
+        return None
+    last_day = datetime.fromtimestamp(candles[-1].ts_ms / 1000.0, tz=timezone.utc).date()
+    pv_sum = 0.0
+    v_sum = 0.0
+    for c in candles:
+        day = datetime.fromtimestamp(c.ts_ms / 1000.0, tz=timezone.utc).date()
+        if day != last_day:
+            continue
+        typical = (c.high + c.low + c.close) / 3.0
+        pv_sum += typical * c.volume
+        v_sum += c.volume
+    if v_sum <= 1e-12:
+        return None
+    return pv_sum / v_sum
+
+
+def compute_rvol(volumes: Sequence[float], period: int = 20) -> float | None:
+    if len(volumes) < period + 1 or period <= 0:
+        return None
+    baseline = sum(float(v) for v in volumes[-(period + 1) : -1]) / float(period)
+    if baseline <= 1e-12:
+        return None
+    return float(volumes[-1]) / baseline
+
+
+def compute_wilder_atr(candles: Sequence[ClosedCandle], period: int = 14) -> float | None:
+    if len(candles) <= period or period <= 0:
+        return None
+    trs: list[float] = []
+    for i in range(1, len(candles)):
+        cur = candles[i]
+        prev_close = candles[i - 1].close
+        tr = max(cur.high - cur.low, abs(cur.high - prev_close), abs(cur.low - prev_close))
+        trs.append(tr)
+    atr = sum(trs[:period]) / float(period)
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / float(period)
+    return atr
+
+
+def compute_wilder_adx(candles: Sequence[ClosedCandle], period: int = 7) -> float | None:
+    if len(candles) < (period * 2 + 1) or period <= 0:
+        return None
+    trs: list[float] = []
+    plus_dms: list[float] = []
+    minus_dms: list[float] = []
+    for i in range(1, len(candles)):
+        cur = candles[i]
+        prev = candles[i - 1]
+        up_move = cur.high - prev.high
+        down_move = prev.low - cur.low
+        plus_dm = up_move if (up_move > down_move and up_move > 0) else 0.0
+        minus_dm = down_move if (down_move > up_move and down_move > 0) else 0.0
+        tr = max(cur.high - cur.low, abs(cur.high - prev.close), abs(cur.low - prev.close))
+        trs.append(tr)
+        plus_dms.append(plus_dm)
+        minus_dms.append(minus_dm)
+
+    tr_s = sum(trs[:period])
+    plus_s = sum(plus_dms[:period])
+    minus_s = sum(minus_dms[:period])
+    dx_list: list[float] = []
+    for i in range(period, len(trs)):
+        if i > period:
+            tr_s = tr_s - (tr_s / period) + trs[i]
+            plus_s = plus_s - (plus_s / period) + plus_dms[i]
+            minus_s = minus_s - (minus_s / period) + minus_dms[i]
+        if tr_s <= 1e-12:
+            dx_list.append(0.0)
+            continue
+        pdi = 100.0 * (plus_s / tr_s)
+        mdi = 100.0 * (minus_s / tr_s)
+        denom = pdi + mdi
+        dx_list.append(100.0 * abs(pdi - mdi) / denom if denom > 1e-12 else 0.0)
+
+    if len(dx_list) < period:
+        return None
+    adx = sum(dx_list[:period]) / float(period)
+    for dx in dx_list[period:]:
+        adx = (adx * (period - 1) + dx) / float(period)
+    return adx
+
+
+def compute_candle_body_ratio(candle: ClosedCandle) -> float:
+    rng = candle.high - candle.low
+    if rng <= 1e-12:
+        return 0.0
+    return abs(candle.close - candle.open) / rng
+
+
+# ---------------------------------------------------------------------------
+# 100-Point Deterministic Scoring
+# ---------------------------------------------------------------------------
+
+def _score_setup(
+    *,
+    direction: str,
+    close: float,
+    ema9: float,
+    ema21: float,
+    rsi7: float,
+    vwap: float,
+    rvol20: float,
+    candle: ClosedCandle,
+    body_ratio: float,
+    adx7: float,
+    atr_pct: float,
+    spread_pct: float,
+    orderbook_depth_usd: float | None,
+    cfg: StrategyDConfig,
+) -> tuple[float, dict[str, float]]:
+    # 1. EMA direction & separation (0-15)
+    ema_gap_pct = abs(ema9 - ema21) / max(close, 1e-12) * 100.0
+    ema_aligned = (ema9 > ema21) if direction == "LONG" else (ema9 < ema21)
+    ema_pts = 0.0
+    if ema_aligned:
+        ema_pts = 9.0 + min(6.0, ema_gap_pct / 0.15 * 6.0)
+
+    # 2. RSI7 momentum (0-15) — neutral ~50 earns 0
+    rsi_pts = 0.0
+    if direction == "LONG" and cfg.long_rsi_min <= rsi7 <= cfg.long_rsi_max:
+        # Sweet spot 60..70 gets 15, tapering cleanly toward 55 and 75
+        dist_center = abs(rsi7 - 65.0)
+        rsi_pts = max(8.0, 15.0 - max(0.0, dist_center - 3.0) * 1.0)
+    elif direction == "SHORT" and cfg.short_rsi_min <= rsi7 <= cfg.short_rsi_max:
+        dist_center = abs(rsi7 - 35.0)
+        rsi_pts = max(8.0, 15.0 - max(0.0, dist_center - 3.0) * 1.0)
+
+    # 3. VWAP positioning (0-15)
+    vwap_dist_pct = ((close - vwap) / max(vwap, 1e-12) * 100.0) if direction == "LONG" else ((vwap - close) / max(vwap, 1e-12) * 100.0)
+    vwap_pts = 0.0
+    if vwap_dist_pct > 0:
+        vwap_pts = 9.0 + min(6.0, vwap_dist_pct / 0.25 * 6.0)
+
+    # 4. Relative volume (0-15)
+    rvol_pts = 0.0
+    if rvol20 >= cfg.min_rvol:
+        rvol_pts = 8.0 + min(7.0, (rvol20 - cfg.min_rvol) / 1.20 * 7.0)
+
+    # 5. Candle strength (0-15)
+    rng = max(candle.high - candle.low, 1e-12)
+    close_loc = (candle.close - candle.low) / rng if direction == "LONG" else (candle.high - candle.close) / rng
+    dir_candle = (candle.close > candle.open) if direction == "LONG" else (candle.close < candle.open)
+    candle_pts = 0.0
+    if dir_candle and body_ratio >= cfg.min_body_ratio:
+        body_part = 5.0 + min(6.0, (body_ratio - cfg.min_body_ratio) / 0.35 * 6.0)
+        close_part = min(4.0, max(0.0, (close_loc - 0.5) / 0.5 * 4.0))
+        candle_pts = body_part + close_part
+
+    # 6. ADX7 trend strength (0-10)
+    adx_pts = 0.0
+    if adx7 >= cfg.min_adx:
+        adx_pts = 5.0 + min(5.0, (adx7 - cfg.min_adx) / 16.0 * 5.0)
+
+    # 7. ATR suitability (0-5)
+    atr_pts = 0.0
+    if cfg.min_atr_pct <= atr_pct <= cfg.max_atr_pct:
+        if 0.12 <= atr_pct <= 0.70:
+            atr_pts = 5.0
+        else:
+            atr_pts = 3.0
+
+    # 8. Spread / liquidity (0-10)
+    spread_ratio = min(1.0, max(0.0, spread_pct / max(cfg.max_spread_pct, 1e-9)))
+    spread_part = 6.0 * (1.0 - 0.65 * spread_ratio)
+    if orderbook_depth_usd is None:
+        depth_part = 2.0
+    elif orderbook_depth_usd >= cfg.min_orderbook_depth_usd * 3.0:
+        depth_part = 4.0
+    elif orderbook_depth_usd >= cfg.min_orderbook_depth_usd:
+        depth_part = 2.5 + 1.5 * ((orderbook_depth_usd - cfg.min_orderbook_depth_usd) / (cfg.min_orderbook_depth_usd * 2.0))
+    else:
+        depth_part = 0.0
+    liq_pts = spread_part + depth_part
+
+    breakdown = {
+        "ema_direction": round(ema_pts, 2),
+        "rsi_momentum": round(rsi_pts, 2),
+        "vwap_positioning": round(vwap_pts, 2),
+        "relative_volume": round(rvol_pts, 2),
+        "candle_strength": round(candle_pts, 2),
+        "adx": round(adx_pts, 2),
+        "atr_suitability": round(atr_pts, 2),
+        "spread_liquidity": round(liq_pts, 2),
+    }
+    total = min(100.0, max(0.0, round(sum(breakdown.values()), 2)))
+    return total, breakdown
+
+
+# ---------------------------------------------------------------------------
+# Entry Signal Evaluation
+# ---------------------------------------------------------------------------
+
+def evaluate_strategy_d_signal(
+    symbol: str,
+    ohlcv_1m: Sequence[Sequence[Any]] | None,
+    *,
+    spread_pct: float | None,
+    spread_confirmed: bool = False,
+    spread_is_fraction: bool = True,
+    orderbook_depth_usd: float | None = None,
+    quote_volume_24h_usd: float | None = None,
+    has_open_position: bool = False,
+    is_duplicate_candle: bool = False,
+    in_loss_cooldown: bool = False,
+    now_ts: float | None = None,
+    already_closed: bool = False,
+    config: StrategyDConfig | None = None,
+) -> StrategyDSignal:
+    """Evaluate a symbol strictly on closed 1-minute candles using Strategy D.
+
+    ``spread_pct`` defaults to price-fraction input (e.g. ``0.0004`` == ``0.04%``)
+    when ``spread_is_fraction=True`` (matching ``MarketService.fetch_spread_pct``);
+    pass ``spread_is_fraction=False`` when already passing percentage points.
+    Missing (``None``) or unconfirmed zero spread is ALWAYS rejected.
+    """
+    cfg = config or StrategyDConfig()
+    sym = str(symbol or "").strip().upper()
+    ts_now = float(now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp())
+
+    def _reject(
+        reason: str,
+        *,
+        direction: str = "NONE",
+        score: float = 0.0,
+        ema_dir: str = "NEUTRAL",
+        rsi7: float | None = None,
+        rvol20: float | None = None,
+        vwap_pos: str = "UNKNOWN",
+        adx7: float | None = None,
+        atr_pct: float | None = None,
+        candle_str: float | None = None,
+        spread_out: float | None = None,
+        exp_net: float = 0.0,
+        est_fees: float = 0.0,
+        sl: float | None = None,
+        tp1: float | None = None,
+        tp2: float | None = None,
+        close_ts_ms: int = 0,
+        entry_px: float = 0.0,
+        ema9_v: float = 0.0,
+        ema21_v: float = 0.0,
+        vwap_v: float = 0.0,
+        atr14_v: float = 0.0,
+        breakdown: dict[str, float] | None = None,
+        status: str = SIGNAL_NO_TRADE,
+    ) -> StrategyDSignal:
+        return StrategyDSignal(
+            symbol=sym,
+            timeframe=cfg.timeframe,
+            direction=direction,
+            signal_score=round(score, 2),
+            ema_direction=ema_dir,
+            rsi7=None if rsi7 is None else round(rsi7, 2),
+            rvol20=None if rvol20 is None else round(rvol20, 3),
+            vwap_position=vwap_pos,
+            adx7=None if adx7 is None else round(adx7, 2),
+            atr_percentage=None if atr_pct is None else round(atr_pct, 4),
+            candle_strength=None if candle_str is None else round(candle_str, 4),
+            spread_percentage=None if spread_out is None else round(spread_out, 5),
+            expected_net_profit=round(exp_net, 5),
+            estimated_fees=round(est_fees, 5),
+            stop_loss=sl,
+            take_profit_1=tp1,
+            take_profit_2=tp2,
+            rejection_reason=reason,
+            signal_status=status,
+            candle_close_ts_ms=close_ts_ms,
+            entry_price=entry_px,
+            ema9=round(ema9_v, 10),
+            ema21=round(ema21_v, 10),
+            vwap=round(vwap_v, 10),
+            atr14=round(atr14_v, 10),
+            orderbook_depth_usd=orderbook_depth_usd,
+            quote_volume_24h_usd=quote_volume_24h_usd,
+            score_breakdown=breakdown or {},
+        )
+
+    candles, candle_err = _extract_closed_candles(
+        ohlcv_1m,
+        now_ts=ts_now,
+        min_closed=cfg.min_closed_candles,
+        max_age_seconds=cfg.max_candle_age_seconds,
+        already_closed=already_closed,
+    )
+    if candle_err:
+        return _reject(candle_err)
+
+    last = candles[-1]
+    close_ts_ms = last.ts_ms + 60_000
+    closes = [c.close for c in candles]
+    volumes = [c.volume for c in candles]
+
+    ema9_series = compute_ema_series(closes, cfg.ema_fast)
+    ema21_series = compute_ema_series(closes, cfg.ema_slow)
+    ema9 = ema9_series[-1]
+    ema21 = ema21_series[-1]
+    rsi7 = compute_wilder_rsi(closes, cfg.rsi_period)
+    vwap = compute_session_vwap(candles)
+    rvol20 = compute_rvol(volumes, cfg.rvol_period)
+    atr14 = compute_wilder_atr(candles, cfg.atr_period)
+    adx7 = compute_wilder_adx(candles, cfg.adx_period)
+    body_ratio = compute_candle_body_ratio(last)
+
+    if None in (rsi7, vwap, rvol20, atr14, adx7) or last.close <= 0 or ema9 <= 0 or ema21 <= 0:
+        return _reject("incomplete_or_stale_1m_data:indicator_warmup", close_ts_ms=close_ts_ms, entry_px=last.close)
+
+    assert rsi7 is not None and vwap is not None and rvol20 is not None and atr14 is not None and adx7 is not None
+    atr_pct = (atr14 / last.close) * 100.0
+    ema_dir = "BULLISH" if ema9 > ema21 else ("BEARISH" if ema9 < ema21 else "FLAT")
+    vwap_pos = "ABOVE" if last.close > vwap else ("BELOW" if last.close < vwap else "AT_VWAP")
+
+    # Spread validation: NEVER coerce None or unconfirmed 0 to 0.0
+    if spread_pct is None or not isinstance(spread_pct, (int, float)) or not math.isfinite(float(spread_pct)):
+        return _reject(
+            "invalid_or_missing_spread",
+            ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20, vwap_pos=vwap_pos,
+            adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            close_ts_ms=close_ts_ms, entry_px=last.close, ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+        )
+    spread_val_pct = float(spread_pct) * 100.0 if spread_is_fraction else float(spread_pct)
+    if spread_val_pct < 0.0 or (spread_val_pct == 0.0 and not spread_confirmed):
+        return _reject(
+            "invalid_or_missing_spread:unconfirmed_zero_or_negative",
+            ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20, vwap_pos=vwap_pos,
+            adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio, spread_out=spread_val_pct,
+            close_ts_ms=close_ts_ms, entry_px=last.close, ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+        )
+
+    # Hard environment / risk rejections
+    hard_reason = ""
+    if spread_val_pct > cfg.max_spread_pct:
+        hard_reason = f"excessive_spread:{spread_val_pct:.4f}%>{cfg.max_spread_pct:.4f}%"
+    elif cfg.require_orderbook_depth and (orderbook_depth_usd is None or orderbook_depth_usd < cfg.min_orderbook_depth_usd):
+        hard_reason = f"low_orderbook_liquidity:{orderbook_depth_usd}"
+    elif orderbook_depth_usd is not None and orderbook_depth_usd < cfg.min_orderbook_depth_usd:
+        hard_reason = f"low_orderbook_liquidity:{orderbook_depth_usd:.0f}<{cfg.min_orderbook_depth_usd:.0f}"
+    elif quote_volume_24h_usd is not None and quote_volume_24h_usd < cfg.min_quote_volume_24h_usd:
+        hard_reason = f"low_24h_volume:{quote_volume_24h_usd:.0f}<{cfg.min_quote_volume_24h_usd:.0f}"
+    elif atr_pct < cfg.min_atr_pct or atr_pct > cfg.max_atr_pct:
+        hard_reason = f"abnormal_volatility:atr={atr_pct:.4f}%"
+    elif has_open_position:
+        hard_reason = "existing_position_open"
+    elif is_duplicate_candle:
+        hard_reason = "duplicate_same_candle_signal"
+    elif in_loss_cooldown:
+        hard_reason = "post_sl_cooldown_active"
+
+    # Candidate directional intent
+    cand_dir = "NONE"
+    if ema9 > ema21 and last.close > last.open and last.close > vwap:
+        cand_dir = "LONG"
+    elif ema9 < ema21 and last.close < last.open and last.close < vwap:
+        cand_dir = "SHORT"
+    elif ema9 > ema21:
+        cand_dir = "LONG"
+    elif ema9 < ema21:
+        cand_dir = "SHORT"
+
+    score = 0.0
+    breakdown: dict[str, float] = {}
+    if cand_dir in {"LONG", "SHORT"}:
+        score, breakdown = _score_setup(
+            direction=cand_dir,
+            close=last.close,
+            ema9=ema9,
+            ema21=ema21,
+            rsi7=rsi7,
+            vwap=vwap,
+            rvol20=rvol20,
+            candle=last,
+            body_ratio=body_ratio,
+            adx7=adx7,
+            atr_pct=atr_pct,
+            spread_pct=spread_val_pct,
+            orderbook_depth_usd=orderbook_depth_usd,
+            cfg=cfg,
+        )
+
+    if hard_reason:
+        return _reject(
+            hard_reason,
+            direction=cand_dir, score=score, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
+            vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14, breakdown=breakdown,
+        )
+
+    # Directional momentum & structure gates (neutral RSI ~50 or RVOL-only never pass)
+    dir_reasons: list[str] = []
+    if 45.0 < rsi7 < 55.0:
+        dir_reasons.append(f"neutral_rsi:{rsi7:.1f}")
+    if rvol20 < cfg.min_rvol:
+        dir_reasons.append(f"low_rvol:{rvol20:.2f}<{cfg.min_rvol:.2f}")
+    if body_ratio < cfg.min_body_ratio:
+        dir_reasons.append(f"weak_candle_body:{body_ratio:.2f}<{cfg.min_body_ratio:.2f}")
+    if adx7 < cfg.min_adx:
+        dir_reasons.append(f"low_adx7:{adx7:.1f}<{cfg.min_adx:.1f}")
+
+    if cand_dir == "LONG":
+        if not (ema9 > ema21):
+            dir_reasons.append("ema9_not_above_ema21")
+        if not (cfg.long_rsi_min <= rsi7 <= cfg.long_rsi_max):
+            dir_reasons.append(f"rsi7_out_of_long_range:{rsi7:.1f}")
+        if not (last.close > vwap):
+            dir_reasons.append("price_not_above_vwap")
+        if not (last.close > last.open):
+            dir_reasons.append("candle_not_bullish")
+        ext_atr = (last.close - ema9) / max(atr14, 1e-12)
+        ext_pct = (last.close - ema9) / max(ema9, 1e-12) * 100.0
+        if ext_atr > cfg.max_extension_atr or ext_pct > cfg.max_extension_pct:
+            dir_reasons.append(f"overextended_above_ema9:atr={ext_atr:.2f},pct={ext_pct:.3f}%")
+    elif cand_dir == "SHORT":
+        if not (ema9 < ema21):
+            dir_reasons.append("ema9_not_below_ema21")
+        if not (cfg.short_rsi_min <= rsi7 <= cfg.short_rsi_max):
+            dir_reasons.append(f"rsi7_out_of_short_range:{rsi7:.1f}")
+        if not (last.close < vwap):
+            dir_reasons.append("price_not_below_vwap")
+        if not (last.close < last.open):
+            dir_reasons.append("candle_not_bearish")
+        ext_atr = (ema9 - last.close) / max(atr14, 1e-12)
+        ext_pct = (ema9 - last.close) / max(ema9, 1e-12) * 100.0
+        if ext_atr > cfg.max_extension_atr or ext_pct > cfg.max_extension_pct:
+            dir_reasons.append(f"overextended_below_ema9:atr={ext_atr:.2f},pct={ext_pct:.3f}%")
+    else:
+        dir_reasons.append("no_ema_direction")
+
+    if dir_reasons:
+        return _reject(
+            ";".join(dir_reasons),
+            direction=cand_dir, score=score, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
+            vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14, breakdown=breakdown,
+        )
+
+    # Calculate ATR SL + TP1/TP2 + full fee/slippage/funding expectancy
+    lev = cfg.effective_leverage()
+    notional = cfg.margin_usdt * lev
+    sl_dist_pct = min(cfg.max_sl_pct, max(cfg.min_sl_pct, cfg.sl_atr_mult * (atr_pct / 100.0)))
+    tp1_dist_pct = cfg.tp1_pct
+    tp2_dist_pct = cfg.tp2_pct
+
+    if cand_dir == "LONG":
+        sl_price = round(last.close * (1.0 - sl_dist_pct), 10)
+        tp1_price = round(last.close * (1.0 + tp1_dist_pct), 10)
+        tp2_price = round(last.close * (1.0 + tp2_dist_pct), 10)
+    else:
+        sl_price = round(last.close * (1.0 + sl_dist_pct), 10)
+        tp1_price = round(last.close * (1.0 - tp1_dist_pct), 10)
+        tp2_price = round(last.close * (1.0 - tp2_dist_pct), 10)
+
+    round_trip_cost_rate = (2.0 * cfg.taker_fee_rate) + (2.0 * cfg.slippage_rate) + cfg.funding_rate
+    estimated_fees = notional * round_trip_cost_rate
+    expected_gross = notional * (cfg.tp1_close_pct * tp1_dist_pct + cfg.tp2_close_pct * tp2_dist_pct)
+    expected_net = expected_gross - estimated_fees
+    worst_loss = notional * sl_dist_pct + estimated_fees
+    net_rr = expected_net / worst_loss if worst_loss > 0 else 0.0
+
+    if expected_net <= cfg.min_expected_net_profit_usdt or net_rr < cfg.min_net_rr:
+        return _reject(
+            f"poor_expected_net_reward:net={expected_net:.4f},rr={net_rr:.2f}",
+            direction=cand_dir, score=score, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
+            vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, exp_net=expected_net, est_fees=estimated_fees,
+            sl=sl_price, tp1=tp1_price, tp2=tp2_price,
+            close_ts_ms=close_ts_ms, entry_px=last.close, ema9_v=ema9, ema21_v=ema21,
+            vwap_v=vwap, atr14_v=atr14, breakdown=breakdown,
+        )
+
+    if score >= cfg.strong_entry_score:
+        status = SIGNAL_STRONG_LONG if cand_dir == "LONG" else SIGNAL_STRONG_SHORT
+        rej = ""
+    elif score >= cfg.min_entry_score:
+        status = SIGNAL_LONG if cand_dir == "LONG" else SIGNAL_SHORT
+        rej = ""
+    elif score >= cfg.watchlist_min_score:
+        status = SIGNAL_WATCHLIST
+        rej = f"watchlist_score:{score:.1f}<{cfg.min_entry_score:.1f}"
+    else:
+        status = SIGNAL_NO_TRADE
+        rej = f"score_below_threshold:{score:.1f}<{cfg.min_entry_score:.1f}"
+
+    return StrategyDSignal(
+        symbol=sym,
+        timeframe=cfg.timeframe,
+        direction=cand_dir,
+        signal_score=round(score, 2),
+        ema_direction=ema_dir,
+        rsi7=round(rsi7, 2),
+        rvol20=round(rvol20, 3),
+        vwap_position=vwap_pos,
+        adx7=round(adx7, 2),
+        atr_percentage=round(atr_pct, 4),
+        candle_strength=round(body_ratio, 4),
+        spread_percentage=round(spread_val_pct, 5),
+        expected_net_profit=round(expected_net, 5),
+        estimated_fees=round(estimated_fees, 5),
+        stop_loss=sl_price,
+        take_profit_1=tp1_price,
+        take_profit_2=tp2_price,
+        rejection_reason=rej,
+        signal_status=status,
+        candle_close_ts_ms=close_ts_ms,
+        entry_price=round(last.close, 10),
+        ema9=round(ema9, 10),
+        ema21=round(ema21, 10),
+        vwap=round(vwap, 10),
+        atr14=round(atr14, 10),
+        sl_roi_pct=round(sl_dist_pct * lev * 100.0, 4),
+        tp1_roi_pct=round(tp1_dist_pct * lev * 100.0, 4),
+        tp2_roi_pct=round(tp2_dist_pct * lev * 100.0, 4),
+        orderbook_depth_usd=orderbook_depth_usd,
+        quote_volume_24h_usd=quote_volume_24h_usd,
+        score_breakdown=breakdown,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1-Minute Exit Engine
+# ---------------------------------------------------------------------------
+
+def evaluate_strategy_d_exit(
+    *,
+    side: str,
+    entry_price: float,
+    mark_price: float,
+    qty: float,
+    opened_at: float,
+    now_ts: float,
+    closed_candles_1m: Sequence[ClosedCandle] | Sequence[Sequence[Any]] | None = None,
+    tp1_hit: bool = False,
+    peak_price: float | None = None,
+    already_closed: bool = True,
+    config: StrategyDConfig | None = None,
+) -> dict[str, Any]:
+    """Evaluate 1m momentum reversal, stagnation (3-5 bars), TP1 BE/trailing, and 10m cap."""
+    cfg = config or StrategyDConfig()
+    norm_side = "LONG" if str(side or "").strip().upper() in {"LONG", "BUY"} else "SHORT"
+    entry = max(1e-12, float(entry_price or 0.0))
+    mark = max(1e-12, float(mark_price or entry))
+    size = max(0.0, float(qty or 0.0))
+    held_sec = max(0.0, float(now_ts) - float(opened_at))
+    candles_held = int(held_sec // 60.0)
+
+    notional = entry * size
+    round_trip_cost_rate = (2.0 * cfg.taker_fee_rate) + (2.0 * cfg.slippage_rate) + cfg.funding_rate
+    est_costs = notional * round_trip_cost_rate
+    if norm_side == "LONG":
+        progress_pct = (mark - entry) / entry
+        gross_pnl = (mark - entry) * size
+        eff_peak = max(mark, float(peak_price or mark))
+        be_stop = entry * (1.0 + round_trip_cost_rate)
+        trail_stop = eff_peak * (1.0 - cfg.trailing_callback_pct)
+        tp1_target = entry * (1.0 + cfg.tp1_pct)
+        tp1_reached = tp1_hit or mark >= tp1_target
+    else:
+        progress_pct = (entry - mark) / entry
+        gross_pnl = (entry - mark) * size
+        eff_peak = min(mark, float(peak_price or mark))
+        be_stop = entry * (1.0 - round_trip_cost_rate)
+        trail_stop = eff_peak * (1.0 + cfg.trailing_callback_pct)
+        tp1_target = entry * (1.0 - cfg.tp1_pct)
+        tp1_reached = tp1_hit or mark <= tp1_target
+
+    net_pnl = gross_pnl - est_costs
+    move_sl_to: float | None = None
+    if tp1_reached and cfg.breakeven_after_tp1:
+        if norm_side == "LONG":
+            move_sl_to = max(be_stop, trail_stop) if cfg.trailing_after_tp1 else be_stop
+        else:
+            move_sl_to = min(be_stop, trail_stop) if cfg.trailing_after_tp1 else be_stop
+
+    # 1. Hard max duration: 10 one-minute candles
+    if candles_held >= cfg.max_hold_bars:
+        return {
+            "should_close": True,
+            "reason": "STRATEGY_D_MAX_10M_DURATION",
+            "candles_held": candles_held,
+            "net_pnl_usdt": round(net_pnl, 5),
+            "estimated_costs_usdt": round(est_costs, 5),
+            "tp1_reached": tp1_reached,
+            "move_sl_to_price": move_sl_to,
+            "peak_price": eff_peak,
+        }
+
+    # 2. Trailing / fee-adjusted breakeven trigger after TP1
+    if tp1_reached and move_sl_to is not None:
+        hit_trail = (mark <= move_sl_to) if norm_side == "LONG" else (mark >= move_sl_to)
+        if hit_trail:
+            return {
+                "should_close": True,
+                "reason": "STRATEGY_D_TP1_TRAILING_BE_STOP",
+                "candles_held": candles_held,
+                "net_pnl_usdt": round(net_pnl, 5),
+                "estimated_costs_usdt": round(est_costs, 5),
+                "tp1_reached": True,
+                "move_sl_to_price": round(move_sl_to, 10),
+                "peak_price": eff_peak,
+            }
+
+    # Parse closed 1m candles if provided for momentum-reversal check
+    parsed: list[ClosedCandle] = []
+    if closed_candles_1m:
+        first = closed_candles_1m[0]
+        if isinstance(first, ClosedCandle):
+            parsed = list(closed_candles_1m)  # type: ignore[arg-type]
+        else:
+            parsed, _ = _extract_closed_candles(
+                closed_candles_1m,  # type: ignore[arg-type]
+                now_ts=now_ts,
+                min_closed=max(cfg.ema_slow + 1, 22),
+                max_age_seconds=180.0,
+                already_closed=already_closed,
+            )
+
+    if len(parsed) >= cfg.ema_slow + 1:
+        closes = [c.close for c in parsed]
+        ema9 = compute_ema_series(closes, cfg.ema_fast)[-1]
+        ema21 = compute_ema_series(closes, cfg.ema_slow)[-1]
+        rsi7 = compute_wilder_rsi(closes, cfg.rsi_period)
+        vwap = compute_session_vwap(parsed)
+        last_close = closes[-1]
+        reversed_mom = False
+        if norm_side == "LONG":
+            if ema9 < ema21 or (vwap is not None and rsi7 is not None and last_close < vwap and rsi7 < 48.0):
+                reversed_mom = True
+        else:
+            if ema9 > ema21 or (vwap is not None and rsi7 is not None and last_close > vwap and rsi7 > 52.0):
+                reversed_mom = True
+        if reversed_mom and candles_held >= 1:
+            return {
+                "should_close": True,
+                "reason": "STRATEGY_D_MOMENTUM_REVERSAL",
+                "candles_held": candles_held,
+                "net_pnl_usdt": round(net_pnl, 5),
+                "estimated_costs_usdt": round(est_costs, 5),
+                "tp1_reached": tp1_reached,
+                "move_sl_to_price": None if move_sl_to is None else round(move_sl_to, 10),
+                "peak_price": eff_peak,
+            }
+
+    # 3. Stagnation after 3-5 candles without meaningful progress
+    stag_bars = cfg.effective_stagnation_bars()
+    if candles_held >= stag_bars and not tp1_reached and progress_pct < cfg.stagnation_min_progress_pct:
+        return {
+            "should_close": True,
+            "reason": f"STRATEGY_D_STAGNATION_{stag_bars}M",
+            "candles_held": candles_held,
+            "net_pnl_usdt": round(net_pnl, 5),
+            "estimated_costs_usdt": round(est_costs, 5),
+            "tp1_reached": tp1_reached,
+            "move_sl_to_price": None if move_sl_to is None else round(move_sl_to, 10),
+            "peak_price": eff_peak,
+        }
+
+    return {
+        "should_close": False,
+        "reason": "",
+        "candles_held": candles_held,
+        "net_pnl_usdt": round(net_pnl, 5),
+        "estimated_costs_usdt": round(est_costs, 5),
+        "tp1_reached": tp1_reached,
+        "move_sl_to_price": None if move_sl_to is None else round(move_sl_to, 10),
+        "peak_price": eff_peak,
+    }

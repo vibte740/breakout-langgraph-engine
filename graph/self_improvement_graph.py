@@ -856,43 +856,48 @@ Return EXACT JSON only:
                     reason += f" | Failures: {', '.join(entry['failures'])}"
                 if entry.get("expected_impact"):
                     reason += f" | Expected: {entry['expected_impact']}"
-                sender = getattr(telegram_service, "send_system_change_alert", None)
-                if sender is not None:
-                    notified = bool(
-                        await sender(
-                            event_type="SELF_IMPROVEMENT_POLICY_UPDATE",
-                            trigger_source=f"Self-Improvement | {entry['trigger']}",
-                            old_strategy=active_strategy_id,
-                            new_strategy=active_strategy_id,
-                            status="ACTIVE",
-                            impact_summary=str(
-                                entry.get("expected_impact")
-                                or "New entry ticks use the mutated policy; open positions keep Guardian SL/TP."
-                            ),
-                            param_diff=changes,
-                            reason=reason,
-                            metadata={
-                                "run_id": run_id,
-                                "failures": list(entry.get("failures") or []),
-                                "policy_path": str(path),
-                            },
-                        )
-                    )
+                from services.system_change_alerts import is_system_change_alerts_enabled
+
+                if not is_system_change_alerts_enabled():
+                    notified = False
                 else:
-                    changed_lines = "\n".join(
-                        f"• {k}: {v['before']} ➡️ {v['after']}"
-                        for k, v in changes.items()
-                    )
-                    text = (
-                        "🚨 <b>SYSTEM &amp; STRATEGY CHANGE ALERT</b>\n"
-                        f"• Event: SELF_IMPROVEMENT_POLICY_UPDATE\n"
-                        f"• Trigger / Source: Self-Improvement | {entry['trigger']}\n"
-                        f"• Strategy Change: {active_strategy_id} (unchanged strategy; "
-                        "policy mutated in place)\n"
-                        f"• Key Parameter Diff (Before ➡️ After):\n{changed_lines}\n"
-                        f"• AI / System Diagnosis (Why): {reason[:900]}"
-                    )
-                    notified = bool(await telegram_service.send_html_messages([text]))
+                    sender = getattr(telegram_service, "send_system_change_alert", None)
+                    if sender is not None:
+                        notified = bool(
+                            await sender(
+                                event_type="SELF_IMPROVEMENT_POLICY_UPDATE",
+                                trigger_source=f"Self-Improvement | {entry['trigger']}",
+                                old_strategy=active_strategy_id,
+                                new_strategy=active_strategy_id,
+                                status="ACTIVE",
+                                impact_summary=str(
+                                    entry.get("expected_impact")
+                                    or "New entry ticks use the mutated policy; open positions keep Guardian SL/TP."
+                                ),
+                                param_diff=changes,
+                                reason=reason,
+                                metadata={
+                                    "run_id": run_id,
+                                    "failures": list(entry.get("failures") or []),
+                                    "policy_path": str(path),
+                                },
+                            )
+                        )
+                    else:
+                        changed_lines = "\n".join(
+                            f"• {k}: {v['before']} ➡️ {v['after']}"
+                            for k, v in changes.items()
+                        )
+                        text = (
+                            "🚨 <b>SYSTEM &amp; STRATEGY CHANGE ALERT</b>\n"
+                            f"• Event: SELF_IMPROVEMENT_POLICY_UPDATE\n"
+                            f"• Trigger / Source: Self-Improvement | {entry['trigger']}\n"
+                            f"• Strategy Change: {active_strategy_id} (unchanged strategy; "
+                            "policy mutated in place)\n"
+                            f"• Key Parameter Diff (Before ➡️ After):\n{changed_lines}\n"
+                            f"• AI / System Diagnosis (Why): {reason[:900]}"
+                        )
+                        notified = bool(await telegram_service.send_html_messages([text]))
             except Exception as exc:
                 logger.warning("self-improvement Telegram failed: %s", exc)
 

@@ -54,6 +54,7 @@ SCALP_STRATEGY_MARKERS = (
 NON_SCALP_STRATEGY_MARKERS = (
     "mtf_regime_momentum",
     "regime_momentum_15m",
+    "strategy_d",
 )
 
 

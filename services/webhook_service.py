@@ -334,6 +334,24 @@ class WebhookService:
                 logger.warning("MICRO_SCALP_HTF_ENTRY_BLOCKED | symbol={}", payload.get("symbol"))
                 return {"success": False, "error": "htf_entries_blocked_by_micro_scalp"}
 
+            # Hard whitelist: when Strategy D exclusive mode is active, ONLY
+            # strategy_d automated entries may be dispatched (reduce_only closes bypass above).
+            from services.strategy_d_scalper import is_strategy_d_allowed, is_strategy_d_exclusive_enabled
+
+            _exclusive_d = is_strategy_d_exclusive_enabled(self.settings)
+            if _exclusive_d:
+                _sd_ok, _sd_err = is_strategy_d_allowed(
+                    payload.get("strategy_id"),
+                    strategy=payload.get("strategy"),
+                    source=payload.get("source"),
+                )
+                if not _sd_ok:
+                    logger.warning(
+                        f"WEBHOOK_STRATEGY_BLOCKED | reason={_sd_err} | strategy_id={payload.get('strategy_id')} | "
+                        f"strategy={payload.get('strategy')} | source={payload.get('source')}"
+                    )
+                    return {"success": False, "error": _sd_err}
+
             # Enforce SQLite Strategy Brain stopped-strategy & allowed_sides guard on NEW entries only.
             side_req_raw = str(payload.get("side") or payload.get("direction") or "").strip().upper()
             side_req = "LONG" if side_req_raw in {"LONG", "BUY"} else "SHORT" if side_req_raw in {"SHORT", "SELL"} else ""
@@ -344,12 +362,8 @@ class WebhookService:
                 req_sid = str(payload.get("strategy_id") or "").strip()
                 allowed, reason = brain.is_strategy_allowed_for_entry(req_sid or None, side=side_req or None)
                 # The zero-idle POSITION_CHECKER recovery lane is not one of
-                # the strategy-brain strategies; it has its own EMA/RSI/RVOL,
-                # symbol-hour and broker guard. Do not let the currently active
-                # strategy's allowed_sides veto it (otherwise every LONG is
-                # rejected as long_entries_disabled_downtrend and the book stays
-                # flat even when the scanner found a valid setup).
-                if not allowed and req_sid.upper() == "POSITION_CHECKER":
+                # the strategy-brain strategies unless Strategy D exclusive mode is active.
+                if not allowed and not _exclusive_d and req_sid.upper() == "POSITION_CHECKER":
                     allowed = True
                     reason = "zero_idle_lane_bypass"
                 if not allowed:
@@ -412,12 +426,9 @@ class WebhookService:
 
         # Determine broker-specific sizing
         broker = str(payload.get("exchange") or "").strip().lower()
-        is_position_checker = (
-            str(payload.get("strategy_id") or payload.get("strategy") or "")
-            .strip()
-            .upper()
-            == "POSITION_CHECKER"
-        )
+        _sid_lower = str(payload.get("strategy_id") or payload.get("strategy") or "").strip().lower()
+        is_position_checker = _sid_lower == "position_checker"
+        is_strategy_d = _sid_lower == "strategy_d"
 
         if broker == "binance":
             balance_pct = float(getattr(self.settings, "binance_balance_pct", 0.20) or 0.20)
@@ -433,12 +444,14 @@ class WebhookService:
         # on every broker. Never allow oversized $25+ demo margins or % of $50k balance.
         leverage = HARD_MAX_LEVERAGE
         policy_margin = float(policy_get("max_margin_usdt", MAX_MARGIN_USDT) or MAX_MARGIN_USDT)
-        # OKX is a small-balance live lane: $3.50-$4.60 isolated so a ~$5.85
-        # wallet can fund one position. Binance/Bybit keep the $5-$6 floor.
         if is_demo_trainer:
             # DEMO practice mirrors the live 1:1 $5.00-$6.00 envelope.
             broker_min_margin = 5.0
             broker_max_margin = 6.0
+        elif is_strategy_d:
+            # Strategy D fixed micro profile: $2.50 margin at 5x isolated ($12.50 notional).
+            broker_min_margin = 2.5
+            broker_max_margin = 2.5
         elif is_position_checker:
             # Zero-idle direct lane: the receiver's small-balance profile is
             # $2.50 minimum at 5x isolated (max $6.00 margin).
@@ -496,7 +509,7 @@ class WebhookService:
                 float(payload.get("tp2_roi_pct") or policy_get("tp2_roi", 0.12) * 100.0),
                 4,
             )
-            single_tp_out = bool(policy_get("single_tp_only", True))
+            single_tp_out = False if (is_strategy_d or payload.get("single_tp") is False) else bool(policy_get("single_tp_only", True))
             tp1_close_out = float(payload.get("tp1_close_pct") or policy_get("tp1_close_pct", 1.0))
             tp2_close_out = float(payload.get("tp2_close_pct") or policy_get("tp2_close_pct", 0.0))
             if single_tp_out:
@@ -564,7 +577,7 @@ class WebhookService:
         # LangGraph LIVE brackets are ATR-calibrated and tick-rounded by the
         # receiver's authoritative validator; the local pre-check compares
         # against unrounded prices and falsely rejects valid 8-12% ROI stops.
-        if not is_demo_trainer and origin != "lg":
+        if not is_demo_trainer and not origin.startswith("lg"):
             roi_ok, roi_reason = self._validate_roi_bracket(payload)
             if not roi_ok:
                 logger.error(f"Webhook blocked: {roi_reason} | payload={payload.get('symbol')}")

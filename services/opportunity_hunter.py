@@ -206,6 +206,11 @@ class OpportunityHunter:
         return Path("data/opportunity_hunter_state.json")
 
     async def start(self) -> None:
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            logger.info("OPPORTUNITY_HUNTER_DISABLED | strategy_d_exclusive=True")
+            return
         if self._task is not None and not self._task.done():
             return
         self._stop.clear()
@@ -313,6 +318,11 @@ class OpportunityHunter:
     # one tick
     # ------------------------------------------------------------------
     async def tick(self) -> dict[str, Any]:
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            self._last_action = f"DISABLED:{BLOCKED_NON_STRATEGY_D}"
+            return {"opened": [], "skipped": True, "reason": BLOCKED_NON_STRATEGY_D}
         async with self._tick_lock:
             now = self.clock()
             try:

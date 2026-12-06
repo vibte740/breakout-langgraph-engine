@@ -120,6 +120,7 @@ async def test_send_system_change_alert_audits_and_dedupes(tmp_path):
     audit_db = tmp_path / "trading.db"
     service = TelegramService(
         settings=Settings(
+            system_change_alerts_enabled=True,
             telegram_bot_token="tok",
             telegram_chat_id="12345",
             telegram_audit_db=str(audit_db),
@@ -180,6 +181,7 @@ async def test_large_alert_is_chunked_and_every_chunk_is_audited(tmp_path):
     audit_db = tmp_path / "trading.db"
     service = TelegramService(
         settings=Settings(
+            system_change_alerts_enabled=True,
             telegram_bot_token="tok",
             telegram_chat_id="12345",
             telegram_audit_db=str(audit_db),
@@ -276,3 +278,38 @@ def test_trading_control_halt_resume_emits_unified_alert(tmp_path, monkeypatch):
     assert resume["param_diff"]["halted"] == {"before": True, "after": False}
     assert resume["status"] == "ACTIVE"
     assert "Guardian" in halt["impact_summary"]
+
+
+@pytest.mark.asyncio
+async def test_system_change_alert_suppressed_by_default(tmp_path, monkeypatch):
+    import services.system_change_alerts as sca
+
+    monkeypatch.delenv("SYSTEM_CHANGE_ALERTS_ENABLED", raising=False)
+    service = TelegramService(
+        settings=Settings(
+            telegram_bot_token="tok",
+            telegram_chat_id="12345",
+            telegram_audit_db=str(tmp_path / "trading.db"),
+        ),
+        dedup_store=TelegramDedupStore(":memory:"),
+    )
+    fake_client = _FakeTelegramClient()
+    service._client = fake_client  # type: ignore[assignment]
+
+    sent = await service.send_system_change_alert(
+        event_type="STRATEGY_SWITCH",
+        trigger_source="UnitTest",
+        old_strategy="strategy_a",
+        new_strategy="strategy_d",
+        status="ACTIVE",
+        reason="disabled by default",
+        force=True,
+    )
+    assert sent is False
+    assert fake_client.posts == []
+
+    monkeypatch.setenv("SYSTEM_CHANGE_ALERTS_ENABLED", "false")
+    called = []
+    monkeypatch.setattr(sca, "_send_async", lambda payload: called.append(payload))
+    sca.notify_system_change(event_type="STRATEGY_SWITCH", trigger_source="UnitTest")
+    assert called == []

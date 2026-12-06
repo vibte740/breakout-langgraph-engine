@@ -302,6 +302,11 @@ class StrategyEvolutionSubAgent:
             )
 
     async def start(self) -> None:
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            logger.info("STRATEGY_EVOLUTION_DISABLED | strategy_d_exclusive=True")
+            return
         if self._task is not None and not self._task.done():
             return
         self._ensure_components()
@@ -336,6 +341,16 @@ class StrategyEvolutionSubAgent:
         logger.info("STRATEGY_EVOLUTION_STOP")
 
     async def run_once(self, trigger: str = "periodic") -> dict[str, Any]:
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            return {
+                "trigger": trigger,
+                "skipped": True,
+                "reason": BLOCKED_NON_STRATEGY_D,
+                "applied": {"applied": False},
+                "trigger_result": {"triggered": False},
+            }
         async with self._run_lock:
             self._ensure_components()
             try:

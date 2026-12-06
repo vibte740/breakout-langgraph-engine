@@ -299,6 +299,11 @@ class CoinUniverseService:
         are validated by quote volume, spread and orderbook depth, then
         auto-upserted into ``trade.db`` so they are tracked going forward.
         """
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            return []
+
         raw_candidates = read_db_candidates(
             trade_db_path=self.settings.trade_db_path,
             scanner_db_path=self.settings.scanner_db_path,

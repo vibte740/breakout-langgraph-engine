@@ -37,7 +37,9 @@ VALID_EXECUTION_MODES = frozenset({"SINGLE_ACTIVE", "AB_TEST_WINDOW", "PARALLEL_
 DEFAULT_BASELINE_STRATEGY_ID = "strategy_baseline"
 PULSE15_STRATEGY_ID = "pulse15_scalp_guard"
 STRATEGY_B_ID = "strategy_b"
+STRATEGY_D_ID = "strategy_d"
 TIMED_POSITIVE_PNL_EXIT = "TIMED_POSITIVE_PNL_EXIT"
+DEPRECATED_BY_STRATEGY_D_REASON = "deprecated_replaced_by_strategy_d"
 
 
 def now_utc3_iso(now_utc: datetime | None = None) -> str:
@@ -471,6 +473,10 @@ class StrategyBrainDB:
                     conn.execute("ALTER TABLE strategies ADD COLUMN exit_reasons_json TEXT NOT NULL DEFAULT '{}';")
             finally:
                 conn.close()
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled():
+            self.enforce_strategy_d_exclusive()
 
     def seed_baseline(self) -> None:
         """Idempotently seed baseline strategy, Pulse15_Scalp_Guard candidate, control row, and sub-agents."""
@@ -565,6 +571,11 @@ class StrategyBrainDB:
             finally:
                 conn.close()
         self._migrate_parallel_isolated()
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled():
+            self.enforce_strategy_d_exclusive()
+            return
         self.get_brain_snapshot()
 
     def _migrate_parallel_isolated(self) -> None:
@@ -813,6 +824,11 @@ class StrategyBrainDB:
         ``start_strategy_id``. Later runs only refresh configs and keep live stats / status.
         """
         from services.micro_scalp_strategies import DEFAULT_CONFIGS
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled():
+            summary = self.enforce_strategy_d_exclusive()
+            return {"migrated": False, "locked": True, "active_strategy_id": summary.get("active_strategy_id")}
 
         ts = now_utc3_iso()
         migrated = False
@@ -913,6 +929,7 @@ class StrategyBrainDB:
                             "WHERE strategy_id = ?",
                             (json.dumps(cfg, sort_keys=True), cfg["display_name"], ts, sid),
                         )
+                self._upsert_strategy_d_row(conn, ts=ts)
                 conn.execute(
                     "INSERT OR IGNORE INTO micro_switch_state (id, last_switch_ts, last_reason, cooldown_until) "
                     "VALUES (1, ?, ?, 0)",
@@ -931,6 +948,143 @@ class StrategyBrainDB:
         snap = self.get_brain_snapshot()
         logger.info("MICRO_STRATEGIES_REGISTERED | migrated={} active={}", migrated, snap.get("active_strategy_id"))
         return {"migrated": migrated, "active_strategy_id": snap.get("active_strategy_id")}
+
+    @staticmethod
+    def _upsert_strategy_d_row(conn: sqlite3.Connection, *, ts: str) -> None:
+        from services.strategy_d_scalper import (
+            STRATEGY_D_DISPLAY_NAME,
+            STRATEGY_D_ID as _SD_ID,
+            default_strategy_d_config,
+        )
+
+        d_cfg = default_strategy_d_config()
+        d_json = json.dumps(d_cfg, sort_keys=True)
+        existing = conn.execute(
+            "SELECT strategy_id FROM strategies WHERE strategy_id = ?",
+            (_SD_ID,),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO strategies (
+                    strategy_id, display_name, status, config_json, is_ab_candidate,
+                    started_at_utc3, updated_at_utc3
+                ) VALUES (?, ?, 'STANDBY', ?, 1, NULL, ?)
+                """,
+                (_SD_ID, STRATEGY_D_DISPLAY_NAME, d_json, ts),
+            )
+        else:
+            conn.execute(
+                "UPDATE strategies SET display_name = ?, config_json = ?, is_ab_candidate = 1, "
+                "updated_at_utc3 = ? WHERE strategy_id = ?",
+                (STRATEGY_D_DISPLAY_NAME, d_json, ts, _SD_ID),
+            )
+
+    def ensure_strategy_d_registered(self) -> dict[str, Any]:
+        """Idempotently register Strategy D (1m Pure Momentum Scalper) in SQLite."""
+        ts = now_utc3_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                self._upsert_strategy_d_row(conn, ts=ts)
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        return self.get_strategy(STRATEGY_D_ID) or {}
+
+    def enforce_strategy_d_exclusive(self) -> dict[str, Any]:
+        """Atomically lock SQLite control and strategies so ONLY ``strategy_d`` is ACTIVE."""
+        ts = now_utc3_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                self._upsert_strategy_d_row(conn, ts=ts)
+                conn.execute(
+                    """
+                    UPDATE strategies
+                    SET status = 'ACTIVE',
+                        started_at_utc3 = COALESCE(started_at_utc3, ?),
+                        stopped_at_utc3 = NULL,
+                        stop_reason = NULL,
+                        updated_at_utc3 = ?
+                    WHERE strategy_id = ?
+                    """,
+                    (ts, ts, STRATEGY_D_ID),
+                )
+                stop_cur = conn.execute(
+                    """
+                    UPDATE strategies
+                    SET status = 'STOPPED',
+                        stop_reason = ?,
+                        stopped_at_utc3 = COALESCE(stopped_at_utc3, ?),
+                        updated_at_utc3 = ?
+                    WHERE strategy_id != ?
+                    """,
+                    (DEPRECATED_BY_STRATEGY_D_REASON, ts, ts, STRATEGY_D_ID),
+                )
+                stopped_count = int(stop_cur.rowcount or 0)
+                ctrl = conn.execute(
+                    "SELECT execution_mode, active_strategy_id FROM strategy_brain_control WHERE id = 1"
+                ).fetchone()
+                prev_mode = str(ctrl["execution_mode"]) if ctrl is not None else ""
+                prev_active = str(ctrl["active_strategy_id"] or "") if ctrl is not None else ""
+                if ctrl is None:
+                    conn.execute(
+                        """
+                        INSERT INTO strategy_brain_control (
+                            id, execution_mode, active_strategy_id, ab_window_hours,
+                            ab_started_at_utc3, ab_ends_at_utc3, updated_at_utc3
+                        ) VALUES (1, 'SINGLE_ACTIVE', ?, NULL, NULL, NULL, ?)
+                        """,
+                        (STRATEGY_D_ID, ts),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE strategy_brain_control
+                        SET execution_mode = 'SINGLE_ACTIVE',
+                            active_strategy_id = ?,
+                            ab_window_hours = NULL,
+                            ab_started_at_utc3 = NULL,
+                            ab_ends_at_utc3 = NULL,
+                            updated_at_utc3 = ?
+                        WHERE id = 1
+                        """,
+                        (STRATEGY_D_ID, ts),
+                    )
+                if prev_active != STRATEGY_D_ID or prev_mode != "SINGLE_ACTIVE":
+                    conn.execute(
+                        """
+                        INSERT INTO strategy_switch_audit (
+                            switched_at_utc3, from_strategy_id, to_strategy_id,
+                            execution_mode, reason, snapshot_json
+                        ) VALUES (?, ?, ?, 'SINGLE_ACTIVE', ?, '{}')
+                        """,
+                        (ts, prev_active or None, STRATEGY_D_ID, DEPRECATED_BY_STRATEGY_D_REASON),
+                    )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        self.get_brain_snapshot()
+        return {
+            "active_strategy_id": STRATEGY_D_ID,
+            "execution_mode": "SINGLE_ACTIVE",
+            "stopped_count": stopped_count,
+        }
 
     def get_micro_switch_state(self) -> dict[str, Any]:
         with self._lock:
@@ -1060,10 +1214,14 @@ class StrategyBrainDB:
         side: str | None = None,
     ) -> tuple[bool, str]:
         """Return ``(allowed, reason)`` for opening a NEW entry under ``strategy_id`` and ``side``."""
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+
         snap = self.get_brain_snapshot()
         active_id = str(snap.get("active_strategy_id") or "").strip()
         strategies = snap.get("strategies") or {}
         req_id = str(strategy_id or "").strip() or active_id
+        if is_strategy_d_exclusive_enabled() and req_id != STRATEGY_D_ID:
+            return False, BLOCKED_NON_STRATEGY_D
         if req_id:
             row = strategies.get(req_id)
             if row is not None:
@@ -1088,9 +1246,14 @@ class StrategyBrainDB:
 
     def set_execution_mode(self, mode: str) -> None:
         """Update ``strategy_brain_control.execution_mode`` (e.g. PARALLEL_ISOLATED)."""
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
         m = str(mode or "").strip().upper()
         if m not in VALID_EXECUTION_MODES:
             raise ValueError(f"Invalid execution_mode: {mode}")
+        if is_strategy_d_exclusive_enabled() and m != "SINGLE_ACTIVE":
+            logger.warning("STRATEGY_EXECUTION_MODE_BLOCKED | mode={} | reason=BLOCKED_NON_STRATEGY_D", m)
+            return
         ts = now_utc3_iso()
         with self._lock:
             conn = self._connect()
@@ -1112,12 +1275,17 @@ class StrategyBrainDB:
         reason: str = "",
     ) -> None:
         """Set one strategy's lifecycle status without touching any other row."""
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
         sid = str(strategy_id or "").strip()
         st = str(status or "").strip().upper()
         if not sid:
             raise ValueError("strategy_id is required")
         if st not in VALID_STRATEGY_STATUSES:
             raise ValueError(f"Invalid strategy status: {status}")
+        if is_strategy_d_exclusive_enabled() and sid != STRATEGY_D_ID and st != "STOPPED":
+            logger.warning("STRATEGY_STATUS_BLOCKED | {} -> {} | reason=BLOCKED_NON_STRATEGY_D", sid, st)
+            return
         ts = now_utc3_iso()
         with self._lock:
             conn = self._connect()
@@ -1298,6 +1466,20 @@ class StrategyBrainDB:
         start_id = str(start_strategy_id or "").strip()
         if not start_id:
             raise ValueError("start_strategy_id is required")
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled() and start_id != STRATEGY_D_ID:
+            logger.warning(
+                "BRAIN_SQLITE_SWITCH_BLOCKED | stop={} | start={} | reason={}",
+                stop_id or "NONE",
+                start_id,
+                BLOCKED_NON_STRATEGY_D,
+            )
+            return {
+                "switched": False,
+                "error": BLOCKED_NON_STRATEGY_D,
+                "active_strategy_id": STRATEGY_D_ID,
+            }
         dt_now = now_utc or datetime.now(timezone.utc)
         if dt_now.tzinfo is None:
             dt_now = dt_now.replace(tzinfo=timezone.utc)

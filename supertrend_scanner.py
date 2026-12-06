@@ -332,6 +332,11 @@ async def run_scan(send_startup_msg: bool = False):
 
 async def main():
     """Run continuous scanning loop."""
+    from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+    if is_strategy_d_exclusive_enabled(settings):
+        log.info("SUPERTREND_SCANNER_DISABLED | strategy_d_exclusive=True")
+        return
     interval = getattr(settings, "super_trend_scan_interval", 300)
     log.info(f"Supertrend scanner starting (interval={interval}s)")
     first_run = True

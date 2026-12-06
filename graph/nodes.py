@@ -1237,6 +1237,45 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             trade_decisions[symbol] = None
             continue
 
+        from services.strategy_d_scalper import (
+            BLOCKED_NON_STRATEGY_D,
+            is_strategy_d_allowed,
+            is_strategy_d_exclusive_enabled,
+        )
+
+        if is_strategy_d_exclusive_enabled(settings):
+            sig_ok, sig_block = is_strategy_d_allowed(
+                getattr(signal, "strategy_id", None) or state.get("strategy_id"),
+                strategy=getattr(signal, "strategy", None) or getattr(signal, "setup_type", None),
+                source=state.get("source"),
+            )
+            if not sig_ok:
+                gate_logger.bind(symbol=symbol, reason=BLOCKED_NON_STRATEGY_D).warning(
+                    "execution skip | {sym} reason={reason} strategy={st}",
+                    sym=symbol,
+                    reason=sig_block,
+                    st=getattr(signal, "strategy_id", None) or getattr(signal, "setup_type", None),
+                )
+                trade_decisions[symbol] = TradeDecision(
+                    symbol=symbol,
+                    direction=signal.direction,
+                    entry_price=signal.entry_price,
+                    stop_loss=signal.stop_loss,
+                    take_profit=signal.take_profit,
+                    risk_reward=signal.risk_reward,
+                    position_size_pct=0.0,
+                    quantity=0.0,
+                    signal=signal,
+                    ai_decision=ai_decision,
+                    status="rejected",
+                    error=sig_block,
+                    exchange=exchange_name,
+                    perp_ticker=symbol.replace("/USDT:USDT", "USDT").replace("/", ""),
+                )
+                execution_results[symbol] = {"success": False, "error": sig_block}
+                errors[symbol] = sig_block
+                continue
+
         from services.risk_guards import evaluate_symbol_prefilter
 
         pf_res = evaluate_symbol_prefilter(

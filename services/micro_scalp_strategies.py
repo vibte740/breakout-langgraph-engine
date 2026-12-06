@@ -12,11 +12,16 @@ import math
 from typing import Any, Mapping
 
 from services.micro_strategy import round_to_tick
+from services.strategy_d_scalper import (
+    STRATEGY_D_ID,
+    default_strategy_d_config,
+)
 
 STRATEGY_A_ID = "strategy_a"
 STRATEGY_B_ID = "strategy_b"
 STRATEGY_C_ID = "strategy_c"
 MICRO_STRATEGY_IDS = (STRATEGY_A_ID, STRATEGY_B_ID, STRATEGY_C_ID)
+ALL_STRATEGY_SLOT_IDS = (STRATEGY_A_ID, STRATEGY_B_ID, STRATEGY_C_ID, STRATEGY_D_ID)
 
 TIMED_POSITIVE_PNL_EXIT = "TIMED_POSITIVE_PNL_EXIT"
 MAX_HOLD_TIMEOUT_EXIT = "MAX_HOLD_TIMEOUT_EXIT"

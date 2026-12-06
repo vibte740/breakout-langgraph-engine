@@ -154,6 +154,10 @@ class MicroScalpRunner:
 
     # ------------------------------- tick -------------------------------- #
     async def tick(self) -> dict[str, Any]:
+        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            return {"active": "strategy_d", "skipped": True, "reason": BLOCKED_NON_STRATEGY_D, "entries": [], "exits": []}
         now = self.clock()
         now_ms = int(now * 1000)
         self.tick_count += 1
@@ -359,6 +363,11 @@ class MicroScalpRunner:
 
     # ----------------------------- lifecycle ------------------------------ #
     async def start(self) -> None:
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled(self.settings):
+            logger.info("MICRO_RUNNER_DISABLED | strategy_d_exclusive=True")
+            return
         try:
             self.brain.register_micro_scalp_strategies()
         except Exception as exc:
