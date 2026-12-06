@@ -98,7 +98,23 @@ the book.
 - `tests/test_order_queue_pipeline.py` extended: fee-aware hold vs 60s close,
   300s safety close, zero-idle direct live scan filling 3 positions across
   brokers, LLM-selected setup, deterministic fallback, sync payload tags.
-- Full engine suite: see `ARCHITECTURE_STATE.md` (green).
+- Full engine suite: **399 passed** (`python3 -m pytest -q`).
+
+### Live verification (2026-12-06)
+
+`Wake & Scan` → `position_checker` direct live entries on all three brokers:
+
+```
+[POSITION_CHECKER] DIRECT_LIVE_ENTRY | broker=bybit symbol=LINKUSDT side=SHORT source=deterministic rvol=2.095 rsi=50.0 live_entry=7.45300000
+[POSITION_CHECKER] DIRECT_LIVE_ENTRY | broker=binance symbol=WLDUSDT side=LONG source=deterministic rvol=2.214 rsi=50.0 live_entry=0.19950000
+[POSITION_CHECKER] DIRECT_LIVE_ENTRY | broker=okx symbol=TAOUSDT side=LONG source=deterministic rvol=1.261 rsi=50.0 live_entry=151.93000000
+```
+
+Receiver accepted the matching live orders (`status=accepted`,
+`sl_verified=True tp_verified=True`) on `/webhook/bybit`, `/webhook/binance`
+and `/webhook/okx`. LLM audit hit the daily budget and logged
+`[LLM_FALLBACK_DETERMINISTIC] reason=LLMBudgetExceeded`; the deterministic
+selection completed the entries without stalling.
 
 ### Operational impact
 
@@ -106,8 +122,11 @@ the book.
   `POSITION_CHECKER_AUDIT_SECONDS=60`, `POSITION_CHECKER_TARGET_POSITIONS=6`,
   `POSITION_CHECKER_MIN_RVOL=0.70`,
   `POSITION_CHECKER_MAX_SPREAD_PCT=0.0015`,
-  `POSITION_CHECKER_SYNC_EXECUTION=true` and the `position_checker_*`
-  profit-lock/safety/fee fields.
+  `POSITION_CHECKER_SCAN_TIMEOUT_SECONDS=20`,
+  `POSITION_CHECKER_SCAN_BATCH_SIZE=6`,
+  `POSITION_CHECKER_CYCLE_TIMEOUT_SECONDS=90`,
+  `POSITION_CHECKER_SYNC_EXECUTION=true`, `WEBHOOK_TIMEOUT=20` and the
+  `position_checker_*` profit-lock/safety/fee fields.
 - The primary scanner/order_list volume gate remains **1.0x**; the 0.70 RVOL
   gate is only the dedicated zero-idle recovery lane.
 

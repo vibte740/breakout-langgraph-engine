@@ -394,8 +394,8 @@ class Settings(BaseSettings):
     max_concurrent_positions: int = Field(default=10, description="Max concurrent open positions across all broker/mode slots")
     min_open_positions: int = Field(default=5, description="Always-on floor for concurrent open positions (zero-idle routing)")
     position_checker_loop_interval_seconds: float = Field(default=12.0, description="Monitor loop cadence while the book is at/above min_open_positions")
-    position_checker_cycle_timeout_seconds: float = Field(default=45.0, description="Hard timeout for one position_checker cycle so the loop can never stall")
-    position_checker_scan_timeout_seconds: float = Field(default=25.0, description="Hard timeout for the concurrent live-candidate scan")
+    position_checker_cycle_timeout_seconds: float = Field(default=90.0, description="Hard timeout for one position_checker cycle so the loop can never stall")
+    position_checker_scan_timeout_seconds: float = Field(default=20.0, description="Hard timeout for the concurrent live-candidate scan")
     position_checker_scan_interval_seconds: float = Field(default=12.0, description="Cache/reuse live-scan candidates for this many seconds")
     position_checker_db_max_age_seconds: float = Field(default=900.0, description="Max age of canonical universe DB rows used as direct-scan candidates")
 
@@ -422,6 +422,7 @@ class Settings(BaseSettings):
     position_checker_target_positions: int = Field(default=6, description="Zero-idle target concurrent live positions (5-6)")
     position_checker_max_scan: int = Field(default=12, description="Max scanner candidates evaluated per flat-book recovery")
     position_checker_scan_concurrency: int = Field(default=6, description="Concurrent candidate evaluations in position_checker")
+    position_checker_scan_batch_size: int = Field(default=6, description="Priority symbols scanned per 3s tick (rotating)")
     position_checker_entry_cooldown_seconds: float = Field(default=15.0, description="Minimum seconds between flat-book recovery dispatches")
     position_checker_symbol_cooldown_seconds: float = Field(default=120.0, description="Per-symbol re-entry cooldown inside position_checker")
     position_checker_max_dispatch_attempts: int = Field(default=3, description="Max deterministic entry attempts before LLM diagnosis")

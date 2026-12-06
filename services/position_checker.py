@@ -64,6 +64,16 @@ CHECKER_LOG_TAG = "[POSITION_CHECKER]"
 BROKERS = ("binance", "bybit", "okx")
 HARD_CLOSE_ACTION = "EXIT_ON_BOUNCE"
 
+# Exchange instrument floors that are materially higher than the global $5
+# floor. The receiver validates the real spec; this keeps the direct scanner
+# from selecting a symbol whose minNotional cannot fit the available headroom.
+HIGH_MIN_NOTIONAL_USDT = {
+    "BTCUSDT": 45.0,
+    "BTC-USDT-SWAP": 45.0,
+    "ETHUSDT": 20.0,
+    "ETH-USDT-SWAP": 20.0,
+}
+
 _LLM_SYSTEM_PROMPT = """You are the position_checker recovery brain for a
 low-latency perpetual-futures scalping engine. Deterministic rotation already
 failed to open a position from the ready-order queue. You receive the exact
@@ -371,6 +381,7 @@ class PositionChecker:
         self._market_warmed = False
         self._live_scan_cache: list[dict[str, Any]] = []
         self._live_scan_cache_ts = 0.0
+        self._scan_cursor = 0
         self._hold_log_ts: dict[str, float] = {}
         # Symbols whose direct dispatch was rejected/could not fill. Keeping
         # them out of the next selection lets the scanner rotate to the next
@@ -992,7 +1003,7 @@ class PositionChecker:
         # exchange, side, price, RVOL, spread and score. Use it first so a flat
         # book fills immediately; the live OHLCV fan-out below is the fallback.
         db_rows = self._scan_universe_db(now)
-        if db_rows:
+        if len(db_rows) >= 5:
             return db_rows
         market_service = await self._ensure_market_service()
         if market_service is None:
@@ -1013,6 +1024,17 @@ class PositionChecker:
         symbols = self._priority_symbols()
         if not symbols:
             return []
+        batch_size = max(
+            1,
+            int(getattr(self.settings, "position_checker_scan_batch_size", 8) or 8),
+        )
+        if batch_size < len(symbols):
+            start = self._scan_cursor % len(symbols)
+            symbols = [
+                symbols[(start + idx) % len(symbols)]
+                for idx in range(batch_size)
+            ]
+            self._scan_cursor = (start + batch_size) % len(symbols)
         min_rvol = max(
             0.0,
             f(getattr(self.settings, "position_checker_min_rvol", 0.70), 0.70),
@@ -1134,10 +1156,13 @@ class PositionChecker:
             if isinstance(item, BaseException) or item is None:
                 continue
             candidates.append(item)
-        if not candidates:
-            db_rows = self._scan_universe_db(now)
-            if db_rows:
-                return db_rows
+        if db_rows:
+            seen = {str(row.get("symbol") or "").upper() for row in candidates}
+            for row in db_rows:
+                sym = str(row.get("symbol") or "").upper()
+                if sym and sym not in seen:
+                    candidates.append(row)
+                    seen.add(sym)
         if not candidates and self._live_scan_cache and now - self._live_scan_cache_ts <= 30.0:
             return list(self._live_scan_cache)
         if candidates:
@@ -1257,6 +1282,13 @@ class PositionChecker:
             )
             return deterministic, "deterministic"
         return selected, "llm"
+
+    def _broker_allocation_pct(self, broker: str) -> float:
+        if broker == "binance":
+            return max(0.0, f(getattr(self.settings, "binance_balance_pct", 0.28), 0.28))
+        if broker == "okx":
+            return max(0.0, f(getattr(self.settings, "okx_balance_allocation_pct", 0.72), 0.72))
+        return max(0.0, f(getattr(self.settings, "position_balance_pct", 0.25), 0.25))
 
     def _assign_broker(
         self,

@@ -235,7 +235,7 @@ The receiver `/panel/status` renders this as:
 
 ```
 python3 -m pytest -q
-# 376 passed
+# 399 passed
 ```
 
 Key suites:
