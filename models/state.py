@@ -394,6 +394,20 @@ class CoinMonitorState(TypedDict):
     market_cap_usd: float                 # Verified USD market cap (> $500M)
     last_webhook_dispatch_ts: dict[str, float]      # symbol -> epoch seconds of last dispatch
     last_breakout_direction: dict[str, str]         # symbol -> last dispatched direction
+    # Multi-agent A2A coordination
+    execution_anomaly: bool                         # True when execution/SL attachment failed
+    pretrade_decision: dict[str, str]               # symbol -> APPROVE | TIGHTEN_PARAMS | VETO
+    # Zero-idle position_checker node (LLM-assisted recovery)
+    position_checker_enabled: bool                  # Run the checker on this cycle
+    position_checker_status: dict[str, Any]         # Full last cycle result
+    position_checker_open_count: int                # Live open positions observed
+    position_checker_action: str                    # MONITORING | ENTRY_DISPATCHED | ...
+    position_checker_llm_recovery: str              # LLM root cause / recovery label
+    # Ready-order queue producer node (deterministic-first)
+    order_list_enabled: bool                        # Run the producer on this cycle
+    order_list_status: dict[str, Any]               # Full last producer refresh result
+    order_list_depth: int                           # Ready orders waiting in the queue
+    order_list_llm_status: str                      # applied | bypassed | not_called
 
 
 # Utility functions for state management
@@ -430,6 +444,17 @@ def create_initial_state(
         market_cap_usd=market_cap_usd,
         last_webhook_dispatch_ts={},
         last_breakout_direction={},
+        execution_anomaly=False,
+        pretrade_decision={},
+        position_checker_enabled=True,
+        position_checker_status={},
+        position_checker_open_count=0,
+        position_checker_action="NONE",
+        position_checker_llm_recovery="",
+        order_list_enabled=True,
+        order_list_status={},
+        order_list_depth=0,
+        order_list_llm_status="",
     )
 
 

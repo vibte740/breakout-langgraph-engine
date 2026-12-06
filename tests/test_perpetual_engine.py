@@ -77,8 +77,33 @@ def test_normalize_to_perpetual():
 
 
 @pytest.mark.asyncio
-async def test_db_universe_market_cap_and_perpetual_filter(tmp_path: Path):
+async def test_db_universe_market_cap_and_perpetual_filter(tmp_path: Path, monkeypatch):
     trade_db, momentum_db = _create_mock_dbs(tmp_path)
+    canonical_db = tmp_path / "canonical.sqlite"
+    conn = sqlite3.connect(canonical_db)
+    conn.execute(
+        "CREATE TABLE active_strategy_tickers (exchange TEXT, symbol TEXT, base_asset TEXT, "
+        "perp_ccxt TEXT, matched_strategy TEXT, side TEXT, score REAL, last_price REAL, "
+        "atr_pct_15m REAL, atr_1m_pct REAL, atr_5m_pct REAL, volume_ratio_15m REAL, "
+        "spread_pct REAL, quote_volume_24h REAL, metrics_json TEXT, run_id TEXT, updated_at_utc3 TEXT)"
+    )
+    rows = [
+        ("binance", "BTCUSDT", "BTC", "BTC/USDT:USDT", "SCANNER", "LONG", 9.0),
+        ("binance", "SMALLCAPUSDT", "SMALLCAP", "SMALLCAP/USDT:USDT", "SCANNER", "LONG", 8.0),
+        ("binance", "NOCAPUSDT", "NOCAP", "NOCAP/USDT:USDT", "SCANNER", "LONG", 7.0),
+        ("bybit", "SPOTONLYUSDT", "SPOTONLY", "SPOTONLY/USDT:USDT", "SCANNER", "LONG", 8.5),
+        ("okx", "ETHUSDT", "ETH", "ETH/USDT:USDT", "SCANNER", "LONG", 9.0),
+    ]
+    conn.executemany(
+        "INSERT INTO active_strategy_tickers (exchange, symbol, base_asset, perp_ccxt, "
+        "matched_strategy, side, score, last_price, atr_pct_15m, atr_1m_pct, atr_5m_pct, "
+        "volume_ratio_15m, spread_pct, quote_volume_24h, metrics_json, run_id, updated_at_utc3) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, '{}', 'test', 'now')",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("CANONICAL_UNIVERSE_DB_PATH", str(canonical_db))
     cache_file = tmp_path / "market_cap_cache.json"
     cache_file.write_text(
         json.dumps(
@@ -99,6 +124,7 @@ async def test_db_universe_market_cap_and_perpetual_filter(tmp_path: Path):
         scanner_db_path=str(momentum_db),
         checkpoint_db=str(tmp_path / "cp.sqlite"),
         min_market_cap_usd=500_000_000.0,
+        universe_require_market_cap=True,
     )
     provider = MarketCapProvider(cache_file=cache_file, ttl_seconds=3600)
     universe = CoinUniverseService(settings=settings, market_cap_provider=provider)

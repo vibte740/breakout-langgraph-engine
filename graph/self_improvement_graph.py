@@ -768,7 +768,7 @@ Return EXACT JSON only:
         current = dict(state.get("current_policy") or {})
         proposed = dict(state.get("proposed_policy") or {})
         changes = _policy_changes(current, proposed)
-        path = save_policy(proposed)
+        path = save_policy(proposed, notify_change=False)
         run_id = state.get("run_id") or f"si-{int(time.time())}"
         entry = {
             "run_id": run_id,
@@ -839,17 +839,60 @@ Return EXACT JSON only:
         notified = False
         if telegram_service is not None and changes:
             try:
-                changed_lines = "\n".join(
-                    f"• {k}: {v['before']} ➡️ {v['after']}" for k, v in changes.items()
-                )
-                text = (
-                    "🧠 <b>Self-Improvement Policy Mutated</b>\n"
-                    f"• Trigger: {entry['trigger']}\n"
-                    f"• Failures: {', '.join(entry['failures']) or 'none'}\n"
-                    f"• Diagnosis: {entry['diagnosis_summary']}\n"
-                    f"{changed_lines}"
-                )
-                notified = bool(await telegram_service.send_html_messages([text]))
+                active_strategy_id = "n/a"
+                try:
+                    from services.strategy_brain_db import get_strategy_brain_db
+
+                    active_strategy_id = str(
+                        get_strategy_brain_db()
+                        .get_brain_snapshot()
+                        .get("active_strategy_id")
+                        or "n/a"
+                    )
+                except Exception:
+                    pass
+                reason = str(entry["diagnosis_summary"] or "Policy review")
+                if entry.get("failures"):
+                    reason += f" | Failures: {', '.join(entry['failures'])}"
+                if entry.get("expected_impact"):
+                    reason += f" | Expected: {entry['expected_impact']}"
+                sender = getattr(telegram_service, "send_system_change_alert", None)
+                if sender is not None:
+                    notified = bool(
+                        await sender(
+                            event_type="SELF_IMPROVEMENT_POLICY_UPDATE",
+                            trigger_source=f"Self-Improvement | {entry['trigger']}",
+                            old_strategy=active_strategy_id,
+                            new_strategy=active_strategy_id,
+                            status="ACTIVE",
+                            impact_summary=str(
+                                entry.get("expected_impact")
+                                or "New entry ticks use the mutated policy; open positions keep Guardian SL/TP."
+                            ),
+                            param_diff=changes,
+                            reason=reason,
+                            metadata={
+                                "run_id": run_id,
+                                "failures": list(entry.get("failures") or []),
+                                "policy_path": str(path),
+                            },
+                        )
+                    )
+                else:
+                    changed_lines = "\n".join(
+                        f"• {k}: {v['before']} ➡️ {v['after']}"
+                        for k, v in changes.items()
+                    )
+                    text = (
+                        "🚨 <b>SYSTEM &amp; STRATEGY CHANGE ALERT</b>\n"
+                        f"• Event: SELF_IMPROVEMENT_POLICY_UPDATE\n"
+                        f"• Trigger / Source: Self-Improvement | {entry['trigger']}\n"
+                        f"• Strategy Change: {active_strategy_id} (unchanged strategy; "
+                        "policy mutated in place)\n"
+                        f"• Key Parameter Diff (Before ➡️ After):\n{changed_lines}\n"
+                        f"• AI / System Diagnosis (Why): {reason[:900]}"
+                    )
+                    notified = bool(await telegram_service.send_html_messages([text]))
             except Exception as exc:
                 logger.warning("self-improvement Telegram failed: %s", exc)
 

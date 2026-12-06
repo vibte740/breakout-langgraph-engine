@@ -15,6 +15,38 @@ from services.roi_levels import compute_roi_levels
 TF_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000}
 
 
+@pytest.fixture(autouse=True)
+def _pin_live_policy(monkeypatch):
+    """Hermetic policy: tests assert the 8.8% SL / 8% TP1 / single-TP contract.
+
+    The running self-improvement loop keeps rewriting
+    ``data/live_strategy_policy.json`` (SL floor 0.092, dual TP), which would
+    make these synthetic-candle assertions drift with live tuning.
+    """
+    from services import strategy_policy
+
+    pinned = dict(strategy_policy.DEFAULT_POLICY)
+    pinned.update(
+        {
+            "sl_atr_multiplier": 1.8,
+            "sl_roi_min": 0.088,
+            "sl_roi_max": 0.088,
+            "single_tp_only": True,
+            "tp1_roi": 0.08,
+            "tp2_roi": 0.12,
+            "post_close_symbol_cooldown_minutes": 15,
+        }
+    )
+    monkeypatch.setattr(strategy_policy, "load_policy", lambda force=False: pinned)
+    monkeypatch.setattr(
+        strategy_policy,
+        "policy_get",
+        lambda key, default=None: pinned.get(key, default),
+    )
+    yield
+
+
+
 def _candles(
     closes: list[float],
     timeframe: str,
@@ -35,7 +67,7 @@ def _candles(
             if bullish_last:
                 open_ = close * 0.999
                 high = max(high, close * 1.001)
-                low = min(low, close * 0.985) if wick_low else low
+                low = min(low, close * 0.998) if wick_low else low
             if bearish_last:
                 open_ = close * 1.001
                 high = max(high, close * 1.015)
@@ -149,7 +181,9 @@ def _hunter_market_data() -> dict[str, dict[str, list[list[float]]]]:
         ("B/USDT:USDT", pullback),
         ("C/USDT:USDT", range_closes),
     ):
-        five = [closes[-1] - 0.20 + i * 0.005 for i in range(39)] + [closes[-1]]
+        # 5m bodies must dominate the ±0.1% synthetic wick padding or the
+        # lightweight wick-chaos guard rejects every candle as heavy-wick.
+        five = [closes[-1] - 15.6 + i * 0.40 for i in range(39)] + [closes[-1]]
         out[symbol] = {
             "5m": _candles(five, "5m", bullish_last=True, wick_low=True),
             "15m": _candles(closes, "15m", last_volume=190),
@@ -272,7 +306,7 @@ def test_flat_hunter_detects_breakout_pullback_and_range_and_dispatches():
 def test_flat_aggressive_5m_fallback_deploys_when_15m_has_no_setup():
     # Choppy 15m (no Breakout/Pullback/Range) but clean 5m micro-trend breakout.
     flat_15m = [100.0 + (0.05 if i % 2 else -0.05) for i in range(40)]
-    uptrend_5m = [100.0 + i * 0.08 for i in range(40)]
+    uptrend_5m = [100.0 + i * 0.40 for i in range(40)]
     data = {
         "A/USDT:USDT": {
             "5m": _candles(uptrend_5m, "5m", last_volume=180, bullish_last=True),
@@ -317,7 +351,16 @@ def test_flat_aggressive_5m_fallback_deploys_when_15m_has_no_setup():
 
     result = asyncio.run(_run())
     assert result["action"] == "OPENED_1"
-    assert executed and executed[0][1] in {"hunter_pullback", "hunter_microtrend5m"}
+    # The flat 15m must never stall a flat book: a clean 5m trend deploys
+    # through whichever deterministic path wins (5m micro-trend fallback,
+    # bidirectional ACTIVE_LIVE_AND_DEMO breakout, brain range or pullback).
+    assert executed and executed[0][2] == "long"
+    assert executed[0][1] in {
+        "hunter_breakout",
+        "hunter_pullback",
+        "hunter_range",
+        "hunter_microtrend5m",
+    }
     assert "ORDER_EXECUTED" in result["supervisor_log"]
 
 

@@ -45,11 +45,11 @@ services:
     labels:
       - "autoheal=true"
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import os, time, sys; p='/app/data/engine_heartbeat.txt'; sys.exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 120 else 1)\""]
-      interval: 30s
+      test: ["CMD-SHELL", "python -c \"import os, time, sys; p='/app/data/engine_heartbeat.txt'; sys.exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 300 else 1)\""]
+      interval: 45s
       timeout: 10s
-      retries: 3
-      start_period: 45s
+      retries: 4
+      start_period: 300s
     logging:
       driver: "json-file"
       options:

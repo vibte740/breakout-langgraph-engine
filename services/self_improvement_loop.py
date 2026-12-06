@@ -10,7 +10,7 @@ from typing import Any
 
 from config.settings import get_settings
 from graph.self_improvement_graph import SelfImprovementGraphRunner
-from services.strategy_policy import load_policy, resolve_policy_path
+from services.strategy_policy import resolve_policy_path
 
 logger = logging.getLogger(__name__)
 
@@ -280,21 +280,10 @@ class SelfImprovementLoop:
                                     )
                                 except Exception as tg_err:
                                     logger.debug("trade_closed_hint skipped: %s", tg_err)
-                        if policy_updated and tg is not None and hasattr(tg, "send_strategy_switch_hint"):
-                            try:
-                                policy_now = load_policy()
-                                await tg.send_strategy_switch_hint(
-                                    trigger="live_position_closed",
-                                    strategy_mode=str(policy_now.get("strategy_mode") or "ACTIVE"),
-                                    allowed_sides=list(policy_now.get("allowed_sides") or []),
-                                    reason=str(
-                                        (si_result or {}).get("summary")
-                                        or (si_result or {}).get("reason")
-                                        or "policy hot-reloaded after live close"
-                                    ),
-                                )
-                            except Exception as tg_err:
-                                logger.debug("strategy_switch_hint skipped: %s", tg_err)
+                        # The self-improvement graph already emits the mandatory
+                        # unified change alert from apply_policy_and_notify_node
+                        # (including parameter diffs and diagnosis), so the loop
+                        # deliberately does not send a second strategy hint.
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

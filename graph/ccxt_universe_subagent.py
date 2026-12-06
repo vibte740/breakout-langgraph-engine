@@ -16,6 +16,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -29,9 +30,13 @@ logger = logging.getLogger(__name__)
 
 UTC3_TZ = timezone(timedelta(hours=3))
 DEFAULT_EXCHANGES = ("binance", "bybit", "okx")
-DEFAULT_MIN_QUOTE_VOL_USDT = 15_000_000.0
-DEFAULT_MAX_SPREAD_PCT = 0.20
-DEFAULT_TOP_PER_EXCHANGE = 25
+# Broad-market defaults: discover every liquid USDT perpetual, not a top-25
+# sample.  5M quote volume and 0.08% spread are execution-safety filters only.
+DEFAULT_MIN_QUOTE_VOL_USDT = float(os.getenv("CCXT_UNIVERSE_MIN_QUOTE_VOL_USDT", "5000000") or 5_000_000)
+DEFAULT_MAX_SPREAD_PCT = float(os.getenv("CCXT_UNIVERSE_MAX_SPREAD_PCT", "0.08") or 0.08)
+DEFAULT_TOP_PER_EXCHANGE = int(os.getenv("CCXT_UNIVERSE_TOP_PER_EXCHANGE", "0") or 0)  # 0 / negative = no cap
+DEFAULT_DEEP_EVAL_PER_EXCHANGE = int(os.getenv("CCXT_UNIVERSE_DEEP_EVAL_PER_EXCHANGE", "60") or 60)
+DEFAULT_OHLCV_CONCURRENCY = int(os.getenv("CCXT_UNIVERSE_OHLCV_CONCURRENCY", "10") or 10)
 
 _DB_LOCK = threading.RLock()
 
@@ -82,12 +87,13 @@ def init_canonical_universe_db(db_path: str | Path | None = None) -> Path:
                     symbol TEXT NOT NULL,
                     base_asset TEXT NOT NULL,
                     perp_ccxt TEXT NOT NULL,
-                    matched_strategy TEXT NOT NULL
-                        CHECK (matched_strategy IN ('STRATEGY_A', 'STRATEGY_B')),
+                    matched_strategy TEXT NOT NULL,
                     side TEXT NOT NULL CHECK (side IN ('LONG', 'SHORT')),
                     score REAL NOT NULL DEFAULT 0.0,
                     last_price REAL NOT NULL DEFAULT 0.0,
                     atr_pct_15m REAL NOT NULL DEFAULT 0.0,
+                    atr_1m_pct REAL NOT NULL DEFAULT 0.0,
+                    atr_5m_pct REAL NOT NULL DEFAULT 0.0,
                     volume_ratio_15m REAL NOT NULL DEFAULT 1.0,
                     spread_pct REAL NOT NULL DEFAULT 0.0,
                     quote_volume_24h REAL NOT NULL DEFAULT 0.0,
@@ -103,6 +109,61 @@ def init_canonical_universe_db(db_path: str | Path | None = None) -> Path:
                     ON active_strategy_tickers(matched_strategy, side);
                 """
             )
+            # Migration: older deployments hard-restricted matched_strategy to
+            # ('STRATEGY_A', 'STRATEGY_B') via a CHECK constraint, which silently
+            # excluded every other configured strategy (STRATEGY_C / BURST and the
+            # parallel scalp family) from the canonical universe. Rebuild the
+            # table without that filter, preserving all existing rows.
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='active_strategy_tickers'"
+            ).fetchone()
+            if row and "matched_strategy IN (" in str(row[0] or ""):
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS active_strategy_tickers_migrated (
+                        exchange TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        base_asset TEXT NOT NULL,
+                        perp_ccxt TEXT NOT NULL,
+                        matched_strategy TEXT NOT NULL,
+                        side TEXT NOT NULL,
+                        score REAL NOT NULL DEFAULT 0.0,
+                        last_price REAL NOT NULL DEFAULT 0.0,
+                        atr_pct_15m REAL NOT NULL DEFAULT 0.0,
+                        atr_1m_pct REAL NOT NULL DEFAULT 0.0,
+                        atr_5m_pct REAL NOT NULL DEFAULT 0.0,
+                        volume_ratio_15m REAL NOT NULL DEFAULT 1.0,
+                        spread_pct REAL NOT NULL DEFAULT 0.0,
+                        quote_volume_24h REAL NOT NULL DEFAULT 0.0,
+                        metrics_json TEXT NOT NULL DEFAULT '{}',
+                        run_id TEXT NOT NULL,
+                        updated_at_utc3 TEXT NOT NULL,
+                        PRIMARY KEY (exchange, symbol)
+                    );
+                    INSERT OR REPLACE INTO active_strategy_tickers_migrated
+                        SELECT exchange, symbol, base_asset, perp_ccxt, matched_strategy,
+                               side, score, last_price, atr_pct_15m, 0.0, 0.0,
+                               volume_ratio_15m, spread_pct, quote_volume_24h,
+                               metrics_json, run_id, updated_at_utc3
+                        FROM active_strategy_tickers;
+                    DROP TABLE active_strategy_tickers;
+                    ALTER TABLE active_strategy_tickers_migrated RENAME TO active_strategy_tickers;
+                    CREATE INDEX IF NOT EXISTS idx_active_tickers_score
+                        ON active_strategy_tickers(score DESC);
+                    CREATE INDEX IF NOT EXISTS idx_active_tickers_strategy
+                        ON active_strategy_tickers(matched_strategy, side);
+                    """
+                )
+            # Migration: add the 1m/5m ATR columns to pre-existing databases.
+            existing_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(active_strategy_tickers)").fetchall()
+            }
+            for col in ("atr_1m_pct", "atr_5m_pct"):
+                if col not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE active_strategy_tickers ADD COLUMN {col} REAL NOT NULL DEFAULT 0.0"
+                    )
         finally:
             conn.close()
     return path
@@ -149,6 +210,159 @@ def _compute_atr_pct(ohlcv: list[list[float]], period: int = 14) -> float:
     return (atr / last_close) if last_close > 0 else 0.0
 
 
+def _ema_last(values: list[float], period: int) -> float:
+    return _ema(values[-max(period * 3, period + 1):], period) if values else 0.0
+
+
+def _volume_ratio(ohlcv: list[list[float]], lookback: int = 20) -> float:
+    if len(ohlcv) < 3:
+        return 1.0
+    vols = [float(row[5] or 0.0) for row in ohlcv]
+    prior = vols[-lookback - 1:-1] or vols[:-1]
+    if not prior:
+        return 1.0
+    avg = sum(prior) / len(prior)
+    return (vols[-1] / avg) if avg > 0 else 1.0
+
+
+def compute_ticker_fallback_metrics(item: dict[str, Any]) -> dict[str, float]:
+    """Non-zero ATR/score proxy from 24h ticker high/low when REST OHLCV is pending.
+
+    This is only a warmup value for universe breadth; the parallel node replaces
+    it with real 1m/5m ATR as soon as candle history is available.
+    """
+    last = float(item.get("last_price") or 0.0)
+    high = float(item.get("high_24h") or 0.0)
+    low = float(item.get("low_24h") or 0.0)
+    pct = abs(float(item.get("percentage_24h") or 0.0))
+    if last <= 0:
+        return {}
+    day_range_pct = ((high - low) / last * 100.0) if high > low > 0 else pct
+    if day_range_pct <= 0:
+        day_range_pct = 0.10
+    atr1 = max(0.005, day_range_pct / math.sqrt(1440.0))
+    atr5 = atr1 * math.sqrt(5.0)
+    atr15 = atr1 * math.sqrt(15.0)
+    qvol = max(float(item.get("quote_volume_24h") or 0.0), 1.0)
+    spread = max(float(item.get("spread_pct") or 0.0), 0.0)
+    liquidity = _clamp(math.log10(qvol) / 10.0, 0.0, 1.0)
+    spread_quality = _clamp(1.0 - spread / 0.20, 0.0, 1.0)
+    volatility = _clamp(atr1 / 0.60, 0.0, 1.0)
+    score = 1.0 + 2.5 * liquidity + 1.5 * spread_quality + 2.0 * volatility
+    return {
+        "atr_1m_pct": round(atr1, 6),
+        "atr_5m_pct": round(atr5, 6),
+        "atr_15m_pct": round(atr15, 6),
+        "volume_ratio": 1.0,
+        "scalp_score": round(_clamp(score, 0.01, 10.0), 4),
+    }
+
+
+def _scanner_candidate_row(item: dict[str, Any], metrics: dict[str, float]) -> dict[str, Any] | None:
+    """Build a canonical scanner row for an eligible pair not matching A/B."""
+    symbol = str(item.get("symbol") or "").upper()
+    base = symbol[:-4] if symbol.endswith("USDT") and len(symbol) > 4 else symbol
+    if not base or not metrics:
+        return None
+    pct = float(item.get("percentage_24h") or 0.0)
+    side = "LONG" if pct >= 0 else "SHORT"
+    return {
+        "exchange": str(item.get("exchange") or "").lower(),
+        "symbol": symbol,
+        "base_asset": base,
+        "perp_ccxt": str(item.get("perp_ccxt") or f"{base}/USDT:USDT"),
+        "matched_strategy": "SCANNER",
+        "side": side,
+        "score": float(metrics.get("scalp_score") or 0.0),
+        "last_price": float(item.get("last_price") or 0.0),
+        "atr_pct_15m": float(metrics.get("atr_15m_pct") or 0.0) / 100.0,
+        "atr_1m_pct": float(metrics.get("atr_1m_pct") or 0.0),
+        "atr_5m_pct": float(metrics.get("atr_5m_pct") or 0.0),
+        "volume_ratio_15m": float(metrics.get("volume_ratio") or 1.0),
+        "spread_pct": float(item.get("spread_pct") or 0.0),
+        "quote_volume_24h": float(item.get("quote_volume_24h") or 0.0),
+        "metrics": {"source": "broad_scanner", "pct_24h": pct},
+    }
+
+
+def _safe_pct(value: Any) -> float:
+    try:
+        v = float(value or 0.0)
+        return v if math.isfinite(v) and v >= 0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def compute_scalp_metrics(item: dict[str, Any]) -> dict[str, float] | None:
+    """Derive real 1m/5m ATR percentages and a 0-10 scalp score.
+
+    The tracked-universe table used to hardcode ``atr_1m_pct=0`` because the
+    scanner only fetched 15m/1h candles.  This function requires genuine
+    ``ohlcv_1m``/``ohlcv_5m`` rows, warms a missing timeframe from the next
+    longer timeframe when necessary, and returns ``None`` when no usable
+    candle history exists so callers never persist a silent 0.00 score.
+    """
+    o1 = list(item.get("ohlcv_1m") or [])
+    o5 = list(item.get("ohlcv_5m") or [])
+    o15 = list(item.get("ohlcv_15m") or [])
+    last_price = float(item.get("last_price") or 0.0)
+    if last_price <= 0:
+        for rows in (o1, o5, o15):
+            if rows:
+                last_price = float(rows[-1][4] or 0.0)
+                if last_price > 0:
+                    break
+    if last_price <= 0:
+        return None
+
+    atr1 = _compute_atr_pct(o1, 14) * 100.0
+    atr5 = _compute_atr_pct(o5, 14) * 100.0
+    atr15 = _compute_atr_pct(o15, 14) * 100.0
+
+    # Timeframe scaling fallback (volatility scales with sqrt(time)).  A 5m
+    # ATR can warm a missing 1m buffer and a 15m ATR can warm both, so a coin
+    # is never scored at exactly 0.00 just because one REST fetch was slow.
+    if atr1 <= 0.0 and atr5 > 0.0:
+        atr1 = atr5 / math.sqrt(5.0)
+    if atr1 <= 0.0 and atr15 > 0.0:
+        atr1 = atr15 / math.sqrt(15.0)
+    if atr5 <= 0.0 and atr1 > 0.0:
+        atr5 = atr1 * math.sqrt(5.0)
+    if atr5 <= 0.0 and atr15 > 0.0:
+        atr5 = atr15 / math.sqrt(3.0)
+    if atr1 <= 0.0 or atr5 <= 0.0:
+        return None
+
+    qvol = _safe_pct(item.get("quote_volume_24h"))
+    spread = _safe_pct(item.get("spread_pct"))
+    volume_ratio = _volume_ratio(o1 or o5)
+
+    closes = [float(r[4]) for r in (o1 or o5) if len(r) >= 6]
+    trend = 0.0
+    if len(closes) >= 21:
+        ema9 = _ema_last(closes, 9)
+        ema21 = _ema_last(closes, 21)
+        trend = _clamp(abs(ema9 - ema21) / last_price / 0.004, 0.0, 1.0)
+
+    liquidity = _clamp(math.log10(max(qvol, 1.0)) / 10.0, 0.0, 1.0)
+    spread_quality = _clamp(1.0 - spread / 0.20, 0.0, 1.0)
+    volatility = _clamp(atr1 / 0.60, 0.0, 1.0)
+    volume = _clamp((volume_ratio - 0.5) / 2.0, 0.0, 1.0)
+    score = 1.0 + 2.5 * liquidity + 1.5 * spread_quality + 2.0 * volatility + 1.5 * trend + 1.5 * volume
+    return {
+        "atr_1m_pct": round(atr1, 6),
+        "atr_5m_pct": round(atr5, 6),
+        "atr_15m_pct": round(atr15, 6),
+        "volume_ratio": round(volume_ratio, 4),
+        "scalp_score": round(_clamp(score, 0.01, 10.0), 4),
+    }
+
+
+
 def evaluate_ticker_against_strategy_ab(item: dict[str, Any]) -> dict[str, Any] | None:
     """Evaluate one normalized CCXT market snapshot strictly against Strategy A & Strategy B."""
     from config.blacklist import is_hard_blacklisted
@@ -177,6 +391,7 @@ def evaluate_ticker_against_strategy_ab(item: dict[str, Any]) -> dict[str, Any] 
     ema9 = _ema(closes_15m[-25:], 9)
     ema21 = _ema(closes_15m[-30:], 21)
     atr_pct_15m = _compute_atr_pct(ohlcv_15m, 14)
+    scalp = compute_scalp_metrics(item) or {}
     avg_vol = sum(vols_15m[-20:-1]) / max(1, len(vols_15m[-20:-1]))
     vol_ratio = (vols_15m[-1] / avg_vol) if avg_vol > 0 else 1.0
 
@@ -224,6 +439,8 @@ def evaluate_ticker_against_strategy_ab(item: dict[str, Any]) -> dict[str, Any] 
             "score": score,
             "last_price": last_price,
             "atr_pct_15m": round(atr_pct_15m, 6),
+            "atr_1m_pct": float(scalp.get("atr_1m_pct") or round(atr_pct_15m * 100.0 / math.sqrt(15.0), 6)),
+            "atr_5m_pct": float(scalp.get("atr_5m_pct") or round(atr_pct_15m * 100.0 / math.sqrt(3.0), 6)),
             "volume_ratio_15m": round(vol_ratio, 4),
             "spread_pct": round(float(item.get("spread_pct") or 0.0), 5),
             "quote_volume_24h": round(float(item.get("quote_volume_24h") or 0.0), 2),
@@ -251,6 +468,8 @@ def evaluate_ticker_against_strategy_ab(item: dict[str, Any]) -> dict[str, Any] 
             "score": score,
             "last_price": last_price,
             "atr_pct_15m": round(atr_pct_15m, 6),
+            "atr_1m_pct": float(scalp.get("atr_1m_pct") or round(atr_pct_15m * 100.0 / math.sqrt(15.0), 6)),
+            "atr_5m_pct": float(scalp.get("atr_5m_pct") or round(atr_pct_15m * 100.0 / math.sqrt(3.0), 6)),
             "volume_ratio_15m": round(vol_ratio, 4),
             "spread_pct": round(float(item.get("spread_pct") or 0.0), 5),
             "quote_volume_24h": round(float(item.get("quote_volume_24h") or 0.0), 2),
@@ -271,8 +490,16 @@ async def _default_fetch_ccxt_exchange_markets(
     min_quote_vol_usdt: float = DEFAULT_MIN_QUOTE_VOL_USDT,
     max_spread_pct: float = DEFAULT_MAX_SPREAD_PCT,
     top_n: int = DEFAULT_TOP_PER_EXCHANGE,
+    deep_n: int = DEFAULT_DEEP_EVAL_PER_EXCHANGE,
 ) -> list[dict[str, Any]]:
-    """Fetch top liquid perpetual tickers + 15m/1h OHLCV directly via public ccxt."""
+    """Discover every eligible USDT perpetual and warm real 1m/5m candles.
+
+    Universe discovery uses one batched ``fetch_tickers()`` per exchange.  All
+    eligible linear swaps are returned (``top_n<=0`` means no cap), with real
+    1m/5m OHLCV for every pair.  The heavier 15m/1h Strategy A/B evaluation is
+    limited to the most liquid ``deep_n`` pairs per exchange so the broad scan
+    remains rate-limit safe.
+    """
     import ccxt.async_support as ccxt_async
     from config.blacklist import is_hard_blacklisted
 
@@ -286,16 +513,15 @@ async def _default_fetch_ccxt_exchange_markets(
         opts["options"] = {"defaultType": "swap"}
 
     ex = ex_cls(opts)
-    results: list[dict[str, Any]] = []
     try:
         markets = await ex.load_markets()
         tickers = await ex.fetch_tickers()
-        candidates: list[tuple[float, str, str, float, float]] = []
+        candidates: list[dict[str, Any]] = []
         for sym, tk in (tickers or {}).items():
             mkt = markets.get(sym) or {}
             if not mkt.get("active", True):
                 continue
-            if not (mkt.get("swap") or mkt.get("future")):
+            if not (mkt.get("swap") or mkt.get("linear") or mkt.get("future")):
                 continue
             if str(mkt.get("quote") or "").upper() != "USDT":
                 continue
@@ -303,46 +529,92 @@ async def _default_fetch_ccxt_exchange_markets(
             blocked, _ = is_hard_blacklisted(base)
             if blocked or not base:
                 continue
-            qvol = float(tk.get("quoteVolume") or 0.0)
             last_px = float(tk.get("last") or tk.get("close") or 0.0)
+            if last_px <= 0:
+                continue
+            qvol = float(tk.get("quoteVolume") or 0.0)
+            if qvol <= 0:
+                # OKX/linear swaps often omit quoteVolume; derive it from the
+                # raw 24h base-currency volume and the contract size.
+                info = tk.get("info") or {}
+                base_vol = float(info.get("volCcy24h") or tk.get("baseVolume") or 0.0)
+                if base_vol > 0:
+                    qvol = base_vol * last_px
+                else:
+                    contracts = float(tk.get("baseVolume") or 0.0)
+                    contract_size = float(mkt.get("contractSize") or 1.0)
+                    qvol = contracts * contract_size * last_px
             bid = float(tk.get("bid") or 0.0)
             ask = float(tk.get("ask") or 0.0)
-            spread_pct = ((ask - bid) / last_px * 100.0) if (bid > 0 and ask > 0 and last_px > 0) else 0.0
-            if qvol < min_quote_vol_usdt or last_px <= 0:
+            mid = (bid + ask) / 2.0 if bid > 0 and ask > 0 else last_px
+            spread_pct = ((ask - bid) / mid * 100.0) if (bid > 0 and ask > 0 and mid > 0) else 0.0
+            if qvol < min_quote_vol_usdt:
                 continue
             if max_spread_pct > 0 and spread_pct > max_spread_pct:
                 continue
-            candidates.append((qvol, sym, f"{base}USDT", last_px, spread_pct))
+            candidates.append(
+                {
+                    "qvol": qvol,
+                    "ccxt_sym": sym,
+                    "ticker_sym": f"{base}USDT",
+                    "last_price": last_px,
+                    "spread_pct": spread_pct,
+                    "percentage": float(tk.get("percentage") or 0.0),
+                    "high_24h": float(tk.get("high") or 0.0),
+                    "low_24h": float(tk.get("low") or 0.0),
+                    "base_volume": float(tk.get("baseVolume") or 0.0),
+                    "contract_size": float(mkt.get("contractSize") or 1.0),
+                }
+            )
 
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        sem = asyncio.Semaphore(6)
+        candidates.sort(key=lambda x: x["qvol"], reverse=True)
+        if top_n and top_n > 0:
+            candidates = candidates[: int(top_n)]
+        deep_symbols = {c["ccxt_sym"] for c in candidates[: max(0, int(deep_n))]} if deep_n and deep_n > 0 else {c["ccxt_sym"] for c in candidates}
+        sem = asyncio.Semaphore(DEFAULT_OHLCV_CONCURRENCY)
 
-        async def _fetch_one(qvol: float, ccxt_sym: str, ticker_sym: str, last_px: float, spread_pct: float):
+        async def _fetch_one(c: dict[str, Any]) -> dict[str, Any] | None:
             async with sem:
-                try:
-                    ohlcv_15m = await ex.fetch_ohlcv(ccxt_sym, timeframe="15m", limit=35)
-                    ohlcv_1h = await ex.fetch_ohlcv(ccxt_sym, timeframe="1h", limit=30)
-                    return {
-                        "exchange": exchange_id,
-                        "symbol": ticker_sym,
-                        "perp_ccxt": ccxt_sym,
-                        "last_price": last_px,
-                        "spread_pct": spread_pct,
-                        "quote_volume_24h": qvol,
-                        "ohlcv_15m": ohlcv_15m or [],
-                        "ohlcv_1h": ohlcv_1h or [],
-                    }
-                except Exception:
-                    return None
+                async def _tf(timeframe: str, limit: int) -> list[list[float]]:
+                    try:
+                        return await ex.fetch_ohlcv(c["ccxt_sym"], timeframe=timeframe, limit=limit) or []
+                    except Exception:
+                        return []
 
-        fetched = await asyncio.gather(*[_fetch_one(*c) for c in candidates[:top_n]])
-        results = [item for item in fetched if item is not None]
+                ohlcv_1m, ohlcv_5m = await asyncio.gather(
+                    _tf("1m", 60), _tf("5m", 60)
+                )
+                ohlcv_15m: list[list[float]] = []
+                ohlcv_1h: list[list[float]] = []
+                if c["ccxt_sym"] in deep_symbols:
+                    ohlcv_15m, ohlcv_1h = await asyncio.gather(
+                        _tf("15m", 35), _tf("1h", 30)
+                    )
+                return {
+                    "exchange": exchange_id,
+                    "symbol": c["ticker_sym"],
+                    "perp_ccxt": c["ccxt_sym"],
+                    "last_price": c["last_price"],
+                    "spread_pct": c["spread_pct"],
+                    "quote_volume_24h": c["qvol"],
+                    "percentage_24h": c["percentage"],
+                    "high_24h": c["high_24h"],
+                    "low_24h": c["low_24h"],
+                    "base_volume": c["base_volume"],
+                    "contract_size": c["contract_size"],
+                    "ohlcv_1m": ohlcv_1m,
+                    "ohlcv_5m": ohlcv_5m,
+                    "ohlcv_15m": ohlcv_15m,
+                    "ohlcv_1h": ohlcv_1h,
+                }
+
+        fetched = await asyncio.gather(*[_fetch_one(c) for c in candidates])
+        return [item for item in fetched if item is not None]
     finally:
         try:
             await ex.close()
         except Exception:
             pass
-    return results
 
 
 def build_ccxt_universe_graph(
@@ -396,11 +668,41 @@ def build_ccxt_universe_graph(
         started = str(state.get("started_at_utc3") or _now_utc3_iso())
         completed = _now_utc3_iso()
         evaluated = list(state.get("evaluated_tickers") or [])
-        raw_count = len(state.get("raw_markets") or [])
+        raw_markets = list(state.get("raw_markets") or [])
+        raw_count = len(raw_markets)
         a_cnt = int(state.get("strategy_a_count") or 0)
         b_cnt = int(state.get("strategy_b_count") or 0)
         errors = list(state.get("errors") or [])
         status = "OK" if not errors else ("PARTIAL" if evaluated else "ERROR")
+
+        # Persist the full eligible universe, not only Strategy A/B qualifiers.
+        # Non-qualifying liquid perps still need to be tracked by the broad
+        # parallel scalp scanner and the OpportunityHunter.
+        from config.blacklist import is_hard_blacklisted
+
+        eval_by_key: dict[tuple[str, str], dict[str, Any]] = {
+            (str(ev.get("exchange") or "").lower(), str(ev.get("symbol") or "").upper()): dict(ev)
+            for ev in evaluated
+        }
+        canonical_rows: list[dict[str, Any]] = []
+        for item in raw_markets:
+            exch = str(item.get("exchange") or "").strip().lower()
+            sym = str(item.get("symbol") or "").strip().upper()
+            if not exch or not sym:
+                continue
+            base_guess = sym[:-4] if sym.endswith("USDT") and len(sym) > 4 else sym
+            blocked, _ = is_hard_blacklisted(base_guess)
+            if blocked:
+                continue
+            ev = eval_by_key.get((exch, sym))
+            if ev is None:
+                metrics = compute_scalp_metrics(item) or compute_ticker_fallback_metrics(item)
+                if not metrics:
+                    continue
+                ev = _scanner_candidate_row(item, metrics)
+            if ev is None:
+                continue
+            canonical_rows.append(ev)
 
         with _DB_LOCK:
             conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
@@ -429,17 +731,18 @@ def build_ccxt_universe_graph(
                         "; ".join(errors)[:500] if errors else None,
                     ),
                 )
-                # Replace active qualifying tickers atomically if we ingested fresh data
-                if evaluated or raw_count > 0:
+                # Replace the full active universe atomically if we ingested fresh data
+                if canonical_rows or raw_count > 0:
                     conn.execute("DELETE FROM active_strategy_tickers;")
-                    for row in evaluated:
+                    for row in canonical_rows:
                         conn.execute(
                             """
                             INSERT OR REPLACE INTO active_strategy_tickers (
                                 exchange, symbol, base_asset, perp_ccxt, matched_strategy,
-                                side, score, last_price, atr_pct_15m, volume_ratio_15m,
-                                spread_pct, quote_volume_24h, metrics_json, run_id, updated_at_utc3
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                side, score, last_price, atr_pct_15m, atr_1m_pct, atr_5m_pct,
+                                volume_ratio_15m, spread_pct, quote_volume_24h,
+                                metrics_json, run_id, updated_at_utc3
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 row["exchange"],
@@ -451,6 +754,8 @@ def build_ccxt_universe_graph(
                                 float(row["score"]),
                                 float(row["last_price"]),
                                 float(row["atr_pct_15m"]),
+                                float(row.get("atr_1m_pct") or 0.0),
+                                float(row.get("atr_5m_pct") or 0.0),
                                 float(row["volume_ratio_15m"]),
                                 float(row["spread_pct"]),
                                 float(row["quote_volume_24h"]),
@@ -469,16 +774,132 @@ def build_ccxt_universe_graph(
             finally:
                 conn.close()
 
+        # Mirror the exact ingested universe into the dedicated scalping DB so
+        # the micro-scalp feed subscribes to the scanner universe (primary
+        # watchlist source; evaluated metrics enrich the rows where available).
+        try:
+            from services.scalping_db import (
+                ACTIVE_SCALPING_STRATEGY_ID,
+                replace_universe_tickers,
+            )
+
+            # Tag unscored mirror rows with the strategy the cascade engine is
+            # ACTUALLY running right now (strategy_brain_control.active_strategy_id,
+            # e.g. scalp_momentum_burst / STRATEGY_C-BURST lane) instead of a
+            # hardcoded legacy default, so the panel scanner shows candidates
+            # across every active strategy, not just one slot.
+            try:
+                from services.strategy_brain_db import get_strategy_brain_db
+
+                active_default = str(
+                    get_strategy_brain_db().get_brain_snapshot().get("active_strategy_id")
+                    or ACTIVE_SCALPING_STRATEGY_ID
+                )
+            except Exception:
+                active_default = str(ACTIVE_SCALPING_STRATEGY_ID)
+
+            eval_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            for ev in evaluated:
+                eval_by_key[(str(ev.get("exchange") or "").lower(),
+                             str(ev.get("symbol") or "").upper())] = dict(ev)
+
+            # Last-known-good metrics: if a REST candle fetch is still warming
+            # up, keep the previous real ATR/score instead of zeroing the row.
+            previous_metrics: dict[tuple[str, str], dict[str, float]] = {}
+            try:
+                from services.scalping_db import SCALPING_DB_PATH
+
+                if SCALPING_DB_PATH.is_file():
+                    pconn = sqlite3.connect(f"file:{SCALPING_DB_PATH}?mode=ro", uri=True, timeout=3.0)
+                    try:
+                        for row in pconn.execute(
+                            "SELECT exchange, symbol, atr_1m_pct, atr_5m_pct, atr_15m_pct, scalp_score "
+                            "FROM scalp_universe_tickers"
+                        ):
+                            if float(row[2] or 0.0) > 0 and float(row[3] or 0.0) > 0:
+                                previous_metrics[(str(row[0]).lower(), str(row[1]).upper())] = {
+                                    "atr_1m_pct": float(row[2]),
+                                    "atr_5m_pct": float(row[3]),
+                                    "atr_15m_pct": float(row[4] or 0.0),
+                                    "scalp_score": float(row[5] or 0.0),
+                                }
+                    finally:
+                        pconn.close()
+            except Exception:
+                previous_metrics = {}
+
+            scalp_rows: list[dict[str, Any]] = []
+            for item in state.get("raw_markets") or []:
+                exch = str(item.get("exchange") or "").strip().lower()
+                sym = str(item.get("symbol") or "").strip().upper()
+                if not exch or not sym:
+                    continue
+                base = sym[:-4] if sym.endswith("USDT") and len(sym) > 4 else sym
+                ev = eval_by_key.get((exch, sym)) or {}
+                metrics = compute_scalp_metrics(item)
+                if metrics is None:
+                    metrics = previous_metrics.get((exch, sym))
+                if metrics is None:
+                    metrics = compute_ticker_fallback_metrics(item)
+                if not metrics:
+                    # Never persist a tracked coin with a silent zero ATR/score.
+                    logger.warning(
+                        "SCALP_CANDLE_WARMUP_MISSING | %s:%s has no usable candle/ticker metrics",
+                        exch, sym,
+                    )
+                    continue
+                prev_score = float(metrics.get("scalp_score") or 0.0)
+                ev_score = float(ev.get("score") or 0.0)
+                scalp_rows.append(
+                    {
+                        "id": f"{exch}:{sym}",
+                        "exchange": exch,
+                        "symbol": sym,
+                        "base_asset": base,
+                        "volume_24h_usd": float(item.get("quote_volume_24h") or 0.0),
+                        "spread_pct": float(item.get("spread_pct") or 0.0),
+                        "atr_1m_pct": float(metrics.get("atr_1m_pct") or 0.0),
+                        "atr_5m_pct": float(metrics.get("atr_5m_pct") or 0.0),
+                        "atr_15m_pct": float(metrics.get("atr_15m_pct") or 0.0),
+                        "scalp_score": max(prev_score, ev_score),
+                        "bias": str(ev.get("side") or "neutral").lower(),
+                        "active_strategy_id": str(
+                            ev.get("matched_strategy") or active_default
+                        ),
+                        "last_price": float(
+                            item.get("last_price") or ev.get("last_price") or 0.0
+                        ),
+                        "updated_at_utc3": completed,
+                    }
+                )
+            if scalp_rows:
+                # A symbol can appear under more than one contract alias on the
+                # same venue; the mirror table is keyed by exchange:symbol.
+                dedup_rows: dict[str, dict[str, Any]] = {}
+                for row in scalp_rows:
+                    key = str(row.get("id") or "")
+                    prev = dedup_rows.get(key)
+                    if prev is None or float(row.get("scalp_score") or 0.0) >= float(prev.get("scalp_score") or 0.0):
+                        dedup_rows[key] = row
+                replace_universe_tickers(list(dedup_rows.values()))
+                logger.info(
+                    "SCALP_UNIVERSE_PERSISTED | rows=%d | run_id=%s",
+                    len(dedup_rows), run_id,
+                )
+        except Exception as exc:
+            logger.warning("SCALP_UNIVERSE_PERSIST_ERR | run_id=%s | %s", run_id, exc)
+
         logger.info(
-            "CCXT_UNIVERSE_SCAN_COMPLETE | run_id=%s | ingested=%d | qualified=%d | strat_a=%d | strat_b=%d | db=%s",
+            "CCXT_UNIVERSE_SCAN_COMPLETE | run_id=%s | ingested=%d | persisted=%d | qualified=%d | strat_a=%d | strat_b=%d | db=%s",
             run_id,
             raw_count,
+            len(canonical_rows),
             len(evaluated),
             a_cnt,
             b_cnt,
             db_path,
         )
-        return {"completed_at_utc3": completed, "persisted_count": len(evaluated)}
+        return {"completed_at_utc3": completed, "persisted_count": len(canonical_rows)}
 
     graph = StateGraph(CCXTUniverseState)
     graph.add_node("ingest_ccxt_markets", ingest_ccxt_markets_node)
@@ -514,7 +935,7 @@ def read_canonical_universe_tickers(
     db_path: str | Path | None = None,
     exchange: str | None = None,
     strategy: str | None = None,
-    limit: int = 200,
+    limit: int = 2000,
 ) -> list[dict[str, Any]]:
     """Read active qualifying Strategy A/B tickers exclusively from ``canonical_strategy_universe.sqlite``."""
     path = resolve_canonical_universe_db_path(db_path)

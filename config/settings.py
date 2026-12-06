@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 import os
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from services.llm_service import (
@@ -135,6 +135,88 @@ class Settings(BaseSettings):
     binance_balance_pct: float = Field(default=0.28, description="Fraction of Binance account balance used as initial margin per trade (28%)")
     binance_leverage: int = Field(default=5, description="Isolated leverage for Binance perpetual scalps (hard capped at 5x)")
 
+    # --- 1s/5s micro-scalp (strategy_a/b/c) ---
+    micro_scalp_enabled: bool = Field(default=True, description="Run the 1s/5s micro-scalp loop")
+    micro_scalp_live: bool = Field(default=True, description="Dispatch real orders (False = paper/DEMO simulation only)")
+    micro_scalp_exchange: str = Field(default="bybit", description="ccxt.pro exchange id for the micro feed")
+    micro_scalp_timeframe: str = Field(default="5m", description="Micro-scalp primary timeframe (e.g. '5m', '1m')")
+    micro_scalp_symbols: str = Field(
+        default="AUTO",
+        description="Comma-separated watchlist or AUTO to load the full tracked universe from the scalping DB",
+    )
+    micro_scalp_max_symbols: int = Field(
+        default=60,
+        description="Max symbols the legacy micro feed subscribes to when micro_scalp_symbols=AUTO",
+    )
+    micro_scalp_max_concurrent: int = Field(default=2, description="Max simultaneous micro positions")
+    micro_scalp_block_htf_entries: bool = Field(default=False, description="Block legacy HTF entries (non micro_scalp origin)")
+    micro_router_enabled: bool = Field(default=True, description="Deterministic strategy_a/b/c router (disables LLM strategy creation)")
+    micro_router_interval_seconds: float = Field(default=15.0, description="Router evaluation cadence")
+    micro_cascade_enabled: bool = Field(
+        default=False,
+        description="DORMANT (parallel-isolated architecture): enable the legacy zero-setup A->B->C cascade rotation",
+    )
+    micro_cascade_empty_cycles: int = Field(
+        default=20,
+        description="Empty router cycles required before a no-setup cascade switch (hard floor: 20)",
+    )
+    micro_cascade_min_dwell_seconds: float = Field(
+        default=600.0,
+        description="Minimum seconds an active strategy must stay before a no-setup cascade switch (hard floor: 600)",
+    )
+
+    # --- Isolated Parallel Scalping Graph (producer -> Redis -> broker) ---
+    parallel_scalp_enabled: bool = Field(
+        default=True,
+        description="Run every ACTIVE scalp_* strategy as its own isolated parallel LangGraph node (zero switching)",
+    )
+    parallel_scalp_tick_seconds: float = Field(
+        default=30.0,
+        description="Parallel scalp graph tick cadence (each node scans its own slice per tick)",
+    )
+    redis_url: str = Field(
+        default="redis://trade_redis:6379/0",
+        description="Redis Streams queue shared with tv-webhook-receiver (producer-side XADD only)",
+    )
+
+    # --- Deterministic micro-edge filter (1s/5s execution, 1m/5m structure) ---
+    micro_min_edge_ratio: float = Field(default=1.15, description="Minimum net edge ratio over fees+spread for a micro entry")
+    micro_min_imbalance: float = Field(default=0.10, description="Minimum order-book imbalance for a directional micro entry")
+    micro_min_rr: float = Field(default=1.0, description="Minimum risk:reward for MICRO_SL/MICRO_TP levels")
+    micro_min_ticks: float = Field(default=3.0, description="Minimum SL/TP distance in exchange ticks")
+    micro_sl_atr_mult: float = Field(default=1.0, description="MICRO_SL distance as ATR multiple (tight micro stop)")
+    micro_tp_atr_mult: float = Field(default=1.6, description="MICRO_TP distance as ATR multiple")
+
+    # --- Micro-scalp adapter (fast 1s/5s execution window) ---
+    micro_scalp_max_age_seconds: float = Field(default=90.0, description="Micro-scalp entry/impulse window (seconds)")
+    micro_scalp_chase_atr_mult: float = Field(default=0.25, description="Maximum entry chase in ATR multiples for micro-scalps")
+
+    # --- Micro-swing adapter (5m primary, 15m structure, 1h regime) ---
+    micro_swing_timeframe: str = Field(default="5m", description="Micro-swing primary/confirmation timeframe")
+    micro_swing_max_age_seconds: float = Field(default=300.0, description="Micro-swing entry/impulse window (one 5m candle, seconds)")
+    micro_swing_chase_atr_mult: float = Field(default=0.25, description="Maximum entry chase in ATR multiples for micro-swings")
+    micro_swing_max_concurrent: int = Field(default=2, description="Max simultaneous micro-swing positions")
+
+    # --- LivePositionGuardian: 1-hour max-hold post-hour micro-profit / break-even exit ---
+    guardian_allow_live_market_close: bool = Field(default=True, description="Allow the guardian to execute automated reduce-only market closes")
+    guardian_stagnation_exit_seconds: float = Field(
+        default=1500.0,
+        description="Anti-consolidation stagnation timer: close any position held this long with positive ROI (25m)",
+    )
+    guardian_max_hold_seconds: float = Field(
+        default=60.0,
+        validation_alias=AliasChoices(
+            "MAX_POSITION_HOLD_SECONDS", "GUARDIAN_MAX_HOLD_SECONDS"
+        ),
+        description="Non-negotiable 60s hard position timeout (values above 60 are clamped)",
+    )
+    guardian_instant_exit_min_roi_pct: float = Field(
+        default=0.01,
+        description="Instant hold-cap exit trigger: close the moment ROI >= this percentage (+0.01%)",
+    )
+    post_1h_max_hold_minutes: float = Field(default=60.0, description="Normal hold cap in minutes before POST_1H_FAST_EXIT_TIMER activates")
+    post_1h_exit_net_usdt: float = Field(default=0.01, description="Net USDT micro-profit / break-even threshold that triggers an instant post-hour close")
+
     # Risk Parameters (1m trigger / 5m-15m structure)
     risk_per_trade_pct: float = Field(default=1.0, description="Risk per trade as % of equity")
     atr_period: int = Field(default=14, description="ATR calculation period")
@@ -166,8 +248,8 @@ class Settings(BaseSettings):
     trailing_atr_mult_5m: float = Field(default=0.75, description="5m ATR trailing distance when momentum weakens post-TP1")
     exchange_order_sync_enabled: bool = Field(default=True, description="Sync reduceOnly SL/TP orders on active demo exchange")
     breakout_lookback: int = Field(default=10, description="Donchian channel lookback period (fast 1m trigger)")
-    volume_spike_multiplier: float = Field(default=1.6, description="Volume spike threshold multiplier (closed-candle volume)")
-    min_breakout_volume_multiplier: float = Field(default=1.35, description="Minimum closed-1m breakout volume (x 20-bar avg)")
+    volume_spike_multiplier: float = Field(default=1.0, description="Volume spike threshold multiplier (closed-candle volume); 1.0 lets normal-volume setups through")
+    min_breakout_volume_multiplier: float = Field(default=1.0, description="Minimum closed-1m breakout volume (x 20-bar avg); 1.0 = no extra starvation")
     min_candle_body_ratio: float = Field(default=0.35, description="Min directional candle body / range ratio")
     require_candle_body: bool = Field(default=False, description="Require clean directional candle body (off to restore trade flow)")
     max_breakout_wick_ratio: float = Field(default=0.35, description="Max rejection wick as fraction of closed 5m candle range")
@@ -223,7 +305,7 @@ class Settings(BaseSettings):
     enable_short_continuation: bool = Field(default=True, description="Enable bearish trend-continuation/pullback SHORT entries")
     short_impulse_window_seconds: float = Field(default=90.0, description="Max seconds after the closed 5m candle for a SHORT entry")
     short_max_entry_chase_atr_mult: float = Field(default=0.60, description="Max ATR(5m) chase above the SHORT trigger candle close")
-    short_continuation_min_volume_ratio: float = Field(default=0.75, description="Minimum volume ratio for trend-continuation SHORTs")
+    short_continuation_min_volume_ratio: float = Field(default=1.0, description="Minimum volume ratio for trend-continuation SHORTs")
     short_continuation_min_rsi: float = Field(default=20.0, description="Reject SHORT continuation only at extreme RSI capitulation below this level")
 
     # Step-down profit floor monitor
@@ -245,11 +327,11 @@ class Settings(BaseSettings):
 
     # Full-market live discovery (every universe_refresh_seconds)
     enable_live_market_discovery: bool = Field(default=True, description="Merge live exchange perpetual tickers beyond local DBs")
-    min_live_quote_volume_usd: float = Field(default=50_000_000.0, description="Min 24h quote volume for live-only discovery ($50M)")
-    max_spread_pct: float = Field(default=0.0004, description="Max bid-ask spread for entries/discovery (0.04%)")
+    min_live_quote_volume_usd: float = Field(default=5_000_000.0, description="Min 24h quote volume for broad perpetual discovery ($5M)")
+    max_spread_pct: float = Field(default=0.0008, description="Max bid-ask spread for entries/discovery (0.08%)")
     min_orderbook_depth_usd: float = Field(default=100_000.0, description="Min top-5 orderbook notional for live-only discovery")
     live_discovery_max_depth_checks: int = Field(default=20, description="Max orderbook depth checks per discovery refresh")
-    live_discovery_max_candidates: int = Field(default=120, description="Cap on live-discovered candidates per refresh")
+    live_discovery_max_candidates: int = Field(default=0, description="Cap on live-discovered candidates per refresh (0 = all eligible)")
 
     # 5x isolated leverage guard + uniform margin envelope
     target_leverage: int = Field(default=5, description="Target isolated leverage for perpetual scalps (hard capped at 5x)")
@@ -307,7 +389,8 @@ class Settings(BaseSettings):
     margin_mode: str = Field(default="isolated", description="Perpetual margin mode (isolated/cross)")
     top_trending_limit: int = Field(default=20, description="Number of trending coins to monitor")
     min_24h_volume_usd: float = Field(default=50_000_000, description="Minimum 24h quote volume in USD ($50M)")
-    min_market_cap_usd: float = Field(default=500_000_000.0, description="Minimum coin market cap in USD ($500M)")
+    min_market_cap_usd: float = Field(default=500_000_000.0, description="Market cap used for ranking; enforcement is controlled by universe_require_market_cap")
+    universe_require_market_cap: bool = Field(default=False, description="Hard-reject coins below min_market_cap_usd (default: liquidity/spread only)")
     max_concurrent_positions: int = Field(default=10, description="Max concurrent open positions across all broker/mode slots")
 
     # Session / funding guard: block late-NY chop and funding-window entries.
@@ -324,7 +407,49 @@ class Settings(BaseSettings):
     confirmation_timeframe: str = Field(default="15m", description="Setup timeframe closed-candle trigger")
     regime_timeframe: str = Field(default="1h", description="Higher-timeframe EMA/VWAP regime confirmation")
     min_adx_15m: float = Field(default=18.0, description="Minimum ADX(14) on 15m for regime momentum entries")
-    min_regime_volume_ratio: float = Field(default=1.2, description="Minimum 15m volume spike multiple")
+    min_regime_volume_ratio: float = Field(default=1.0, description="Minimum 15m relative-volume multiple (1.0x = normal volume accepted)")
+
+    # Zero-idle position_checker node (LLM-assisted recovery).
+    position_checker_enabled: bool = Field(default=True, description="Enable the zero-idle position_checker graph node")
+    position_checker_max_scan: int = Field(default=12, description="Max scanner candidates evaluated per flat-book recovery")
+    position_checker_scan_concurrency: int = Field(default=6, description="Concurrent candidate evaluations in position_checker")
+    position_checker_entry_cooldown_seconds: float = Field(default=15.0, description="Minimum seconds between flat-book recovery dispatches")
+    position_checker_symbol_cooldown_seconds: float = Field(default=120.0, description="Per-symbol re-entry cooldown inside position_checker")
+    position_checker_max_dispatch_attempts: int = Field(default=3, description="Max deterministic entry attempts before LLM diagnosis")
+    position_checker_a2a_failure_threshold: int = Field(default=3, description="Consecutive dispatch failures before Tier-3 A2A escalation")
+    position_checker_a2a_zero_cycle_threshold: int = Field(default=5, description="Zero-position cycles (with balance) before A2A escalation")
+    position_checker_llm_timeout_seconds: float = Field(default=4.0, description="Hard non-blocking timeout for position_checker DeepSeek assist")
+
+    # Ready-order queue producer (deterministic-first).
+    order_list_enabled: bool = Field(default=True, description="Enable the order_list ready-order queue producer node")
+    order_list_redis_key: str = Field(default="vibte:order_list_queue", description="Redis sorted-set key for ready orders")
+    order_list_max_depth: int = Field(default=10, description="Maximum ready orders kept in the queue")
+    order_list_ttl_seconds: float = Field(default=45.0, description="Per-order logical TTL before it is stale")
+    order_list_refresh_seconds: float = Field(default=2.0, description="Minimum seconds between queue refreshes")
+    order_list_max_candidates: int = Field(default=30, description="Max universe candidates considered per refresh")
+    order_list_eval_limit: int = Field(default=16, description="Max candidates fully evaluated per refresh")
+    order_list_scan_concurrency: int = Field(default=8, description="Concurrent candidate evaluation in order_list")
+    order_list_min_rvol: float = Field(default=1.0, description="Minimum relative volume accepted into the queue")
+    order_list_max_spread_pct: float = Field(default=0.003, description="Maximum spread fraction accepted into the queue")
+    order_list_min_margin_usdt: float = Field(default=2.5, description="Minimum per-order margin (5x isolated)")
+    order_list_max_margin_usdt: float = Field(default=10.0, description="Maximum per-order margin (5x isolated)")
+    order_list_min_notional_usdt: float = Field(default=10.0, description="Global minimum order notional before queueing")
+    order_list_sl_roi_pct: float = Field(default=7.5, description="Queued SL ROI percent (recomputed at execution)")
+    order_list_tp1_roi_pct: float = Field(default=8.0, description="Queued TP1 ROI percent (recomputed at execution)")
+    order_list_tp2_roi_pct: float = Field(default=12.0, description="Queued TP2 ROI percent (recomputed at execution)")
+    order_list_leverage: int = Field(default=5, description="Queued leverage (isolated) for pre-sizing")
+    order_list_llm_timeout_seconds: float = Field(default=4.0, description="Hard non-blocking timeout for order_list DeepSeek assist")
+    order_list_priority_symbols: str = Field(
+        default="SOLUSDT,ETHUSDT,XRPUSDT,DOGEUSDT,WLDUSDT,STRKUSDT,ZECUSDT,HYPEUSDT",
+        description="Liquid symbols prioritised for the ready-order queue",
+    )
+
+    # A2A escalation (Tier 3) to local coding agents.
+    a2a_escalation_enabled: bool = Field(default=True, description="Enable Tier-3 A2A escalation")
+    a2a_agent_endpoints: str = Field(default="", description="Comma-separated A2A/JSON-RPC coding-agent endpoints")
+    a2a_escalation_method: str = Field(default="tasks/send", description="A2A JSON-RPC method (tasks/send or message/send)")
+    a2a_escalation_cooldown_seconds: float = Field(default=600.0, description="Deduplication cooldown for A2A escalations")
+    a2a_escalation_timeout_seconds: float = Field(default=3.0, description="Per-endpoint A2A HTTP timeout")
     require_1h_vwap: bool = Field(default=True, description="Require 15m and 1h close on the VWAP side of the trade")
 
     # Same-side SL circuit breaker (2 hits inside 2h -> block direction 2h).
@@ -344,9 +469,9 @@ class Settings(BaseSettings):
     hunter_max_tick_seconds: float = Field(default=45.0, description="Restart the hunter if one tick hangs beyond this")
     hunter_heartbeat_seconds: float = Field(default=60.0, description="SUBAGENT_HEARTBEAT log interval")
     hunter_universe_ttl_seconds: float = Field(default=60.0, description="Candidate universe cache TTL for the hunter")
-    hunter_max_scan_candidates: int = Field(default=24, description="Max candidates evaluated per 15s hunter tick")
+    hunter_max_scan_candidates: int = Field(default=30, description="Candidates evaluated per hunter tick (rotating across the full universe)")
     hunter_flat_tick_seconds: float = Field(default=5.0, description="Fast aggressive scan tick interval while flat (0 open positions)")
-    hunter_flat_max_scan_candidates: int = Field(default=60, description="Expanded scan breadth while flat (0 open positions)")
+    hunter_flat_max_scan_candidates: int = Field(default=60, description="Expanded rotating scan breadth while flat (0 open positions)")
     hunter_min_rr: float = Field(default=0.90, description="Minimum blended risk:reward ratio for autonomous supervisor execution")
     hunter_scan_concurrency: int = Field(default=10, description="Concurrent candidate evaluations per hunter tick")
     hunter_symbol_cooldown_seconds: float = Field(default=600.0, description="Do not re-enter the same hunter symbol within this window")
@@ -525,6 +650,16 @@ class Settings(BaseSettings):
         if v <= 0:
             raise ValueError("Must be positive")
         return v
+
+    @field_validator("guardian_max_hold_seconds")
+    @classmethod
+    def _clamp_hard_hold_cap(cls, value: float) -> float:
+        """The hard timeout is non-negotiable: never allow more than 60s."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 60.0
+        return max(1.0, min(60.0, number))
 
     @field_validator("breakout_lookback", "atr_period", "top_trending_limit")
     @classmethod

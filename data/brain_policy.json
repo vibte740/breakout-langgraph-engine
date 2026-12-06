@@ -2,7 +2,10 @@
   "version": 1,
   "authority": "SINGLE_SOURCE_OF_TRUTH",
   "enabled": true,
-  "allowed_sides": ["LONG", "SHORT"],
+  "allowed_sides": [
+    "LONG",
+    "SHORT"
+  ],
   "strategy_modes": {
     "trend_follow": true,
     "pullback_bounce": true,
@@ -49,7 +52,10 @@
     },
     "hard_blocked_hours_utc": [],
     "weak_hours_utc": [],
-    "display_offsets": [0, 3]
+    "display_offsets": [
+      0,
+      3
+    ]
   },
   "history": {
     "lookback_hours": 168,

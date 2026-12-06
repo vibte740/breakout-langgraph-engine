@@ -83,3 +83,16 @@ async def test_webhook_service_rejects_duplicate_idempotency_key(monkeypatch):
         assert r2["error"] == "duplicate_signal_id"
         assert len(sent_payloads) == 1
     clear_producer_idempotency_cache()
+
+
+@pytest.fixture(autouse=True)
+def _brain_allows_both_sides(monkeypatch):
+    """Hermetic brain: live strategy_brain.sqlite may currently disable SHORT."""
+    from services.strategy_brain_db import StrategyBrainDB
+
+    monkeypatch.setattr(
+        StrategyBrainDB,
+        "is_strategy_allowed_for_entry",
+        lambda self, strategy_id=None, side=None: (True, "OK"),
+    )
+    yield

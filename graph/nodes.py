@@ -50,6 +50,7 @@ from services.strategy_brain import (
     get_strategy_brain,
 )
 from services.webhook_service import WebhookService, get_webhook_service
+from services.a2a_orchestrator import AgentRegistry, build_a2a_registry
 
 logger = logging.getLogger(__name__)
 
@@ -327,6 +328,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
         funding_minutes=int(getattr(settings, "funding_guard_minutes", 5) or 0),
         trading_hours_enabled=bool(getattr(settings, "trading_hours_enabled", True)),
         funding_guard_enabled=bool(getattr(settings, "funding_guard_enabled", True)),
+        session_agnostic=bool(getattr(settings, "micro_scalp_session_agnostic", True)),
     )
 
     breakout_signals = {}
@@ -365,7 +367,7 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             market_data,
             diagnostics=diagnostics,
             min_adx=float(getattr(settings, "min_adx_15m", 22.0)),
-            min_volume_ratio=float(getattr(settings, "min_regime_volume_ratio", 1.6)),
+            min_volume_ratio=float(getattr(settings, "min_regime_volume_ratio", 1.0)),
         )
         # Legacy Donchian/MACD paths are intentionally disabled unless an
         # operator explicitly rolls back the strategy name in .env.
@@ -1223,6 +1225,7 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         funding_minutes=int(getattr(settings, "funding_guard_minutes", 5) or 0),
         trading_hours_enabled=bool(getattr(settings, "trading_hours_enabled", True)),
         funding_guard_enabled=bool(getattr(settings, "funding_guard_enabled", True)),
+        session_agnostic=bool(getattr(settings, "micro_scalp_session_agnostic", True)),
     )
     
     for symbol in symbols:
@@ -2209,3 +2212,191 @@ def should_run_hourly_scan(state: CoinMonitorState) -> bool:
     scan_interval = get_settings().scan_interval_minutes * 60 // get_settings().monitor_interval_seconds
     iteration = state.get("iteration", 0)
     return iteration > 0 and iteration % scan_interval == 0
+
+
+# --- Multi-agent A2A nodes -------------------------------------------------
+# These wrap the A2A orchestrator so the graph can run a three-stage
+# pre-trade -> execution -> post-trade loop. All calls degrade to safe local
+# behaviour when the agents are not configured/reachable.
+
+_A2A_REGISTRY: AgentRegistry | None = None
+_A2A_REGISTRY_LOCK = asyncio.Lock()
+
+
+async def _get_a2a_registry() -> AgentRegistry | None:
+    """Lazily build the A2A registry; return None when agents are not configured."""
+    global _A2A_REGISTRY
+    if _A2A_REGISTRY is not None:
+        return _A2A_REGISTRY
+    async with _A2A_REGISTRY_LOCK:
+        if _A2A_REGISTRY is None:
+            try:
+                _A2A_REGISTRY = build_a2a_registry(get_settings())
+            except Exception as exc:  # missing tokens/urls -> stay local-only
+                logger.debug("A2A registry unavailable, using local guard: %s", exc)
+                return None
+    return _A2A_REGISTRY
+
+
+def _first_executable_signal(state: CoinMonitorState):
+    """Return (symbol, signal, market_data) for the first executable signal."""
+    signals = state.get("breakout_signals", {}) or {}
+    decisions = state.get("ai_decisions", {}) or {}
+    market = state.get("market_data", {}) or {}
+    for symbol, signal in signals.items():
+        if not signal or not getattr(signal, "confirmed", False):
+            continue
+        decision = decisions.get(symbol)
+        if decision is not None and getattr(decision, "action", "") == "reject":
+            continue
+        return symbol, signal, market.get(symbol)
+    return None, None, None
+
+
+async def agy_pretrade_gate_node(state: CoinMonitorState) -> Command:
+    """Pre-trade microstructure consult with ``agy`` (1.2s hard timeout)."""
+    symbol, signal, market_data = _first_executable_signal(state)
+    if symbol is None or signal is None:
+        return update_bulk_state(state, pretrade_decision={})
+
+    registry = await _get_a2a_registry()
+    if registry is None:
+        return update_bulk_state(state, pretrade_decision={symbol: "APPROVE"})
+
+    settings = get_settings()
+    candidate = {
+        "symbol": symbol,
+        "side": str(getattr(signal, "direction", "LONG")).upper(),
+        "timeframe": "15m",
+        "spread_pct": float(getattr(market_data, "spread_pct", 0.0) or 0.0),
+        "wick_ratio": float(getattr(signal, "wick_ratio", 0.0) or 0.0),
+        "atr_pct": float(getattr(market_data, "atr_pct_15m", 0.0) or 0.0),
+        "ema20_distance": float(getattr(market_data, "ema20_distance_pct", 0.0) or 0.0),
+        "leverage": int(getattr(settings, "target_leverage", 5)),
+        "margin_usdt": float(getattr(settings, "min_position_margin_usdt", 5.0) or 5.0),
+        "sl_roi_pct": float(getattr(settings, "sl_roi_pct", 0.088) or 0.088),
+        "tp1_roi_pct": float(getattr(settings, "tp1_roi_pct", 0.08) or 0.08),
+        "tp2_roi_pct": float(getattr(settings, "tp2_roi_pct", 0.12) or 0.12),
+    }
+
+    try:
+        response = await registry.consult_agy_pretrade(candidate)
+    except Exception as exc:  # never block a valid scalp on agent failure
+        logger.warning("AGY pre-trade consult failed for %s: %s", symbol, exc)
+        return update_bulk_state(state, pretrade_decision={symbol: "APPROVE"})
+
+    decision = str(getattr(response, "decision", "APPROVE")).upper()
+    logger.info(
+        "AGY pre-trade %s=%s confidence=%.2f reason=%s",
+        symbol, decision, float(getattr(response, "confidence", 0.0) or 0.0),
+        getattr(response, "reason", ""),
+    )
+    return update_bulk_state(state, pretrade_decision={symbol: decision})
+
+
+async def opencode_anomaly_node(state: CoinMonitorState) -> Command:
+    """Escalate an execution/SL-attachment anomaly to ``opencode`` (120s)."""
+    if not state.get("execution_anomaly", False):
+        return update_bulk_state(state)
+
+    registry = await _get_a2a_registry()
+    if registry is None:
+        return update_bulk_state(state)
+
+    anomaly_context = {
+        "thread_id": state.get("thread_id", ""),
+        "exchange": state.get("exchange", ""),
+        "errors": dict(state.get("errors", {}) or {}),
+        "execution_results": {
+            k: v for k, v in (state.get("execution_results", {}) or {}).items()
+        },
+    }
+    try:
+        resp = await registry.escalate_opencode_anomaly(anomaly_context)
+        logger.warning(
+            "OpenCode anomaly severity=%s pause=%s root_cause=%s",
+            getattr(resp, "severity", "?"),
+            getattr(resp, "requires_pause", False),
+            getattr(resp, "root_cause", ""),
+        )
+    except Exception as exc:
+        logger.warning("OpenCode anomaly escalation failed: %s", exc)
+    return update_bulk_state(state)
+
+
+async def hermes_posttrade_evaluator_node(state: CoinMonitorState) -> Command:
+    """Fire-and-forget post-trade evaluation with ``hermes``."""
+    registry = await _get_a2a_registry()
+    if registry is None:
+        return update_bulk_state(state)
+
+    results = state.get("execution_results", {}) or {}
+    if not results:
+        return update_bulk_state(state)
+
+    # Evaluate the most recently recorded execution, if it looks closed.
+    for symbol, payload in results.items():
+        if not isinstance(payload, dict):
+            continue
+        closed_trade = {
+            "symbol": symbol,
+            "side": str(payload.get("side", "LONG")),
+            "entry_price": float(payload.get("entry_price", 0.0) or 0.0),
+            "exit_price": float(payload.get("exit_price", 0.0) or 0.0),
+            "pnl_usdt": float(payload.get("pnl_usdt", 0.0) or 0.0),
+            "fees_usdt": float(payload.get("fees_usdt", 0.0) or 0.0),
+            "exit_reason": str(payload.get("exit_reason", "UNKNOWN")),
+            "held_seconds": float(payload.get("held_seconds", 0.0) or 0.0),
+        }
+        try:
+            await registry.delegate_hermes_posttrade(closed_trade, {})
+        except Exception as exc:
+            logger.debug("Hermes post-trade evaluation failed for %s: %s", symbol, exc)
+        break
+    return update_bulk_state(state)
+
+# --- Node: position_checker (queue consumer + 60s lifecycle enforcer) ---
+async def position_checker_node(state: CoinMonitorState) -> CoinMonitorState:
+    """Pop ready orders, enforce the 60s hard close, never stay flat-idle."""
+    settings = get_settings()
+    if not bool(getattr(settings, "position_checker_enabled", True)):
+        return update_bulk_state(state)
+
+    try:
+        from services.position_checker import get_position_checker
+
+        checker = get_position_checker(settings=settings)
+        payload = await checker.check(trigger="graph_cycle")
+    except Exception as exc:
+        logger.warning("POSITION_CHECKER node error: %s", exc)
+        return update_bulk_state(state)
+
+    new_state = state.copy()
+    new_state["position_checker_status"] = payload
+    new_state["position_checker_open_count"] = int(payload.get("open_count") or 0)
+    new_state["position_checker_action"] = str(payload.get("action") or "NONE")
+    new_state["position_checker_llm_recovery"] = str(payload.get("llm_recovery") or "")
+    return new_state
+
+
+# --- Node: order_list (deterministic-first ready-order queue producer) ---
+async def order_list_node(state: CoinMonitorState) -> CoinMonitorState:
+    """Refresh the ``vibte:order_list_queue`` with ranked ready orders."""
+    settings = get_settings()
+    if not bool(getattr(settings, "order_list_enabled", True)):
+        return update_bulk_state(state)
+
+    try:
+        from services.order_list_producer import get_order_list_producer
+
+        producer = get_order_list_producer(settings=settings)
+        payload = await producer.refresh()
+    except Exception as exc:
+        logger.warning("ORDER_LIST node error: %s", exc)
+        return update_bulk_state(state)
+
+    new_state = state.copy()
+    new_state["order_list_status"] = payload
+    new_state["order_list_depth"] = int(payload.get("depth") or 0)
+    new_state["order_list_llm_status"] = str(payload.get("llm_status") or "")
+    return new_state

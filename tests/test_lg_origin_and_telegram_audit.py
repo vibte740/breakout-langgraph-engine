@@ -35,6 +35,7 @@ class _FakeTelegramClient:
 async def test_webhook_service_injects_lg_origin_and_secret():
     service = WebhookService(
         settings=Settings(
+            _env_file=None,
             webhook_url="https://receiver.example/webhook/all",
             webhook_secret="test-secret",
             telegram_bot_token="tok",

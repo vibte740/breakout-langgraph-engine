@@ -38,6 +38,56 @@ DEFAULT_REDIS_QUEUE_TTL_SEC = 240.0
 DEFAULT_MAX_PRICE_DRIFT_PCT = 0.60
 DEFAULT_MAX_ATR_CHASE = 1.2
 
+
+def _resolve_queue_ttl_sec(payload: dict[str, Any]) -> float:
+    """Resolve queue TTL from strategy profile, volatility, spread and latency."""
+    explicit = payload.get("queue_ttl_sec")
+    if explicit:
+        try:
+            return float(explicit)
+        except (TypeError, ValueError):
+            pass
+
+    settings = get_settings()
+    profile = str(
+        payload.get("strategy_profile")
+        or payload.get("strategy")
+        or getattr(settings, "micro_strategy_profile", "")
+        or ""
+    ).strip().upper()
+    if profile in {"MICRO_SCALP", "MICRO_SWING"}:
+        base = (
+            float(getattr(settings, "micro_scalp_queue_ttl_sec", 45.0))
+            if profile == "MICRO_SCALP"
+            else float(getattr(settings, "micro_swing_queue_ttl_sec", 120.0))
+        )
+        try:
+            atr_pct = float(payload.get("atr_pct") or payload.get("atr_pct_15m") or 0.0)
+        except (TypeError, ValueError):
+            atr_pct = 0.0
+        try:
+            spread_pct = float(payload.get("spread_pct") or 0.0)
+        except (TypeError, ValueError):
+            spread_pct = 0.0
+        try:
+            latency_ms = float(payload.get("expected_latency_ms") or 0.0)
+        except (TypeError, ValueError):
+            latency_ms = 0.0
+
+        volatility_mult = max(0.5, min(2.5, atr_pct / 0.50)) if atr_pct > 0 else 1.0
+        spread_mult = max(1.0, min(4.0, 1.0 + max(0.0, spread_pct) / 0.0005))
+        latency_sec = max(0.0, latency_ms) / 1000.0 + float(
+            getattr(settings, "redis_queue_latency_buffer_sec", 2.0)
+        )
+        ttl = base / volatility_mult / spread_mult - latency_sec
+        return max(5.0, min(600.0, ttl))
+
+    return float(
+        os.getenv("REDIS_QUEUE_SIGNAL_TTL_SEC", str(DEFAULT_REDIS_QUEUE_TTL_SEC))
+        or DEFAULT_REDIS_QUEUE_TTL_SEC
+    )
+
+
 _PRODUCER_DEDUP_LOCK = threading.Lock()
 _PRODUCER_IDEMP_SEEN: dict[str, float] = {}
 
@@ -62,12 +112,8 @@ def build_redis_queue_envelope(
         dt_now = dt_now.replace(tzinfo=timezone.utc)
     now_ts = dt_now.timestamp()
 
-    ttl_sec = float(
-        payload.get("queue_ttl_sec")
-        or os.getenv("REDIS_QUEUE_SIGNAL_TTL_SEC", str(DEFAULT_REDIS_QUEUE_TTL_SEC))
-        or DEFAULT_REDIS_QUEUE_TTL_SEC
-    )
-    ttl_sec = max(30.0, min(600.0, ttl_sec))
+    ttl_sec = _resolve_queue_ttl_sec(payload)
+    ttl_sec = max(5.0, min(600.0, ttl_sec))
     exp_dt = dt_now + timedelta(seconds=ttl_sec)
 
     b_norm = str(broker or payload.get("broker") or payload.get("exchange") or "all").strip().lower() or "all"
@@ -178,7 +224,27 @@ class WebhookService:
                     )
             except Exception:
                 pass
-        return base
+        return self._ensure_dispatch_path(base)
+
+    @staticmethod
+    def _ensure_dispatch_path(url: str) -> str:
+        """Guarantee the dispatch URL targets a POST-able receiver endpoint.
+
+        A bare host (``http://tv-webhook-receiver:8000``) resolves to path
+        ``/`` which only allows GET on the receiver — every dispatch would
+        fail with ``405 Method Not Allowed``. Default such URLs to the
+        dual-mode ``/webhook/all`` endpoint instead of silently 405-ing.
+        """
+        raw = str(url or "").strip()
+        if not raw:
+            return raw
+        try:
+            parts = urllib.parse.urlsplit(raw)
+        except Exception:
+            return raw
+        if parts.scheme and parts.netloc and parts.path.strip("/") == "":
+            return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/webhook/all", "", ""))
+        return raw
 
     def _validate_roi_bracket(self, payload: dict[str, Any]) -> tuple[bool, str]:
         """Reject a payload whose SL/TP1/TP2 deviate from the configured ROI profile."""
@@ -261,6 +327,13 @@ class WebhookService:
             if not pf_res["approved"]:
                 return {"success": False, "error": str(pf_res["reason"])}
 
+            # Optional: block legacy HTF entries while the micro-scalp engine owns entries.
+            if bool(getattr(self.settings, "micro_scalp_block_htf_entries", False)) and str(
+                payload.get("source_detail") or ""
+            ).strip().lower() != "micro_scalp":
+                logger.warning("MICRO_SCALP_HTF_ENTRY_BLOCKED | symbol={}", payload.get("symbol"))
+                return {"success": False, "error": "htf_entries_blocked_by_micro_scalp"}
+
             # Enforce SQLite Strategy Brain stopped-strategy & allowed_sides guard on NEW entries only.
             side_req_raw = str(payload.get("side") or payload.get("direction") or "").strip().upper()
             side_req = "LONG" if side_req_raw in {"LONG", "BUY"} else "SHORT" if side_req_raw in {"SHORT", "SELL"} else ""
@@ -271,7 +344,7 @@ class WebhookService:
                 req_sid = str(payload.get("strategy_id") or "").strip()
                 allowed, reason = brain.is_strategy_allowed_for_entry(req_sid or None, side=side_req or None)
                 if not allowed:
-                    logger.warning("BRAIN_ENTRY_BLOCKED | strategy_id={} | side={} | reason={}", req_sid or "ACTIVE", side_req, reason)
+                    logger.warning(f"BRAIN_ENTRY_BLOCKED | strategy_id={req_sid or 'ACTIVE'} | side={side_req} | reason={reason}")
                     return {"success": False, "error": reason}
                 if not req_sid:
                     active_id = str(brain.get_brain_snapshot().get("active_strategy_id") or "").strip()
@@ -440,6 +513,20 @@ class WebhookService:
             }
             if self.settings.webhook_secret:
                 payload = {**payload, "secret": self.settings.webhook_secret}
+
+            # Canonical strategy badge for end-to-end panel attribution.
+            try:
+                from services.strategy_labels import strategy_display_label
+
+                _sid = str(payload.get("strategy_id") or payload.get("strategy") or "").strip()
+                if _sid:
+                    payload["strategy_id"] = _sid
+                    payload["strategy_label"] = strategy_display_label(_sid)
+                    payload["strategy"] = payload["strategy_label"]
+                    payload["strategy_detail"] = str(payload.get("strategy_detail") or _sid)
+                payload.setdefault("source", "LANGGRAPH")
+            except Exception:
+                pass
 
             # Enrich non-reduce-only LangGraph entries with unified Redis queue metadata & idempotency.
             if not is_reduce_only:

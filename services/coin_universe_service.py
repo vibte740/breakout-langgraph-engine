@@ -24,8 +24,8 @@ from services.risk_guards import (
 
 logger = logging.getLogger(__name__)
 
-MIN_LIVE_QUOTE_VOLUME_USD = 50_000_000.0
-MAX_SPREAD_PCT = 0.0004
+MIN_LIVE_QUOTE_VOLUME_USD = 5_000_000.0
+MAX_SPREAD_PCT = 0.0008  # 0.08%
 
 
 @dataclass(frozen=True)
@@ -186,7 +186,7 @@ def read_db_candidates(
             db_path,
         )
 
-    rows = read_canonical_universe_tickers(db_path=db_path, limit=300)
+    rows = read_canonical_universe_tickers(db_path=db_path, limit=2000)
     merged: dict[str, dict[str, Any]] = {}
     for row in rows:
         sym = str(row.get("symbol") or "").upper()
@@ -205,6 +205,41 @@ def read_db_candidates(
                 "side": row.get("side"),
                 "score": float(row.get("score") or 0.0),
             }
+    # Fallback breadth: only when the canonical table is empty (first boot /
+    # failed scan).  When canonical rows exist, the dedicated scalping
+    # universe is mirrored from them and adding it again would duplicate rows.
+    if not merged:
+        try:
+            from services.scalping_db import SCALPING_DB_PATH
+
+            if SCALPING_DB_PATH.is_file():
+                conn = sqlite3.connect(f"file:{SCALPING_DB_PATH}?mode=ro", uri=True, timeout=5.0)
+                try:
+                    for ex, sym, score in conn.execute(
+                        "SELECT exchange, symbol, scalp_score FROM scalp_universe_tickers "
+                        "ORDER BY scalp_score DESC, volume_24h_usd DESC LIMIT 2000"
+                    ):
+                        sym = str(sym or "").upper()
+                        norm = normalize_to_perpetual(sym)
+                        if not norm:
+                            continue
+                        _, perp_ccxt, _ = norm
+                        ex_clean = str(ex or "").strip().lower()
+                        key = f"{ex_clean}:{perp_ccxt}" if ex_clean else perp_ccxt
+                        if key in merged:
+                            continue
+                        merged[key] = {
+                            "raw_symbol": sym,
+                            "exchange": ex_clean,
+                            "source": "scalp_universe:broad_scan",
+                            "matched_strategy": "SCANNER",
+                            "side": "",
+                            "score": float(score or 0.0),
+                        }
+                finally:
+                    conn.close()
+        except Exception:
+            pass
     return list(merged.values())
 
 
@@ -271,6 +306,7 @@ class CoinUniverseService:
         await self.market_cap_provider.refresh()
 
         min_cap = float(getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD) or MIN_MARKET_CAP_USD)
+        require_cap = bool(getattr(self.settings, "universe_require_market_cap", False))
         eligible: list[PerpetualCandidate] = []
         seen: set[str] = set()
         rejected_count = 0
@@ -283,15 +319,18 @@ class CoinUniverseService:
                 continue
 
             base_asset, perp_ccxt, perp_ticker = norm
-            if is_low_cap_memecoin(perp_ticker):
+            from config.blacklist import is_hard_blacklisted
+
+            blocked, _ = is_hard_blacklisted(base_asset)
+            if blocked or is_low_cap_memecoin(perp_ticker):
                 rejected_count += 1
                 logger.info(
-                    f"Rejected {perp_ticker} ({item['source']}): low-cap/memecoin blocklist"
+                    f"Rejected {perp_ticker} ({item['source']}): blacklist/low-cap guard"
                 )
                 continue
 
             cap = self.market_cap_provider.get_market_cap(base_asset)
-            if cap is None or cap <= min_cap:
+            if require_cap and (cap is None or cap <= min_cap):
                 rejected_count += 1
                 cap_str = f"${cap:,.0f}" if cap is not None else "missing/unverified"
                 logger.info(
@@ -387,11 +426,10 @@ class CoinUniverseService:
         """
         skip = skip_ccxt or set()
         min_cap = float(getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD) or MIN_MARKET_CAP_USD)
+        require_cap = bool(getattr(self.settings, "universe_require_market_cap", False))
         min_vol = float(getattr(self.settings, "min_live_quote_volume_usd", MIN_LIVE_QUOTE_VOLUME_USD))
         max_spread = float(getattr(self.settings, "max_spread_pct", MAX_SPREAD_PCT))
-        min_depth = float(getattr(self.settings, "min_orderbook_depth_usd", 100_000.0))
-        max_depth_checks = int(getattr(self.settings, "live_discovery_max_depth_checks", 20))
-        max_candidates = int(getattr(self.settings, "live_discovery_max_candidates", 120))
+        max_candidates = int(getattr(self.settings, "live_discovery_max_candidates", 0) or 0)
         depth_checks = 0
         discovered: list[PerpetualCandidate] = []
 
@@ -451,12 +489,23 @@ class CoinUniverseService:
                 base_asset, perp_ccxt, perp_ticker = norm
                 if perp_ccxt in skip:
                     continue
-                if is_low_cap_memecoin(perp_ticker):
+                from config.blacklist import is_hard_blacklisted
+
+                blocked, _ = is_hard_blacklisted(base_asset)
+                if blocked or is_low_cap_memecoin(perp_ticker):
                     continue
                 try:
                     quote_vol = float(tk.get("quoteVolume") or 0.0)
                 except (TypeError, ValueError):
                     quote_vol = 0.0
+                if quote_vol <= 0:
+                    # OKX linear swaps omit quoteVolume; derive from the 24h
+                    # base/contract volume so they are not silently dropped.
+                    info = tk.get("info") or {}
+                    base_vol = float(info.get("volCcy24h") or tk.get("baseVolume") or 0.0)
+                    last_px = float(tk.get("last") or 0.0)
+                    if base_vol > 0:
+                        quote_vol = base_vol * last_px
                 if quote_vol < min_vol:
                     continue
                 try:
@@ -470,8 +519,7 @@ class CoinUniverseService:
                 if spread_pct > max_spread:
                     continue
                 cap = self.market_cap_provider.get_market_cap(base_asset)
-                if cap is None or cap <= min_cap:
-                    # Strict >$500M gate: an unverifiable market cap is rejected.
+                if require_cap and (cap is None or cap <= min_cap):
                     continue
                 ranked.append(
                     {
@@ -486,12 +534,12 @@ class CoinUniverseService:
                 )
 
             ranked.sort(key=lambda x: x["quote_volume_usd"], reverse=True)
-            for item in ranked[:max_candidates]:
+            selected = ranked[:max_candidates] if max_candidates > 0 else ranked
+            for item in selected:
                 cap = item["market_cap_usd"]
-                if cap is None or cap <= min_cap:
-                    # Unverifiable/sub-$500M market cap is never admitted live.
+                if require_cap and (cap is None or cap <= min_cap):
                     continue
-                source = "live_discovery:cap"
+                source = "live_discovery:cap" if cap else "live_discovery:liquidity"
                 discovered.append(
                     PerpetualCandidate(
                         exchange=ex_id.lower(),
@@ -514,7 +562,7 @@ class CoinUniverseService:
         if discovered:
             logger.info(
                 f"Live discovery: {len(discovered)} liquid perpetuals "
-                f"(vol>=${min_vol:,.0f}, spread<={max_spread*100:.2f}%, depth_checks={depth_checks})"
+                f"(vol>=${min_vol:,.0f}, spread<={max_spread*100:.2f}%)"
             )
         return discovered
 
@@ -526,8 +574,37 @@ def upsert_live_whitelist_symbol(
     source: str = "live_discovery",
     note: str = "",
 ) -> bool:
-    """Deprecated no-op: legacy ``trade.db`` upserts replaced by ``canonical_strategy_universe.sqlite``."""
-    _ = (trade_db_path, symbol, source, note)
-    return False
+    """Best-effort whitelist upsert for newly discovered liquid perpetuals.
+
+    The canonical universe DB remains the trading source of truth; this keeps
+    the legacy ``trade.db`` whitelist in sync for operators/tools that read it.
+    """
+    if not trade_db_path:
+        return False
+    try:
+        conn = sqlite3.connect(str(trade_db_path), timeout=5.0)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS live_symbol_whitelist ("
+                "symbol TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, "
+                "rank INTEGER, score REAL NOT NULL DEFAULT 0.0, "
+                "source TEXT NOT NULL DEFAULT 'agent', note TEXT NOT NULL DEFAULT '', "
+                "updated_at_ms INTEGER NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO live_symbol_whitelist "
+                "(symbol, enabled, rank, score, source, note, updated_at_ms) "
+                "VALUES (?, 1, NULL, 0.0, ?, ?, ?) "
+                "ON CONFLICT(symbol) DO UPDATE SET enabled=1, source=excluded.source, "
+                "note=excluded.note, updated_at_ms=excluded.updated_at_ms",
+                (str(symbol).upper(), source, note[:500], int(time.time() * 1000)),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.debug("LIVE_WHITELIST_UPSERT_FAILED | %s | %s", symbol, exc)
+        return False
 
 

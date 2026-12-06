@@ -31,7 +31,8 @@ except Exception:  # pragma: no cover - fallback when loguru is unavailable
 UTC3_TZ = timezone(timedelta(hours=3))
 
 VALID_EXECUTION_MODES = frozenset({"SINGLE_ACTIVE", "AB_TEST_WINDOW"})
-VALID_STRATEGY_STATUSES = frozenset({"ACTIVE", "STANDBY", "STOPPED"})
+VALID_STRATEGY_STATUSES = frozenset({"ACTIVE", "STANDBY", "STOPPED", "SELF_PAUSED_AUDIT"})
+VALID_EXECUTION_MODES = frozenset({"SINGLE_ACTIVE", "AB_TEST_WINDOW", "PARALLEL_ISOLATED"})
 
 DEFAULT_BASELINE_STRATEGY_ID = "strategy_baseline"
 PULSE15_STRATEGY_ID = "pulse15_scalp_guard"
@@ -124,8 +125,12 @@ def evaluate_timed_positive_pnl_exit(
     symbol: str = "",
     strategy_id: str = STRATEGY_B_ID,
     now_utc: datetime | None = None,
+    elapsed_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate dual-condition Timed Positive-PnL Exit (elapsed time AND positive PnL).
+
+    ``elapsed_seconds`` (optional) overrides ``elapsed_minutes`` for micro-scalps and
+    ``timed_positive_seconds`` in the config overrides ``timed_positive_max_minutes``.
 
     Safety rules:
       * If time threshold is met BUT ``pnl_usdt <= 0`` (or ``< min_pnl_usdt``), do NOT trigger.
@@ -133,6 +138,8 @@ def evaluate_timed_positive_pnl_exit(
     """
     cfg = strategy_config if isinstance(strategy_config, dict) else {}
     ts = now_utc3_iso(now_utc)
+    if elapsed_seconds is not None:
+        elapsed_minutes = float(elapsed_seconds) / 60.0
     if not bool(cfg.get("timed_positive_exit_enabled", False)):
         return {
             "triggered": False,
@@ -143,6 +150,8 @@ def evaluate_timed_positive_pnl_exit(
         }
 
     max_min = float(cfg.get("timed_positive_max_minutes", 45.0) or 45.0)
+    if cfg.get("timed_positive_seconds"):
+        max_min = float(cfg["timed_positive_seconds"]) / 60.0
     max_bars = int(cfg.get("timed_positive_max_bars", 0) or 0)
     min_pnl = max(0.0, float(cfg.get("timed_positive_min_pnl_usdt", 0.05) or 0.0))
 
@@ -180,6 +189,94 @@ def evaluate_timed_positive_pnl_exit(
         "pnl_usdt": round(pnl_val, 6),
         "timestamp_utc3": ts,
     }
+
+
+# Non-negotiable system-wide hard position timeout (LIVE + DEMO, all venues).
+SCALP_STAGNATION_EXIT_SECONDS = 1500.0   # >= 25m anti-consolidation timer
+SCALP_MAX_HOLD_SECONDS = 60.0            # hard 60s ceiling: no position ever held longer
+SCALP_INSTANT_EXIT_MIN_ROI_PCT = 0.01    # instant exit trigger: ROI >= +0.01%
+SCALP_INSTANT_EXIT_MIN_PNL_USDT = 0.01   # ... or net PnL >= +0.01 USDT
+SCALP_BREAKEVEN_TARGET_ROI = 0.008       # fee-covered breakeven (+0.8% ROI at 5x)
+
+SCALP_CONSOLIDATION_EXIT = "SCALP_CONSOLIDATION_EXIT_PLUS_0.01_ROI"
+MAX_1H_TIMER_POSITIVE_EXIT = "MAX_1H_TIMER_POSITIVE_EXIT"
+POST_1H_BREAKEVEN_HUNT_GUARD = "POST_1H_BREAKEVEN_HUNT_GUARD"
+MAX_POSITION_HOLD_60S_EXIT = "MAX_POSITION_HOLD_60S_EXIT"
+
+
+def evaluate_hold_cap_exit(
+    *,
+    age_seconds: float,
+    roi_pct: float,
+    pnl_usdt: float,
+    current_sl_roi: float | None = None,
+    stagnation_seconds: float = SCALP_STAGNATION_EXIT_SECONDS,
+    max_hold_seconds: float = SCALP_MAX_HOLD_SECONDS,
+    min_roi_pct: float = SCALP_INSTANT_EXIT_MIN_ROI_PCT,
+    min_pnl_usdt: float = SCALP_INSTANT_EXIT_MIN_PNL_USDT,
+    breakeven_target_roi: float = SCALP_BREAKEVEN_TARGET_ROI,
+) -> dict[str, Any]:
+    """Non-negotiable 60-second hard position timeout (LIVE + DEMO).
+
+    Every position is force-closed once ``age_seconds >= max_hold_seconds``
+    (default and maximum ``60``), regardless of profit, loss or breakeven.
+    The 25-minute stagnation rule remains available only when an explicit
+    larger cap is supplied by an older caller.
+
+    Returns ``{"triggered": bool, "rule": str, "zone": str, "exit_reason": str,
+    "sl_target_roi": float | None, "reason": str}``.  ``triggered=False``
+    means the position stays under its normal strategy rules.
+    """
+    age = max(0.0, float(age_seconds or 0.0))
+    roi = float(roi_pct or 0.0)
+    pnl = float(pnl_usdt or 0.0)
+    held_min = age / 60.0
+    out = {
+        "triggered": False,
+        "rule": "",
+        "zone": "",
+        "exit_reason": None,
+        "sl_target_roi": None,
+        "age_seconds": round(age, 1),
+        "roi_pct": round(roi, 4),
+        "pnl_usdt": round(pnl, 6),
+    }
+
+    # 1. Unbreakable hard ceiling: default and maximum 60 seconds.
+    cap = max(1.0, min(60.0, float(max_hold_seconds or SCALP_MAX_HOLD_SECONDS)))
+    if age >= cap:
+        out.update(
+            triggered=True,
+            rule="max_hold_hard_close",
+            zone="MAX_POSITION_HOLD_60S_EXIT",
+            exit_reason=MAX_POSITION_HOLD_60S_EXIT,
+            reason=(
+                f"[POSITION_TIMEOUT_60S_CLOSED] Held={age:.1f}s >= {cap:.0f}s hard cap | "
+                f"ROI={roi:+.2f}% | PnL={pnl:+.4f} USDT | instant reduce_only market close, "
+                "leftover SL/TP cancelled"
+            ),
+        )
+        return out
+
+    # 2. Anti-consolidation stagnation timer (only reachable with a >25m cap).
+    if (
+        age >= max(60.0, float(stagnation_seconds or SCALP_STAGNATION_EXIT_SECONDS))
+        and (roi >= float(min_roi_pct) or pnl > 0.0)
+    ):
+        out.update(
+            triggered=True,
+            rule="stagnation_positive",
+            zone="SCALP_CONSOLIDATION_EXIT",
+            exit_reason=SCALP_CONSOLIDATION_EXIT,
+            reason=(
+                f"SCALP_CONSOLIDATION_EXIT_PLUS_0.01_ROI | Held={held_min:.1f}m | "
+                f"ROI={roi:+.2f}% | PnL={pnl:+.4f} USDT | stagnation exit before a "
+                "stop-hunt reversal (reduce_only close, leftover SL/TP cancelled)"
+            ),
+        )
+        return out
+
+    return out
 
 
 def default_baseline_config() -> dict[str, Any]:
@@ -312,7 +409,7 @@ class StrategyBrainDB:
                         strategy_id TEXT PRIMARY KEY,
                         display_name TEXT NOT NULL,
                         status TEXT NOT NULL DEFAULT 'STANDBY'
-                            CHECK (status IN ('ACTIVE', 'STANDBY', 'STOPPED')),
+                            CHECK (status IN ('ACTIVE', 'STANDBY', 'STOPPED', 'SELF_PAUSED_AUDIT')),
                         config_json TEXT NOT NULL DEFAULT '{}',
                         is_ab_candidate INTEGER NOT NULL DEFAULT 0 CHECK (is_ab_candidate IN (0, 1)),
                         trades_count INTEGER NOT NULL DEFAULT 0,
@@ -332,7 +429,7 @@ class StrategyBrainDB:
                     CREATE TABLE IF NOT EXISTS strategy_brain_control (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
                         execution_mode TEXT NOT NULL DEFAULT 'SINGLE_ACTIVE'
-                            CHECK (execution_mode IN ('SINGLE_ACTIVE', 'AB_TEST_WINDOW')),
+                            CHECK (execution_mode IN ('SINGLE_ACTIVE', 'AB_TEST_WINDOW', 'PARALLEL_ISOLATED')),
                         active_strategy_id TEXT REFERENCES strategies(strategy_id),
                         ab_window_hours REAL,
                         ab_started_at_utc3 TEXT,
@@ -347,6 +444,14 @@ class StrategyBrainDB:
                         reads_from_table TEXT NOT NULL
                             CHECK (reads_from_table IN ('strategies', 'strategy_brain_control', 'sub_agent_references')),
                         role_scope_json TEXT NOT NULL DEFAULT '{}'
+                    );
+
+                    CREATE TABLE IF NOT EXISTS micro_switch_state (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        last_switch_ts REAL NOT NULL DEFAULT 0,
+                        last_reason TEXT,
+                        cooldown_until REAL NOT NULL DEFAULT 0,
+                        last_decision_json TEXT NOT NULL DEFAULT '{}'
                     );
 
                     CREATE TABLE IF NOT EXISTS strategy_switch_audit (
@@ -459,7 +564,88 @@ class StrategyBrainDB:
                 raise
             finally:
                 conn.close()
+        self._migrate_parallel_isolated()
         self.get_brain_snapshot()
+
+    def _migrate_parallel_isolated(self) -> None:
+        """Rebuild legacy tables whose CHECK constraints predate the parallel
+        architecture (``PARALLEL_ISOLATED`` execution mode + ``SELF_PAUSED_AUDIT``
+        strategy status).  SQLite CHECKs are baked into the table DDL, so the
+        widen is an introspected, FK-safe, idempotent rebuild (create new ->
+        copy -> drop old -> rename)."""
+        import re as _re
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                # --- strategies: widen status CHECK --------------------------
+                srow = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='strategies'"
+                ).fetchone()
+                if srow is not None and "SELF_PAUSED_AUDIT" not in str(srow["sql"] or ""):
+                    ddl = str(srow["sql"] or "")
+                    ddl_new = _re.sub(
+                        r"CHECK \(status IN \('ACTIVE', 'STANDBY', 'STOPPED'\)\)",
+                        "CHECK (status IN ('ACTIVE', 'STANDBY', 'STOPPED', 'SELF_PAUSED_AUDIT'))",
+                        ddl,
+                        count=1,
+                    )
+                    ddl_new = _re.sub(
+                        r"CREATE TABLE\s+strategies\s*\(",
+                        "CREATE TABLE strategies_new (",
+                        ddl_new,
+                        count=1,
+                    )
+                    cols = [r["name"] for r in conn.execute("PRAGMA table_info(strategies)")]
+                    col_list = ", ".join(cols)
+                    conn.execute("PRAGMA foreign_keys=OFF;")
+                    conn.execute("DROP TABLE IF EXISTS strategies_new;")  # recover orphans
+                    conn.execute(ddl_new)
+                    conn.execute(f"INSERT INTO strategies_new ({col_list}) SELECT {col_list} FROM strategies;")
+                    conn.execute("DROP TABLE strategies;")
+                    conn.execute("ALTER TABLE strategies_new RENAME TO strategies;")
+                    conn.execute("PRAGMA foreign_keys=ON;")
+                    logger.info("STRATEGY_BRAIN_MIGRATED | strategies -> SELF_PAUSED_AUDIT aware")
+
+                # --- strategy_brain_control: widen execution_mode CHECK ------
+                crow = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='strategy_brain_control'"
+                ).fetchone()
+                if crow is not None and "PARALLEL_ISOLATED" not in str(crow["sql"] or ""):
+                    ddl = str(crow["sql"] or "")
+                    ddl_new = _re.sub(
+                        r"CHECK \(execution_mode IN \('SINGLE_ACTIVE', 'AB_TEST_WINDOW'\)\)",
+                        "CHECK (execution_mode IN ('SINGLE_ACTIVE', 'AB_TEST_WINDOW', 'PARALLEL_ISOLATED'))",
+                        ddl,
+                        count=1,
+                    )
+                    ddl_new = _re.sub(
+                        r"CREATE TABLE\s+strategy_brain_control\s*\(",
+                        "CREATE TABLE strategy_brain_control_new (",
+                        ddl_new,
+                        count=1,
+                    )
+                    cols = [r["name"] for r in conn.execute("PRAGMA table_info(strategy_brain_control)")]
+                    col_list = ", ".join(cols)
+                    conn.execute("PRAGMA foreign_keys=OFF;")
+                    conn.execute("DROP TABLE IF EXISTS strategy_brain_control_new;")
+                    conn.execute(ddl_new)
+                    conn.execute(
+                        f"INSERT INTO strategy_brain_control_new ({col_list}) "
+                        f"SELECT {col_list} FROM strategy_brain_control;"
+                    )
+                    conn.execute("DROP TABLE strategy_brain_control;")
+                    conn.execute("ALTER TABLE strategy_brain_control_new RENAME TO strategy_brain_control;")
+                    conn.execute("PRAGMA foreign_keys=ON;")
+                    logger.info("STRATEGY_BRAIN_MIGRATED | strategy_brain_control -> PARALLEL_ISOLATED aware")
+            except Exception:
+                raise
+            finally:
+                try:
+                    conn.execute("PRAGMA foreign_keys=ON;")
+                except Exception:
+                    pass
+                conn.close()
 
     def register_strategy(
         self,
@@ -470,6 +656,7 @@ class StrategyBrainDB:
         status: str = "STANDBY",
         is_ab_candidate: bool = True,
         reset_metrics: bool = False,
+        notify_change: bool = True,
     ) -> dict[str, Any]:
         sid = str(strategy_id or "").strip()
         if not sid:
@@ -484,7 +671,9 @@ class StrategyBrainDB:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 existing = conn.execute(
-                    "SELECT strategy_id FROM strategies WHERE strategy_id = ?", (sid,)
+                    "SELECT strategy_id, status, config_json FROM strategies "
+                    "WHERE strategy_id = ?",
+                    (sid,),
                 ).fetchone()
                 if existing is None:
                     conn.execute(
@@ -546,7 +735,230 @@ class StrategyBrainDB:
             finally:
                 conn.close()
         self.get_brain_snapshot()
+        if notify_change:
+            try:
+                from services.system_change_alerts import (
+                    build_param_diff,
+                    notify_system_change,
+                )
+
+                prev_status = str(existing["status"] or "") if existing is not None else None
+                try:
+                    prev_cfg = (
+                        json.loads(existing["config_json"] or "{}")
+                        if existing is not None
+                        else {}
+                    )
+                except Exception:
+                    prev_cfg = {}
+                new_cfg = dict(config or {})
+                behaviour_changed = (
+                    prev_status is not None
+                    and (prev_status != st or prev_cfg != new_cfg)
+                ) or (prev_status is None and st == "ACTIVE")
+                if behaviour_changed:
+                    notify_system_change(
+                        event_type=(
+                            "STRATEGY_REGISTERED_ACTIVE"
+                            if prev_status is None
+                            else "STRATEGY_CONFIG_UPDATED"
+                        ),
+                        trigger_source="Strategy Brain Registry",
+                        old_strategy=sid if prev_status else "n/a",
+                        new_strategy=sid,
+                        status=st,
+                        impact_summary=(
+                            f"Strategy {sid} is now {st}; behaviour changes only "
+                            "for new entries, open positions keep Guardian SL/TP."
+                        ),
+                        param_diff=build_param_diff(prev_cfg, new_cfg, max_items=24),
+                        reason=(
+                            f"Strategy registry {('created' if prev_status is None else 'updated')} "
+                            f"with status {st}."
+                        ),
+                        metadata={"display_name": display_name, "prior_status": prev_status},
+                    )
+            except Exception as exc:  # pragma: no cover - never block registration
+                logger.debug("strategy registration change alert skipped: %s", exc)
+
+        try:
+            from services.system_change_alerts import notify_panel_strategy_change
+
+            notify_panel_strategy_change(
+                active_strategy_id=sid if st == "ACTIVE" else "",
+                from_strategy_id=None,
+                reason=f"strategy registry {('created' if existing is None else 'updated')} (status={st})",
+                event_type=(
+                    "STRATEGY_REGISTERED_ACTIVE" if st == "ACTIVE" else "STRATEGY_REGISTRY_UPDATED"
+                ),
+                source="strategy_brain_db.register_strategy",
+            )
+        except Exception as exc:  # pragma: no cover - never block registration
+            logger.debug("panel strategy registration ping skipped: %s", exc)
         return self.get_strategy(sid) or {}
+
+    # ------------------------------------------------------------------ #
+    # Micro-scalp (strategy_a/b/c) registration + router state
+    # ------------------------------------------------------------------ #
+    def register_micro_scalp_strategies(
+        self,
+        *,
+        start_strategy_id: str = "strategy_c",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Idempotently register ``strategy_a/b/c`` micro-scalpers.
+
+        First run archives the previous ``strategy_b`` / ``strategy_c`` rows (with their
+        stats) as ``legacy_strategy_b`` / ``legacy_strategy_c`` (STOPPED) and activates
+        ``start_strategy_id``. Later runs only refresh configs and keep live stats / status.
+        """
+        from services.micro_scalp_strategies import DEFAULT_CONFIGS
+
+        ts = now_utc3_iso()
+        migrated = False
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                rows = {
+                    r["strategy_id"]: r
+                    for r in conn.execute("SELECT * FROM strategies").fetchall()
+                }
+
+                def _is_micro(r: sqlite3.Row | None) -> bool:
+                    if r is None:
+                        return False
+                    try:
+                        return bool(json.loads(r["config_json"] or "{}").get("micro_scalp"))
+                    except Exception:
+                        return False
+
+                need = force or not all(_is_micro(rows.get(k)) for k in DEFAULT_CONFIGS)
+                if need:
+                    for sid in ("strategy_b", "strategy_c"):
+                        old = rows.get(sid)
+                        if old is not None and not _is_micro(old):
+                            legacy = f"legacy_{sid}"
+                            if legacy not in rows:
+                                conn.execute(
+                                    """
+                                    INSERT INTO strategies (
+                                        strategy_id, display_name, status, config_json, is_ab_candidate,
+                                        trades_count, wins, losses, gross_pnl_usdt, net_pnl_usdt, fees_usdt,
+                                        max_drawdown_usdt, exit_reasons_json, started_at_utc3, stopped_at_utc3,
+                                        stop_reason, updated_at_utc3
+                                    ) VALUES (?, ?, 'STOPPED', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        legacy, f"[legacy] {old['display_name']}", old["config_json"],
+                                        old["trades_count"], old["wins"], old["losses"],
+                                        old["gross_pnl_usdt"], old["net_pnl_usdt"], old["fees_usdt"],
+                                        old["max_drawdown_usdt"], old["exit_reasons_json"],
+                                        old["started_at_utc3"], ts,
+                                        "archived: replaced by micro-scalp " + sid, ts,
+                                    ),
+                                )
+                    prev_active = conn.execute(
+                        "SELECT active_strategy_id FROM strategy_brain_control WHERE id = 1"
+                    ).fetchone()
+                    prev_active_id = prev_active["active_strategy_id"] if prev_active else None
+                    for sid, factory in DEFAULT_CONFIGS.items():
+                        cfg = factory()
+                        status = "ACTIVE" if sid == start_strategy_id else "STANDBY"
+                        if rows.get(sid) is None:
+                            conn.execute(
+                                """INSERT INTO strategies (strategy_id, display_name, status, config_json,
+                                   is_ab_candidate, started_at_utc3, updated_at_utc3)
+                                   VALUES (?, ?, ?, ?, 1, ?, ?)""",
+                                (sid, cfg["display_name"], status, json.dumps(cfg, sort_keys=True),
+                                 ts if status == "ACTIVE" else None, ts),
+                            )
+                        else:
+                            conn.execute(
+                                """UPDATE strategies SET display_name = ?, status = ?, config_json = ?,
+                                   is_ab_candidate = 1, trades_count = 0, wins = 0, losses = 0,
+                                   gross_pnl_usdt = 0.0, net_pnl_usdt = 0.0, fees_usdt = 0.0,
+                                   max_drawdown_usdt = 0.0, exit_reasons_json = '{}',
+                                   started_at_utc3 = ?, stopped_at_utc3 = NULL, stop_reason = NULL,
+                                   updated_at_utc3 = ? WHERE strategy_id = ?""",
+                                (cfg["display_name"], status, json.dumps(cfg, sort_keys=True),
+                                 ts if status == "ACTIVE" else None, ts, sid),
+                            )
+                    if prev_active_id and prev_active_id not in DEFAULT_CONFIGS:
+                        conn.execute(
+                            "UPDATE strategies SET status = 'STOPPED', stopped_at_utc3 = ?, stop_reason = ?, "
+                            "updated_at_utc3 = ? WHERE strategy_id = ? AND status = 'ACTIVE'",
+                            (ts, "micro-scalp migration", ts, prev_active_id),
+                        )
+                    conn.execute(
+                        "UPDATE strategy_brain_control SET execution_mode = 'SINGLE_ACTIVE', "
+                        "active_strategy_id = ?, ab_window_hours = NULL, ab_started_at_utc3 = NULL, "
+                        "ab_ends_at_utc3 = NULL, updated_at_utc3 = ? WHERE id = 1",
+                        (start_strategy_id, ts),
+                    )
+                    conn.execute(
+                        """INSERT INTO strategy_switch_audit (switched_at_utc3, from_strategy_id,
+                           to_strategy_id, execution_mode, reason, snapshot_json)
+                           VALUES (?, ?, ?, 'SINGLE_ACTIVE', ?, '{}')""",
+                        (ts, prev_active_id, start_strategy_id,
+                         "micro-scalp registration: legacy strategy_b/c archived"),
+                    )
+                    migrated = True
+                else:
+                    # refresh params only (keeps stats + status)
+                    for sid, factory in DEFAULT_CONFIGS.items():
+                        cfg = factory()
+                        conn.execute(
+                            "UPDATE strategies SET config_json = ?, display_name = ?, updated_at_utc3 = ? "
+                            "WHERE strategy_id = ?",
+                            (json.dumps(cfg, sort_keys=True), cfg["display_name"], ts, sid),
+                        )
+                conn.execute(
+                    "INSERT OR IGNORE INTO micro_switch_state (id, last_switch_ts, last_reason, cooldown_until) "
+                    "VALUES (1, ?, ?, 0)",
+                    (datetime.now(timezone.utc).timestamp() if migrated else 0.0,
+                     "registration" if migrated else None),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        snap = self.get_brain_snapshot()
+        logger.info("MICRO_STRATEGIES_REGISTERED | migrated={} active={}", migrated, snap.get("active_strategy_id"))
+        return {"migrated": migrated, "active_strategy_id": snap.get("active_strategy_id")}
+
+    def get_micro_switch_state(self) -> dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                r = conn.execute("SELECT * FROM micro_switch_state WHERE id = 1").fetchone()
+                return dict(r) if r else {"last_switch_ts": 0.0, "last_reason": None, "cooldown_until": 0.0}
+            finally:
+                conn.close()
+
+    def save_micro_switch_state(
+        self, *, last_switch_ts: float, last_reason: str, cooldown_until: float, decision: dict[str, Any] | None = None
+    ) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """INSERT INTO micro_switch_state (id, last_switch_ts, last_reason, cooldown_until, last_decision_json)
+                       VALUES (1, ?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET last_switch_ts = excluded.last_switch_ts,
+                         last_reason = excluded.last_reason, cooldown_until = excluded.cooldown_until,
+                         last_decision_json = excluded.last_decision_json""",
+                    (float(last_switch_ts), str(last_reason), float(cooldown_until),
+                     json.dumps(decision or {}, sort_keys=True, default=str)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
     @staticmethod
     def _row_to_strategy(row: sqlite3.Row) -> dict[str, Any]:
@@ -613,7 +1025,7 @@ class StrategyBrainDB:
                 self._last_snapshot = copy.deepcopy(snap)
                 return snap
         except sqlite3.Error as exc:
-            logger.warning("BRAIN_SQLITE_READ_FALLBACK | error={}", exc)
+            logger.warning(f"BRAIN_SQLITE_READ_FALLBACK | error={exc}")
             with self._lock:
                 if self._last_snapshot is not None:
                     fallback = copy.deepcopy(self._last_snapshot)
@@ -673,6 +1085,117 @@ class StrategyBrainDB:
                         return False, str(cfg.get("long_entries_block_reason") or "long_entries_disabled_downtrend")
                     return False, f"side_disabled:{s_norm}"
         return True, "OK"
+
+    def set_execution_mode(self, mode: str) -> None:
+        """Update ``strategy_brain_control.execution_mode`` (e.g. PARALLEL_ISOLATED)."""
+        m = str(mode or "").strip().upper()
+        if m not in VALID_EXECUTION_MODES:
+            raise ValueError(f"Invalid execution_mode: {mode}")
+        ts = now_utc3_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE strategy_brain_control SET execution_mode = ?, updated_at_utc3 = ? WHERE id = 1",
+                    (m, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        logger.info("STRATEGY_EXECUTION_MODE_SET | mode={} | ts={}", m, ts)
+
+    def set_strategy_status(
+        self,
+        strategy_id: str,
+        status: str,
+        *,
+        reason: str = "",
+    ) -> None:
+        """Set one strategy's lifecycle status without touching any other row."""
+        sid = str(strategy_id or "").strip()
+        st = str(status or "").strip().upper()
+        if not sid:
+            raise ValueError("strategy_id is required")
+        if st not in VALID_STRATEGY_STATUSES:
+            raise ValueError(f"Invalid strategy status: {status}")
+        ts = now_utc3_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE strategies SET status = ?, stop_reason = ?, updated_at_utc3 = ? "
+                    "WHERE strategy_id = ?",
+                    (st, str(reason or "")[:500], ts, sid),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        logger.info("STRATEGY_STATUS_SET | {} -> {} | reason={}", sid, st, reason or "")
+
+    def pause_strategy(self, strategy_id: str, *, reason: str = "") -> None:
+        """Mark ONE strategy node SELF_PAUSED_AUDIT (never touches other nodes)."""
+        sid = str(strategy_id or "").strip()
+        if not sid:
+            raise ValueError("strategy_id is required")
+        ts = now_utc3_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT status FROM strategies WHERE strategy_id = ?", (sid,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown strategy_id: {sid}")
+                conn.execute(
+                    "UPDATE strategies SET status = 'SELF_PAUSED_AUDIT', "
+                    "stopped_at_utc3 = ?, stop_reason = ?, updated_at_utc3 = ? WHERE strategy_id = ?",
+                    (ts, str(reason or "self_audit_halt")[:500], ts, sid),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        logger.info("STRATEGY_NODE_PAUSED | {} | reason={}", sid, reason)
+
+    def record_node_lesson(
+        self, strategy_id: str, diagnosis: str, metrics: dict[str, Any] | None = None
+    ) -> None:
+        """Persist a forensic self-audit lesson for one node (isolated lessons table)."""
+        sid = str(strategy_id or "").strip()
+        ts = now_utc3_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS node_audit_lessons (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        strategy_id TEXT NOT NULL,
+                        diagnosis TEXT NOT NULL,
+                        metrics_json TEXT NOT NULL DEFAULT '{}',
+                        recorded_at_utc3 TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO node_audit_lessons (strategy_id, diagnosis, metrics_json, recorded_at_utc3) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        sid,
+                        str(diagnosis or "")[:1000],
+                        json.dumps(metrics or {}, sort_keys=True, default=str),
+                        ts,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
     def record_trade_result(
         self,
@@ -762,6 +1285,7 @@ class StrategyBrainDB:
         *,
         ab_window_hours: float | None = None,
         now_utc: datetime | None = None,
+        notify_change: bool = True,
     ) -> dict[str, Any]:
         """Atomically stop ``stop_strategy_id`` and activate ``start_strategy_id``.
 
@@ -884,7 +1408,7 @@ class StrategyBrainDB:
             try:
                 cb(stop_id, start_id, exec_mode)
             except Exception as exc:
-                logger.warning("BRAIN_SQLITE_SWITCH_CALLBACK_ERROR | error={}", exc)
+                logger.warning(f"BRAIN_SQLITE_SWITCH_CALLBACK_ERROR | error={exc}")
 
         logger.info(
             "BRAIN_SQLITE_SWITCH | Stopped={} | Active={} | Mode={}",
@@ -892,6 +1416,52 @@ class StrategyBrainDB:
             start_id,
             exec_mode,
         )
+
+        # Immediately refresh the panel's live strategy banner.
+        try:
+            from services.system_change_alerts import notify_panel_strategy_change
+
+            notify_panel_strategy_change(
+                active_strategy_id=start_id,
+                from_strategy_id=stop_id,
+                reason=str(reason or "strategy switch"),
+                event_type="STRATEGY_SWITCH",
+                source="strategy_brain_db.stop_and_switch_strategy",
+                execution_mode=exec_mode,
+                timestamp_utc3=ts,
+            )
+        except Exception as exc:  # pragma: no cover - never block a switch
+            logger.debug("panel strategy switch ping skipped: %s", exc)
+
+        if notify_change:
+            try:
+                from services.system_change_alerts import (
+                    build_param_diff,
+                    notify_system_change,
+                )
+
+                strategies = snap.get("strategies") or {}
+                from_cfg = (strategies.get(stop_id or "") or {}).get("config") or {}
+                to_cfg = (strategies.get(start_id) or {}).get("config") or {}
+                notify_system_change(
+                    event_type="STRATEGY_SWITCH",
+                    trigger_source="Strategy Brain | Manual/Callback Switch",
+                    old_strategy=stop_id or "n/a",
+                    new_strategy=start_id,
+                    status="ACTIVE",
+                    impact_summary=(
+                        f"New entries now follow {start_id}; existing open positions "
+                        "and their reduce-only SL/TP remain untouched."
+                    ),
+                    param_diff=build_param_diff(from_cfg, to_cfg, max_items=24),
+                    reason=str(reason or "strategy switch"),
+                    metadata={
+                        "execution_mode": exec_mode,
+                        "ab_window_hours": ab_window_hours,
+                    },
+                )
+            except Exception as exc:  # pragma: no cover - never block a switch
+                logger.debug("strategy switch change alert skipped: %s", exc)
         return snap
 
 

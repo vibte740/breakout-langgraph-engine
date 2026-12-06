@@ -170,6 +170,7 @@ class OpportunityHunter:
         self.restarts = 0
         self._candidates: list[Any] = []
         self._candidates_ts = 0.0
+        self._scan_cursor = 0
         self._opened_ts: dict[str, float] = {}
         self._last_active_strategy_id: str | None = None
         self._active_strategy_config: dict[str, Any] = {}
@@ -185,7 +186,7 @@ class OpportunityHunter:
         self._opened_ts.clear()
         self._last_active_strategy_id = new_id
         logger.info(
-            "HUNTER_STRATEGY_SWITCH_SYNC | old={} | new={} | mode={} | cleared_entry_locks=True",
+            "HUNTER_STRATEGY_SWITCH_SYNC | old=%s | new=%s | mode=%s | cleared_entry_locks=True",
             old_id or "NONE",
             new_id,
             mode,
@@ -403,13 +404,22 @@ class OpportunityHunter:
                 float(getattr(self.settings, "hunter_symbol_cooldown_seconds", 600.0) or 600.0),
                 policy_cooldown_min * 60.0,
             )
-            scan_list = [
+            eligible_now = [
                 cand
                 for cand in candidates
                 if deficit.get(str(getattr(cand, "exchange", "") or "").lower(), 0) > 0
                 and (now - self._opened_ts.get(str(getattr(cand, "perp_ticker", "")), 0.0))
                 >= cooldown
-            ][:max_scan]
+            ]
+            # Rotate through the full eligible universe instead of pinning the
+            # hunter to the same first N symbols on every tick.
+            if max_scan > 0 and len(eligible_now) > max_scan:
+                start = self._scan_cursor % len(eligible_now)
+                scan_list = (eligible_now + eligible_now)[start:start + max_scan]
+                self._scan_cursor = (start + max_scan) % len(eligible_now)
+            else:
+                scan_list = eligible_now
+                self._scan_cursor = 0
             semaphore = asyncio.Semaphore(concurrency)
 
             async def _bounded_eval(cand: Any, *, aggressive_flat: bool) -> Any:
@@ -842,8 +852,15 @@ class OpportunityHunter:
             return list(self._candidates)
         try:
             market_service = await self.get_market_service()
+            exchanges = getattr(market_service, "_exchanges", {}) or {}
+            if not exchanges and hasattr(market_service, "_init_exchange"):
+                # Boot race / transient init failure: initialize the public
+                # CCXT clients before universe discovery so symbols are not
+                # rejected with "no active PERPETUAL contract on []".
+                await market_service._init_exchange()
+                exchanges = getattr(market_service, "_exchanges", {}) or {}
             raw_candidates = await self._universe_service.get_eligible_perpetual_coins(
-                exchanges=getattr(market_service, "_exchanges", {}),
+                exchanges=exchanges,
                 market_service=market_service,
             )
             from services.risk_guards import (
@@ -872,12 +889,18 @@ class OpportunityHunter:
     async def _fetch_bundle(self, candidate: Any) -> tuple[list, list, list]:
         market_service = await self.get_market_service()
         symbol = str(getattr(candidate, "perp_ccxt", "") or "")
-        raw5, raw15, raw1h = await asyncio.gather(
-            market_service.fetch_ohlcv(symbol, "5m", 160),
-            market_service.fetch_ohlcv(symbol, "15m", 160),
-            market_service.fetch_ohlcv(symbol, "1h", 160),
-            return_exceptions=True,
-        )
+        try:
+            raw5, raw15, raw1h = await asyncio.wait_for(
+                asyncio.gather(
+                    market_service.fetch_ohlcv(symbol, "5m", 160),
+                    market_service.fetch_ohlcv(symbol, "15m", 160),
+                    market_service.fetch_ohlcv(symbol, "1h", 160),
+                    return_exceptions=True,
+                ),
+                timeout=12.0,
+            )
+        except Exception:
+            return [], [], []
         return (
             raw5 if isinstance(raw5, list) else [],
             raw15 if isinstance(raw15, list) else [],

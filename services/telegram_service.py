@@ -3,13 +3,21 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
 import html
+import json
 import logging
 import os
 import sqlite3
+import time
 from typing import Any
 import urllib.parse
+
+from services.system_change_alerts import (
+    format_param_diff_lines,
+    normalize_param_diff,
+)
 
 import httpx
 
@@ -190,6 +198,114 @@ def format_strategy_switch_hint_message(
     )
 
 
+def _timestamps(ts: str | None = None) -> tuple[str, str]:
+    """Return ``(UTC, UTC+3)`` strings for an ISO input or now."""
+    dt: datetime
+    if ts:
+        try:
+            dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            dt = datetime.now(timezone.utc)
+    else:
+        dt = datetime.now(timezone.utc)
+    utc = dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    utc3 = dt.astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M:%S UTC+3")
+    return utc, utc3
+
+
+def format_system_change_alert_message(
+    *,
+    event_type: str,
+    trigger_source: str,
+    old_strategy: str | None = None,
+    new_strategy: str | None = None,
+    status: str | None = None,
+    impact_summary: str = "",
+    param_diff: dict[str, Any] | None = None,
+    reason: str = "",
+    metadata: dict[str, Any] | None = None,
+    timestamp_utc: str | None = None,
+) -> str:
+    """Render the mandatory, fully transparent system/strategy change alert."""
+    esc = html.escape
+    utc_txt, utc3_txt = _timestamps(timestamp_utc)
+    old_txt = str(old_strategy or "n/a").strip() or "n/a"
+    new_txt = str(new_strategy or "n/a").strip() or "n/a"
+    if old_txt != new_txt:
+        strategy_txt = f"{esc(old_txt)} ➡️ {esc(new_txt)}"
+    elif new_txt.lower() not in {"n/a", "none", ""}:
+        strategy_txt = f"{esc(new_txt)} <i>(unchanged strategy; policy mutated in place)</i>"
+    else:
+        strategy_txt = "n/a"
+    status_txt = esc(str(status or "ACTIVE"))[:80]
+    impact_txt = esc(str(impact_summary or "Live execution parameters were updated.").strip())[:700]
+    reason_txt = esc(str(reason or "No diagnosis supplied.").strip())[:1200]
+    diff_lines = [
+        esc(line) for line in format_param_diff_lines(param_diff, max_items=24)
+    ]
+
+    lines = [
+        "🚨 <b>SYSTEM &amp; STRATEGY CHANGE ALERT</b>",
+        f"• <b>Event:</b> {esc(str(event_type or 'SYSTEM_CHANGE'))[:160]}",
+        f"• <b>Trigger / Source:</b> {esc(str(trigger_source or 'SYSTEM'))[:240]}",
+        f"• <b>Strategy Change:</b> {strategy_txt} (Status: <b>{status_txt}</b>)",
+        f"• <b>Execution Impact:</b> {impact_txt}",
+        "• <b>Key Parameter Diff (Before ➡️ After):</b>",
+        *diff_lines,
+        f"• <b>AI / System Diagnosis (Why):</b> {reason_txt}",
+    ]
+    if metadata:
+        try:
+            meta_txt = json.dumps(dict(metadata), sort_keys=True, default=str)
+            if len(meta_txt) > 600:
+                meta_txt = meta_txt[:580] + "…"
+            lines.append(f"• <b>Context:</b> <code>{esc(meta_txt)}</code>")
+        except (TypeError, ValueError):
+            pass
+    lines.append(f"• <b>Timestamp (UTC / UTC+3):</b> {esc(utc_txt)} | {esc(utc3_txt)}")
+    return "\n".join(lines)
+
+
+def chunk_system_change_message(text: str, max_chars: int = 3800) -> list[str]:
+    """Split an HTML alert into Telegram-safe chunks at line boundaries."""
+    limit = max(500, min(int(max_chars or 3800), TELEGRAM_MAX_LEN - 100))
+    if len(text) <= limit:
+        return [text]
+
+    budget = max(300, limit - 140)
+    chunks: list[str] = []
+    buf: list[str] = []
+    size = 0
+    for raw_line in text.splitlines():
+        line = raw_line
+        if len(line) > budget:
+            line = line[: budget - 1] + "…"
+        added = len(line) + (1 if buf else 0)
+        if buf and size + added > budget:
+            chunks.append("\n".join(buf))
+            buf, size = [], 0
+            added = len(line)
+        buf.append(line)
+        size += added
+    if buf:
+        chunks.append("\n".join(buf))
+
+    total = len(chunks)
+    if total <= 1:
+        return chunks or [text[:limit]]
+    out: list[str] = []
+    for idx, body in enumerate(chunks, start=1):
+        if idx == 1:
+            out.append(body)
+        else:
+            out.append(
+                f"<i>↪️ System change alert (continued {idx}/{total})</i>\n{body}"
+            )
+    return out
+
+
 def format_status_heartbeat_message(
     *,
     engine_status: str,
@@ -345,6 +461,7 @@ class TelegramService:
         self._sent_keys: OrderedDict[str, bool] = OrderedDict()
         self._max_dedup_keys = max_dedup_keys
         self._dedup_store: TelegramDedupStore | None = dedup_store
+        self._system_change_sent: OrderedDict[str, float] = OrderedDict()
 
     def get_dedup_store(self) -> TelegramDedupStore:
         """Return the persistent dedup store (lazily created on first send)."""
@@ -714,6 +831,102 @@ class TelegramService:
             )
         except Exception as e:
             logger.warning(f"send_strategy_switch_hint failed (non-blocking): {e}")
+            return False
+
+    async def send_system_change_alert(
+        self,
+        *,
+        event_type: str,
+        trigger_source: str,
+        old_strategy: str | None = None,
+        new_strategy: str | None = None,
+        status: str | None = None,
+        impact_summary: str = "",
+        param_diff: dict[str, Any] | None = None,
+        reason: str = "",
+        metadata: dict[str, Any] | None = None,
+        timestamp_utc: str | None = None,
+        dedup_seconds: float | None = None,
+        force: bool = False,
+        symbol: str = "SYSTEM",
+        side: str = "UPDATE",
+        order_id: str | None = None,
+    ) -> bool:
+        """Send + audit the mandatory SYSTEM & STRATEGY CHANGE ALERT.
+
+        * HTML escaping for every dynamic value.
+        * Automatic chunking when the rendered alert exceeds the configured
+          limit (default 3800 chars, below Telegram's 4096 hard cap).
+        * Short-window deduplication of identical payloads so a retry loop or
+          double callback cannot spam the operator.
+        * ``telegram_logs`` audit row via :meth:`send_html_messages`.
+        """
+        try:
+            normalized_diff = normalize_param_diff(param_diff)
+            canonical = {
+                "event": str(event_type or ""),
+                "trigger": str(trigger_source or ""),
+                "old": str(old_strategy or ""),
+                "new": str(new_strategy or ""),
+                "status": str(status or ""),
+                "impact": str(impact_summary or ""),
+                "diff": normalized_diff,
+                "reason": str(reason or ""),
+            }
+            key = hashlib.sha1(
+                json.dumps(canonical, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()
+
+            ttl = (
+                float(dedup_seconds)
+                if dedup_seconds is not None
+                else float(
+                    getattr(self.settings, "telegram_system_change_dedup_seconds", 180.0)
+                    or 180.0
+                )
+            )
+            ttl = max(0.0, ttl)
+            now_mono = time.monotonic()
+            for old_key, sent_at in list(self._system_change_sent.items()):
+                if now_mono - sent_at > ttl:
+                    self._system_change_sent.pop(old_key, None)
+            last = self._system_change_sent.get(key)
+            if not force and last is not None and (now_mono - last) < ttl:
+                logger.debug("Skipping duplicate system change alert (%s)", event_type)
+                return False
+
+            text = format_system_change_alert_message(
+                event_type=event_type,
+                trigger_source=trigger_source,
+                old_strategy=old_strategy,
+                new_strategy=new_strategy,
+                status=status,
+                impact_summary=impact_summary,
+                param_diff=normalized_diff,
+                reason=reason,
+                metadata=metadata,
+                timestamp_utc=timestamp_utc,
+            )
+            max_chars = int(
+                getattr(self.settings, "telegram_system_change_max_chars", 3800) or 3800
+            )
+            messages = chunk_system_change_message(text, max_chars)
+            sent = await self.send_html_messages(
+                messages,
+                symbol=str(symbol or "SYSTEM").upper(),
+                side=str(side or "UPDATE").upper(),
+                order_id=(
+                    order_id
+                    or f"system_change:{str(event_type or 'event')[:40]}:{key[:12]}"
+                )[:120],
+            )
+            if sent:
+                self._system_change_sent[key] = now_mono
+                while len(self._system_change_sent) > self._max_dedup_keys:
+                    self._system_change_sent.popitem(last=False)
+            return bool(sent)
+        except Exception as e:
+            logger.warning(f"send_system_change_alert failed (non-blocking): {e}")
             return False
 
     async def send_status_heartbeat(

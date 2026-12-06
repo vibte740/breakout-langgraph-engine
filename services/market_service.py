@@ -7,6 +7,7 @@ exchange-wide backoff that serves stale cache instead of retrying.
 """
 import asyncio
 import logging
+import os
 import re
 import time
 from contextlib import asynccontextmanager
@@ -23,6 +24,7 @@ TICKER_TTL_SECONDS = 30.0
 PACE_CONCURRENCY = 2
 PACE_SECONDS = 0.35
 RATE_LIMIT_BACKOFF_SECONDS = 120.0
+OHLCV_REQUEST_TIMEOUT_SECONDS = float(os.getenv("OHLCV_REQUEST_TIMEOUT_SECONDS", "12") or 12.0)
 OHLCV_TTL_SECONDS = {
     "1m": 15.0,
     "3m": 20.0,
@@ -306,19 +308,62 @@ class MarketService:
         logger.info(f"Selected top {len(top_symbols)} trending USDT pairs across {list(self._exchanges.keys())}")
         return top_symbols
 
-    def _iter_exchanges_for_symbol(self, symbol: str) -> list[tuple[str, ccxt.Exchange, str]]:
+    def _order_exchange_ids(self, preferred: str | None = None) -> list[str]:
+        out: list[str] = []
+        pref = str(preferred or "").strip().lower()
+        if pref and pref in self._exchanges:
+            out.append(pref)
+        for ex_id in (self.settings.get_enabled_exchanges() or []):
+            if ex_id in self._exchanges and ex_id not in out:
+                out.append(ex_id)
+        for ex_id in self._exchanges:
+            if ex_id not in out:
+                out.append(ex_id)
+        return out
+
+    @staticmethod
+    def _resolve_client_symbol(client: ccxt.Exchange, symbol: str) -> str | None:
+        """Resolve a raw ticker (``BTCUSDT``) or unified symbol for one exchange."""
+        raw = str(symbol or "").strip()
+        if not raw:
+            return None
+        markets = getattr(client, "markets", None) or {}
+        variants: list[str] = []
+        upper = raw.upper()
+        if "/" in raw or ":" in raw:
+            variants.append(raw)
+        elif upper.endswith("USDT") and len(upper) > 4:
+            base = upper[:-4]
+            variants.extend([f"{base}/USDT:USDT", f"{base}/USDT", raw])
+        else:
+            variants.append(raw)
+        for candidate in variants:
+            if candidate in markets:
+                return candidate
+        # Some exchanges expose a different unified quote/settle pair; fall
+        # back to the exchange's market id (BTCUSDT -> BTC/USDT:USDT).
+        for market in markets.values():
+            try:
+                if str(market.get("id") or "").upper() == upper:
+                    return str(market.get("symbol") or "") or None
+            except Exception:
+                continue
+        return None
+
+    def _iter_exchanges_for_symbol(
+        self,
+        symbol: str,
+        exchange_id: str | None = None,
+    ) -> list[tuple[str, ccxt.Exchange, str]]:
         """Return matching (exchange_id, client, resolved_symbol) candidates in priority order."""
-        prefer_swap = self.settings.exchange_market_type in ("swap", "future") and ":" not in symbol
         candidates: list[tuple[str, ccxt.Exchange, str]] = []
-        for ex_id, client in self._exchanges.items():
-            markets = client.markets or {}
-            swap_sym = f"{symbol}:USDT"
-            if prefer_swap and swap_sym in markets:
-                candidates.append((ex_id, client, swap_sym))
-            elif symbol in markets:
-                candidates.append((ex_id, client, symbol))
-            elif swap_sym in markets:
-                candidates.append((ex_id, client, swap_sym))
+        for ex_id in self._order_exchange_ids(exchange_id):
+            client = self._exchanges.get(ex_id)
+            if client is None:
+                continue
+            resolved = self._resolve_client_symbol(client, symbol)
+            if resolved:
+                candidates.append((ex_id, client, resolved))
         return candidates
 
     async def fetch_ohlcv(
@@ -326,16 +371,25 @@ class MarketService:
         symbol: str,
         timeframe: str,
         limit: int = 100,
+        exchange_id: str | None = None,
     ) -> list[list[float]]:
-        """Fetch OHLCV candles for a symbol, falling back across enabled exchanges."""
+        """Fetch OHLCV candles for a symbol, falling back across enabled exchanges.
+
+        ``exchange_id`` pins the request to the coin's source broker so a
+        BINANCE universe row is never silently served BYBIT candles.
+        """
+        preferred = str(exchange_id or "").strip().lower() or None
         # Attempt recovery of an exchange that failed its initial handshake
         # (e.g. a residual 418 ban at boot) without restarting the process.
-        for ex_id in (self.settings.get_enabled_exchanges() or []):
-            if ex_id not in self._exchanges:
+        for ex_id in ([preferred] if preferred else []) + list(self.settings.get_enabled_exchanges() or []):
+            if ex_id and ex_id not in self._exchanges:
                 await self._ensure_exchange(ex_id)
-        candidates = self._iter_exchanges_for_symbol(symbol)
+        candidates = self._iter_exchanges_for_symbol(symbol, preferred)
         if not candidates and self._exchange:
-            candidates = [(next(iter(self._exchanges.keys()), self.settings.exchange_id), self._exchange, symbol)]
+            fallback_ex = next(iter(self._exchanges.keys()), self.settings.exchange_id)
+            fallback_client = self._exchanges.get(fallback_ex) or self._exchange
+            fallback_symbol = self._resolve_client_symbol(fallback_client, symbol) or symbol
+            candidates = [(fallback_ex, fallback_client, fallback_symbol)]
         ttl = OHLCV_TTL_SECONDS.get(timeframe, 60.0)
         for ex_id, client, resolved_symbol in candidates:
             key = (ex_id, resolved_symbol, timeframe)
@@ -351,11 +405,23 @@ class MarketService:
             async with self._semaphore:
                 await self._pace(ex_id)
                 try:
-                    ohlcv = await client.fetch_ohlcv(
-                        symbol=resolved_symbol,
-                        timeframe=timeframe,
-                        limit=limit,
+                    ohlcv = await asyncio.wait_for(
+                        client.fetch_ohlcv(
+                            symbol=resolved_symbol,
+                            timeframe=timeframe,
+                            limit=limit,
+                        ),
+                        timeout=OHLCV_REQUEST_TIMEOUT_SECONDS,
                     )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "OHLCV_TIMEOUT | %s %s %s on %s after %.1fs",
+                        symbol, resolved_symbol, timeframe, ex_id,
+                        OHLCV_REQUEST_TIMEOUT_SECONDS,
+                    )
+                    if cached:
+                        return cached[1]
+                    continue
                 except Exception as e:
                     if _looks_rate_limited(e):
                         self.arm_backoff(ex_id, e)
@@ -371,6 +437,42 @@ class MarketService:
                 self._ohlcv_cache[key] = (self._now(), ohlcv)
                 return ohlcv
         return []
+
+    async def fetch_last_price(
+        self,
+        symbol: str,
+        exchange_id: str | None = None,
+    ) -> float:
+        """Return the exact live last/mark price for a symbol.
+
+        The order_list consumer uses this at execution time so a queued setup is
+        re-anchored to the market at that millisecond instead of a stale entry.
+        """
+        candidates = self._iter_exchanges_for_symbol(symbol, exchange_id)
+        for ex_id, _client, resolved_symbol in candidates:
+            tickers = await self.fetch_tickers(ex_id)
+            ticker = (tickers or {}).get(resolved_symbol)
+            if not isinstance(ticker, dict):
+                continue
+            for key in ("last", "mark", "close", "mid", "ask", "bid"):
+                try:
+                    price = float(ticker.get(key) or 0.0)
+                except (TypeError, ValueError):
+                    price = 0.0
+                if price > 0:
+                    return price
+            bid = float(ticker.get("bid") or 0.0)
+            ask = float(ticker.get("ask") or 0.0)
+            if bid > 0 and ask > 0:
+                return (bid + ask) / 2.0
+        # Fallback: newest closed 1m candle close.
+        try:
+            rows = await self.fetch_ohlcv(symbol, "1m", 2, exchange_id=exchange_id)
+            if rows:
+                return float(rows[-1][4])
+        except Exception:
+            pass
+        return 0.0
 
     async def fetch_spread_pct(
         self, symbol: str, market_type: str = "futures"

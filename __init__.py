@@ -1,5 +1,5 @@
 """Breakout LangGraph Engine - Hybrid Deterministic + AI Gatekeeper Trading System."""
-__version__ = "1.0.0"
+__version__ = "1.6.0"
 __author__ = "Senior Quantitative Systems Architect"
 
 from .config.settings import get_settings, Settings

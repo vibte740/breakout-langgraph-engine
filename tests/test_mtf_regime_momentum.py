@@ -138,8 +138,13 @@ def test_adx_and_volume_are_hard_regime_gates():
     low_vol: dict = {}
     assert strategy.detect_mtf_regime_momentum(
         _market(volume_ratio_15m=1.2), diagnostics=low_vol
+    ) is not None, "1.2x volume is normal volume and must pass the 1.0x gate"
+
+    thin_vol: dict = {}
+    assert strategy.detect_mtf_regime_momentum(
+        _market(volume_ratio_15m=0.5), diagnostics=thin_vol
     ) is None
-    assert low_vol["reason"] == "regime_volume_below_1_6x"
+    assert thin_vol["reason"] == "regime_volume_below_1_0x"
 
 
 def test_two_same_side_sls_block_direction_and_require_opposite_bos(tmp_path):

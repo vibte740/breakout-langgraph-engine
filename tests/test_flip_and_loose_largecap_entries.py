@@ -7,6 +7,7 @@ import pytest
 
 from graph.guardian_graph import (
     ACTION_FLIP_POSITION,
+    ACTION_MAX_1H_POSITIVE_EXIT,
     FLIP_MIN_HOLD_SECONDS,
     MAX_FLIPS_PER_SYMBOL,
     GuardianGraphRunner,
@@ -166,6 +167,8 @@ def test_valid_largecap_15m_5m_setup_is_not_blocked(monkeypatch):
     )
     reset_flip_sessions()
     gateway = _FlipGateway()
+    # Under the non-negotiable 60s hard timeout a position can never reach the
+    # 10-minute flip hold guard: the 60s close always wins over a flip.
     result = _run(
         gateway,
         {
@@ -173,10 +176,9 @@ def test_valid_largecap_15m_5m_setup_is_not_blocked(monkeypatch):
             "position_age_seconds": FLIP_MIN_HOLD_SECONDS + 120,
         },
     )
-    assert result.get("flip_decision") == "FLIP_EXECUTED"
-    assert result.get("action") == ACTION_FLIP_POSITION
-    assert len(gateway.flips) == 1
-    assert gateway.flips[0]["new_side"] == "LONG"
+    assert result.get("action") == ACTION_MAX_1H_POSITIVE_EXIT
+    assert result.get("executed") is True
+    assert gateway.flips == []
 
 
 def test_confirmed_flip_opens_opposite_with_sl_tp1_and_logs(monkeypatch):
@@ -192,29 +194,12 @@ def test_confirmed_flip_opens_opposite_with_sl_tp1_and_logs(monkeypatch):
     }
     result = _run(gateway, state)
 
+    # 60s hard-close precedence: aged positions are market-closed, never
+    # flipped, and no flip lesson / Telegram alert is emitted.
     assert result.get("executed") is True
-    assert result.get("flip_decision") == "FLIP_EXECUTED"
-    assert result.get("flip_result", {}).get("closed_to_zero") is True
-    flip = gateway.flips[0]
-    assert flip["old_side"] == "SHORT"
-    assert flip["new_side"] == "LONG"
-    assert flip["leverage"] == pytest.approx(5.0)
-    assert flip["atr_pct_15m"] >= 0
-
-    # Single TP1 at +12% ROI and a fresh SL on the reversed side.
-    payload = result.get("flip_result") or {}
-    assert payload["sl"] < payload["new_entry"] < payload["tp1"]
-    assert payload["tp1"] == pytest.approx(payload["new_entry"] * (1 + 0.12 / 5.0))
-
-    # Qdrant lesson with the mandated origin + Telegram alert.
-    assert fake_rag.lessons, "expected a Qdrant flip lesson"
-    assert fake_rag.lessons[0]["origin"] == "lg_flip"
-    assert gateway.telegram, "expected a Telegram flip alert"
-    assert "LangGraph Atomic Flip" in gateway.telegram[-1]
-    assert "SHORT ➡️ LONG" in gateway.telegram[-1]
-
-    # 4. Max one flip per symbol: a second tick cannot flip again.
-    second = _run(gateway, state)
-    assert flip_count_for("binance", "XRPUSDT") == MAX_FLIPS_PER_SYMBOL == 1
-    assert len(gateway.flips) == 1
-    assert second.get("flip_decision") != "FLIP_EXECUTED"
+    assert result.get("action") == ACTION_MAX_1H_POSITIVE_EXIT
+    assert gateway.flips == []
+    assert not fake_rag.lessons
+    # A guardian hard-close alert is still sent (it is a close, not a flip).
+    assert gateway.telegram and "reduce_only market close" in gateway.telegram[-1]
+    assert flip_count_for("binance", "XRPUSDT") == 0

@@ -127,6 +127,33 @@ python main.py test --cycles 5
 | `monitor` | Run continuous 30s monitor loop with hourly rescans |
 | `test` | Run test cycles with in-memory checkpointing |
 
+## Telegram Operator Controls
+
+The `@vibte_ai_bot` server-commander bot exposes the trading kill switch:
+
+| Command | Action |
+|---------|--------|
+| `/stop` | Persist a global halt, set the receiver hard gate, and market-close **all LIVE + DEMO positions** |
+| `/resume` | Clear the receiver gate + engine halt and restart scanning |
+| `/tradestatus` | Show halt state and per-broker open-position counts |
+
+How it is wired:
+
+1. `server-commander-bot` writes `data/trading_control.json` (engine halt flag),
+   posts `/internal/trading-halt` to the receiver, then calls
+   `/internal/flatten-all`.
+2. Every entry loop (`run_continuous`, `execute_trade_node`, opportunity hunter,
+   master controller, demo lab, live guardian) checks the flag and stops.
+3. The receiver independently rejects every non-reduce-only webhook while the
+   gate is set, so TradingView alerts and the supertrend scanner cannot open
+   positions either.
+4. `/resume` clears both gates; no container restart is required.
+
+The engine also ships a standalone long-polling bot
+(`services/telegram_control_bot.py`). It is disabled by default
+(`TELEGRAM_CONTROL_BOT_ENABLED=false`) because a Telegram bot token can only
+have one poller; enable it only with a dedicated bot token.
+
 ## Configuration
 
 All settings via `.env` (see `.env.example`):

@@ -76,6 +76,8 @@ ACTION_REGIME_FLIP_EXIT = "REGIME_FLIP_HARD_EXIT"
 ACTION_PROFIT_TAKE_NO_TP = "PROFIT_TAKE_NO_TP_FALLBACK"
 ACTION_TIMED_POSITIVE_EXIT = "TIMED_POSITIVE_PNL_EXIT"
 ACTION_MAX_DRAWDOWN_EXIT = "MAX_DRAWDOWN_HARD_EXIT"
+ACTION_SCALP_CONSOLIDATION_EXIT = "SCALP_CONSOLIDATION_EXIT_PLUS_0.01_ROI"
+ACTION_MAX_1H_POSITIVE_EXIT = "MAX_1H_TIMER_POSITIVE_EXIT"
 ACTION_HOLD = "HOLD_SL"
 ACTION_NONE = "NO_ACTION"
 
@@ -99,6 +101,8 @@ GUARDIAN_ACTIONS = (
     ACTION_PROFIT_TAKE_NO_TP,
     ACTION_TIMED_POSITIVE_EXIT,
     ACTION_MAX_DRAWDOWN_EXIT,
+    ACTION_SCALP_CONSOLIDATION_EXIT,
+    ACTION_MAX_1H_POSITIVE_EXIT,
 )
 
 # Router wording aliases accepted from operators / older state.
@@ -147,6 +151,8 @@ RECEIVER_ACTION: dict[str, str] = {
     ACTION_EXIT: "EXIT_ON_BOUNCE",
     ACTION_TIMED_POSITIVE_EXIT: "EXIT_ON_BOUNCE",
     ACTION_MAX_DRAWDOWN_EXIT: "EXIT_ON_BOUNCE",
+    ACTION_SCALP_CONSOLIDATION_EXIT: "EXIT_ON_BOUNCE",
+    ACTION_MAX_1H_POSITIVE_EXIT: "EXIT_ON_BOUNCE",
 }
 
 INITIAL_SL_ROI_FRACTION = 0.088
@@ -464,7 +470,7 @@ def clamp_target_sl_roi(value: Any) -> float:
 
 def _signed_percent(action: str, target_fraction: float | None) -> float | None:
     """Translate a canonical action + magnitude into a signed ROI percentage."""
-    if action in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT, ACTION_MAX_DRAWDOWN_EXIT, ACTION_HOLD, ACTION_NONE}:
+    if action in {ACTION_EXIT, ACTION_REGIME_FLIP_EXIT, ACTION_PROFIT_TAKE_NO_TP, ACTION_TIMED_POSITIVE_EXIT, ACTION_MAX_DRAWDOWN_EXIT, ACTION_SCALP_CONSOLIDATION_EXIT, ACTION_MAX_1H_POSITIVE_EXIT, ACTION_HOLD, ACTION_NONE}:
         return None
     if target_fraction is None:
         return None
@@ -533,6 +539,10 @@ def _badge_for(action: str, state: GuardianState) -> str:
         return f"💰 Profit Take Fallback | No TP attached at {roi:+.2f}% ROI"
     if action == ACTION_TIMED_POSITIVE_EXIT:
         return f"⏱️ Timed Positive-PnL Exit | Locking profit at {roi:+.2f}% ROI"
+    if action == ACTION_SCALP_CONSOLIDATION_EXIT:
+        return f"⏱️ Stagnation Exit | >25m consolidation close at {roi:+.2f}% ROI"
+    if action == ACTION_MAX_1H_POSITIVE_EXIT:
+        return f"⏱️ >1h Hard Cap | Instant +ROI exit at {roi:+.2f}% ROI"
     if action == ACTION_MAX_DRAWDOWN_EXIT:
         return f"🚨 Max Drawdown Hard Exit | Cutting runaway loss at {roi:+.2f}% ROI"
     if action == ACTION_FLIP_POSITION:
@@ -1050,7 +1060,45 @@ def create_guardian_graph(
         flip_reason = str(state.get("flip_reason") or "")
         flip_15m_reason = str(state.get("flip_15m_reason") or flip_reason)
 
-        # 0. Pump/dump, opposite signal, or ambiguous LIVE danger: escalate to
+        # 0. NON-NEGOTIABLE 60-SECOND HARD TIMEOUT.  This must run before every
+        # other rule (including naked-position protection and AI escalation):
+        # no open position may ever be held longer than 60s, in profit or loss.
+        try:
+            from services.strategy_brain_db import (
+                MAX_POSITION_HOLD_60S_EXIT,
+                evaluate_hold_cap_exit,
+            )
+
+            _hard_cfg = _get_settings()
+            _hard = evaluate_hold_cap_exit(
+                age_seconds=_f(state.get("position_age_seconds"), 0.0),
+                roi_pct=roi,
+                pnl_usdt=_f(
+                    (state.get("position") or {}).get("unrealized_pnl")
+                    if isinstance(state.get("position"), dict)
+                    else state.get("unrealized_pnl"),
+                    0.0,
+                ),
+                max_hold_seconds=float(
+                    getattr(_hard_cfg, "guardian_max_hold_seconds", 60.0) or 60.0
+                ),
+            )
+            if _hard.get("triggered") and _hard.get("rule") == "max_hold_hard_close":
+                return {
+                    "zone": MAX_POSITION_HOLD_60S_EXIT,
+                    "route": "execute",
+                    "needs_ai": False,
+                    "action": ACTION_MAX_1H_POSITIVE_EXIT,
+                    "target_sl_roi": None,
+                    "confidence": 1.0,
+                    "reasoning": str(_hard.get("reason") or MAX_POSITION_HOLD_60S_EXIT)[:500],
+                    "regime_flip_confirmed": flip,
+                    "badge": f"⏱️ 60s Hard Cap | Instant close at {roi:+.2f}% ROI",
+                }
+        except Exception as _hard_exc:
+            logger.debug("hard 60s timeout evaluation skipped: %s", _hard_exc)
+
+        # 0b. Pump/dump, opposite signal, or ambiguous LIVE danger: escalate to
         # the DeepSeek Guardian brain. It may atomically FLIP_POSITION, exit on
         # a failed bounce, or hold the protected SL. Routine SL/TP actions are
         # still handled deterministically below with zero LLM cost.
@@ -1353,6 +1401,64 @@ def create_guardian_graph(
                 "regime_flip_confirmed": flip,
                 "badge": _badge_for(ACTION_MAX_DRAWDOWN_EXIT, state),
             }
+
+        # 1a-1. Hard hold-time caps (standard scalping envelope: 5-30m normal
+        # target, unbreakable 60m ceiling).  Deterministic, zero LLM tokens,
+        # checked on every 1s guardian tick for LIVE and DEMO alike.
+        #   * >= 25m stagnation with any positive ROI -> instant close.
+        #   * >= 60m hard cap: positive -> instant close; negative -> arm the
+        #     fee-covered breakeven hunt guard (never a manual loss close).
+        try:
+            from services.strategy_brain_db import evaluate_hold_cap_exit
+
+            _hc_pos = state.get("position") if isinstance(state.get("position"), dict) else {}
+            _hc_raw_pnl = _hc_pos.get("unrealized_pnl")
+            if _hc_raw_pnl is None:
+                _hc_raw_pnl = state.get("unrealized_pnl")
+            if _hc_raw_pnl is not None:
+                _hc_pnl = _f(_hc_raw_pnl, 0.0)
+            else:
+                _hc_margin_est = _f(_hc_pos.get("margin_usdt"), 20.0)
+                _hc_pnl = (roi / 100.0) * _hc_margin_est
+            _hc_cfg = _get_settings()
+            _hc = evaluate_hold_cap_exit(
+                age_seconds=_f(state.get("position_age_seconds"), 0.0),
+                roi_pct=roi,
+                pnl_usdt=_hc_pnl,
+                current_sl_roi=state.get("current_sl_roi"),
+                stagnation_seconds=float(
+                    getattr(_hc_cfg, "guardian_stagnation_exit_seconds", 1500.0) or 1500.0
+                ),
+                max_hold_seconds=float(
+                    getattr(_hc_cfg, "guardian_max_hold_seconds", 60.0) or 60.0
+                ),
+                min_roi_pct=float(
+                    getattr(_hc_cfg, "guardian_instant_exit_min_roi_pct", 0.01) or 0.01
+                ),
+            )
+            if _hc.get("triggered"):
+                _hc_rule = str(_hc.get("rule") or "")
+                if _hc_rule in {"max_hold_hard_close", "max_1h_positive"}:
+                    _hc_action = ACTION_MAX_1H_POSITIVE_EXIT
+                elif _hc_rule == "stagnation_positive":
+                    _hc_action = ACTION_SCALP_CONSOLIDATION_EXIT
+                elif _hc_rule == "max_1h_breakeven_arm":
+                    _hc_action = ACTION_TIGHTEN_BREAKEVEN
+                else:  # max_1h_guard_hold
+                    _hc_action = ACTION_HOLD
+                return {
+                    "zone": str(_hc.get("zone") or "HOLD_CAP"),
+                    "route": "end" if _hc_action == ACTION_HOLD else "execute",
+                    "needs_ai": False,
+                    "action": _hc_action,
+                    "target_sl_roi": _hc.get("sl_target_roi"),
+                    "confidence": 1.0 if _hc_action != ACTION_HOLD else 0.9,
+                    "reasoning": str(_hc.get("reason") or _hc_action)[:500],
+                    "regime_flip_confirmed": flip,
+                    "badge": _badge_for(_hc_action, state),
+                }
+        except Exception as _hc_exc:
+            logger.debug("hold-cap evaluation skipped: %s", _hc_exc)
 
         # 1b. Strategy Brain Timed Positive-PnL Exit Guard (dual AND: elapsed >= threshold AND pnl > 0)
         try:

@@ -44,8 +44,12 @@ def record_candidate(
     action: str = "",
     detail: str = "",
     confidence: float | None = None,
+    strategy: str = "",
 ) -> None:
-    key = f"{str(exchange).lower()}:{symbol}"
+    # Keyed per (exchange, symbol, strategy) so every parallel node keeps its
+    # OWN evaluation row — a later node must never overwrite another's verdict
+    # (this is what hid STRATEGY_B from the Last-25 evaluations).
+    key = f"{str(exchange).lower()}:{symbol}" + (f":{strategy}" if strategy else "")
     with _lock:
         row = dict(_records.get(key) or {})
         row.update(
@@ -63,6 +67,8 @@ def record_candidate(
             row["action"] = str(action).lower()
         if confidence is not None:
             row["confidence"] = float(confidence)
+        if strategy:
+            row["strategy"] = str(strategy)
         _records[key] = row
 
 

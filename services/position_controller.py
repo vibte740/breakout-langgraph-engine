@@ -450,6 +450,15 @@ class MasterPositionController:
     async def tick(self) -> dict[str, Any]:
         """Execute one deterministic 15s flat-state controller pass."""
         async with self._tick_lock:
+            from services.trading_control import get_trading_control
+
+            control = get_trading_control()
+            if control.is_halted():
+                logger.info(
+                    "MASTER_CONTROLLER_PAUSED | trading halted ({})",
+                    control.status().get("reason") or "manual stop",
+                )
+                return {"status": "halted", "opened_live": 0, "opened_demo": 0}
             self.tick_count += 1
             if self.gateway is None:
                 from services.live_position_guardian import ReceiverGateway
@@ -565,7 +574,7 @@ class MasterPositionController:
                         f"| alignment={bool(_pol.get('require_htf_ema_vwap_alignment', True))} "
                         f"| breaker={_cb.get('blocked_direction') or 'none'}"
                         f"({int(float(_cb.get('remaining_seconds') or 0))}s) "
-                        f"| session_blocked={getattr(self.settings, 'blocked_hours_utc', '')}"
+                        f"| session_blocked={self._session_block_label()}"
                     )
                     logger.warning(flat_blocker)
                 except Exception as exc:  # pragma: no cover

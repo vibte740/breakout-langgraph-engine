@@ -536,6 +536,10 @@ class StrategyBrain:
 
     def save_policy(self, policy: Mapping[str, Any]) -> Path:
         path = self.policy_path()
+        try:
+            before = dict(self.load_policy(force=True) or {})
+        except Exception:
+            before = {}
         normalized = _normalize_policy(policy)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".{int(time.time() * 1000)}.tmp")
@@ -547,6 +551,30 @@ class StrategyBrain:
                 self._policy_mtime = path.stat().st_mtime
             except OSError:
                 self._policy_mtime = time.time()
+        try:
+            from services.system_change_alerts import (
+                build_param_diff,
+                notify_system_change,
+            )
+
+            diff = build_param_diff(before, normalized, max_items=20)
+            if diff:
+                notify_system_change(
+                    event_type="BRAIN_POLICY_UPDATE",
+                    trigger_source="Strategy Brain Hot-Reload",
+                    old_strategy=str(before.get("authority") or "BRAIN_POLICY"),
+                    new_strategy=str(normalized.get("authority") or "BRAIN_POLICY"),
+                    status="ACTIVE",
+                    impact_summary=(
+                        "The central strategy brain now evaluates entries with the "
+                        "updated regime/sizing/guardrail policy."
+                    ),
+                    param_diff=diff,
+                    reason="Central brain policy file hot-reloaded (single source of truth).",
+                    metadata={"path": str(path)},
+                )
+        except Exception as exc:  # pragma: no cover - never block a policy write
+            logger.debug("brain policy change alert skipped: %s", exc)
         return path
 
     # -- history ------------------------------------------------------------

@@ -431,13 +431,15 @@ def test_new_position_is_not_fee_burned_on_early_15m_flip_noise():
 
 
 def test_young_position_is_not_closed_even_after_loss_threshold():
-    result, gateway = _run_flip_case(mark_price=1.005, age_seconds=60)
+    # Under the 60s hard-cap contract no position can ever be "old"; a
+    # position at the loss threshold but still under 60s must be held.
+    result, gateway = _run_flip_case(mark_price=1.005, age_seconds=55)
     assert result["action"] == ACTION_HOLD
     assert gateway.actions == []
 
 
-def test_mature_position_with_meaningful_loss_does_not_market_close():
-    result, gateway = _run_flip_case(mark_price=1.005, age_seconds=400)
+def test_late_position_with_meaningful_loss_does_not_market_close_before_60s():
+    result, gateway = _run_flip_case(mark_price=1.005, age_seconds=58)
     assert result["action"] == ACTION_HOLD
     assert result["executed"] is False
     assert gateway.actions == []

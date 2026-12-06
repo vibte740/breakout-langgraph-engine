@@ -261,10 +261,14 @@ def entry_time_allowed(
     funding_minutes: int = DEFAULT_FUNDING_GUARD_MINUTES,
     trading_hours_enabled: bool = True,
     funding_guard_enabled: bool = True,
+    session_agnostic: bool = False,
 ) -> tuple[bool, str]:
-    """Return ``(allowed, reason)`` for the UTC session / funding guard."""
+    """Return ``(allowed, reason)`` for the UTC session / funding guard.
+
+    ``session_agnostic=True`` (24/7 micro-scalp mode) skips the blocked-hours window.
+    """
     current = now or datetime.now(timezone.utc)
-    if trading_hours_enabled and is_blocked_hour(current, blocked_hours):
+    if trading_hours_enabled and not session_agnostic and is_blocked_hour(current, blocked_hours):
         return False, "blocked_hours_utc"
     if funding_guard_enabled and is_funding_window(
         current, hours=funding_hours, minutes=funding_minutes

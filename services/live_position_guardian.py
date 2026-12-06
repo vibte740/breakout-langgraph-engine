@@ -893,7 +893,8 @@ class ReceiverGateway:
         reason: str,
         force_tp_rebuild: bool = False,
     ) -> dict[str, Any]:
-        if str(action).upper() in {
+        allow_live_close = bool(getattr(self.settings, "guardian_allow_live_market_close", True))
+        if not allow_live_close and str(action).upper() in {
             "CLOSE",
             "EXIT_ON_BOUNCE",
             "REGIME_FLIP_HARD_EXIT",

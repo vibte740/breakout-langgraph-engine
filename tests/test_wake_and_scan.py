@@ -44,7 +44,7 @@ async def test_internal_wake_and_scan_auth_restart_clears_locks_and_scans():
     # Seed a stale in-flight lock to confirm wake-and-scan clears it
     assert acquire_entry_inflight_lock("okx", "SOLUSDT", ttl_seconds=60.0) is True
 
-    app = create_internal_control_app(hunter=hunter, webhook_secret="top-secret")
+    app = create_internal_control_app(hunter=hunter, webhook_secret="top-secret", force_parallel_scan=False)
     async with TestClient(TestServer(app)) as client:
         # 1. Unauthorized rejected with 401
         r_unauth = await client.post("/internal/wake-and-scan", json={})
@@ -86,7 +86,7 @@ async def test_wake_and_force_scan_returns_quickly_on_slow_scan():
 
     hunter = _SlowHunter()
     t0 = time.monotonic()
-    res = await wake_and_force_scan(hunter=hunter, wait_timeout_sec=0.1)
+    res = await wake_and_force_scan(hunter=hunter, wait_timeout_sec=0.1, force_parallel_scan=False)
     elapsed = time.monotonic() - t0
 
     assert elapsed < 0.5
@@ -104,7 +104,7 @@ async def test_wake_and_force_scan_skip_new_entries_does_not_open_trades():
     from services.internal_control_server import wake_and_force_scan
 
     hunter = _FakeHunter()
-    res = await wake_and_force_scan(hunter=hunter, skip_new_entries=True)
+    res = await wake_and_force_scan(hunter=hunter, skip_new_entries=True, force_parallel_scan=False)
     assert res["status"] == "triggered"
     assert res["action"] == "CLOSE_ALL_NO_NEW_ENTRIES"
     assert res["orders_dispatched"] == []

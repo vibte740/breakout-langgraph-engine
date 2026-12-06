@@ -573,3 +573,16 @@ def test_standby_long_multisetup_unblocks_valid_long_without_simultaneous_htf_an
     assert sig is not None
     assert sig.direction == "long"
     assert sig.confirmed is True
+
+
+@pytest.fixture(autouse=True)
+def _brain_allows_both_sides(monkeypatch):
+    """Hermetic brain: live strategy_brain.sqlite may currently disable SHORT."""
+    from services.strategy_brain_db import StrategyBrainDB
+
+    monkeypatch.setattr(
+        StrategyBrainDB,
+        "is_strategy_allowed_for_entry",
+        lambda self, strategy_id=None, side=None: (True, "OK"),
+    )
+    yield

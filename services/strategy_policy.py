@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_POLICY: dict[str, Any] = {
     "policy_updated": True,
@@ -128,9 +131,22 @@ def policy_get(key: str, default: Any = None) -> Any:
     return load_policy().get(key, DEFAULT_POLICY.get(key, default))
 
 
-def save_policy(policy: dict[str, Any]) -> Path:
+def save_policy(
+    policy: dict[str, Any],
+    *,
+    notify_change: bool = True,
+    source: str = "strategy_policy",
+) -> Path:
+    """Atomically persist the hot-reload policy.
+
+    By default every persisted behavioural change emits the mandatory unified
+    Telegram system-change alert. Callers that already send a richer alert
+    (strategy switch, self-improvement diagnosis) pass ``notify_change=False``
+    so the operator receives exactly one message per change.
+    """
     global _CACHE, _CACHE_MTIME
     path = resolve_policy_path()
+    before = load_policy(force=True)
     normalized = _normalize(policy)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f".{int(time.time() * 1000)}.tmp")
@@ -142,6 +158,36 @@ def save_policy(policy: dict[str, Any]) -> Path:
             _CACHE_MTIME = path.stat().st_mtime
         except OSError:
             _CACHE_MTIME = time.time()
+
+    if notify_change:
+        try:
+            from services.system_change_alerts import (
+                build_param_diff,
+                notify_system_change,
+            )
+
+            diff = build_param_diff(before, normalized, max_items=24)
+            if diff:
+                notify_system_change(
+                    event_type="POLICY_HOT_RELOAD",
+                    trigger_source=str(source or "Policy Hot-Reload"),
+                    old_strategy=str(before.get("strategy_mode") or "n/a"),
+                    new_strategy=str(normalized.get("strategy_mode") or "n/a"),
+                    status="ACTIVE",
+                    impact_summary=(
+                        "New entry ticks use the updated strategy policy; existing "
+                        "open positions keep their Guardian SL/TP protection."
+                    ),
+                    param_diff=diff,
+                    reason=str(
+                        normalized.get("diagnosis_summary")
+                        or normalized.get("expected_impact")
+                        or "Strategy policy hot-reloaded."
+                    ),
+                    metadata={"path": str(path)},
+                )
+        except Exception as exc:  # pragma: no cover - never break a policy write
+            logger.debug("policy change alert skipped: %s", exc)
     return path
 
 

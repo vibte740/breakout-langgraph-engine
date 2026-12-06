@@ -185,7 +185,7 @@ class StrategyService:
         atr_multiplier_tp: float = 2.8,
         min_risk_reward: float = 1.2,
         breakout_lookback: int = 20,
-        volume_spike_multiplier: float = 2.0,
+        volume_spike_multiplier: float = 1.0,
         min_candle_body_ratio: float = 0.5,
         require_candle_body: bool = False,
         tp1_r_mult: float = 1.0,
@@ -209,7 +209,7 @@ class StrategyService:
         macd_source: str = "close",
         exhaustion_atr_mult: float = 1.8,
         max_breakout_wick_ratio: float = 0.35,
-        min_breakout_volume_multiplier: float = 1.75,
+        min_breakout_volume_multiplier: float = 1.0,
         max_single_bar_spike_pct: float = 0.01,
         require_htf_alignment: bool = True,
     ):
@@ -512,7 +512,7 @@ class StrategyService:
         diagnostics: dict[str, Any] | None = None,
         *,
         min_adx: float = 22.0,
-        min_volume_ratio: float = 1.6,
+        min_volume_ratio: float = 1.0,
         require_15m_bos: bool = True,
     ) -> BreakoutSignal | None:
         """Bidirectional 15m regime + momentum entry confirmed by 1h structure.
@@ -651,7 +651,7 @@ class StrategyService:
             _mark("regime_adx_below_22", adx_15m=adx15)
             return None
         if vol_ratio < float(min_volume_ratio):
-            _mark("regime_volume_below_1_6x", volume_ratio_15m=vol_ratio)
+            _mark("regime_volume_below_1_0x", volume_ratio_15m=vol_ratio)
             return None
 
         long_aligned = (
@@ -964,7 +964,7 @@ class StrategyService:
         market_data: MarketData,
         diagnostics: dict[str, Any] | None = None,
         *,
-        min_volume_ratio: float = 0.75,
+        min_volume_ratio: float = 1.0,
         min_rsi: float = 20.0,
         max_chase_atr_mult: float = 0.60,
     ) -> BreakoutSignal | None:

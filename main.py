@@ -199,6 +199,23 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
     except Exception as exc:
         logging.warning("Internal control server failed to start: %s", exc)
 
+    parallel_scalp_task = None
+    try:
+        if bool(getattr(settings, "parallel_scalp_enabled", False)):
+            from graph.parallel_scalp_graph import run_parallel_scalp_forever
+
+            parallel_scalp_task = asyncio.create_task(
+                run_parallel_scalp_forever(
+                    tick_seconds=float(
+                        getattr(settings, "parallel_scalp_tick_seconds", 30.0) or 30.0
+                    ),
+                ),
+                name="parallel-scalp-graph",
+            )
+            logging.info("Parallel scalp graph scheduler started")
+    except Exception as exc:
+        logging.warning("Parallel scalp graph failed to start: %s", exc)
+
     ccxt_scheduler = None
     try:
         from services.ccxt_universe_scheduler import get_ccxt_universe_scheduler
@@ -215,6 +232,12 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
             max_cycles=args.max_cycles,
         )
     finally:
+        if parallel_scalp_task is not None:
+            parallel_scalp_task.cancel()
+            try:
+                await parallel_scalp_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if ccxt_scheduler is not None:
             try:
                 await ccxt_scheduler.stop()
@@ -288,6 +311,15 @@ def parse_args() -> argparse.Namespace:
 
 async def main() -> int:
     """Main entry point."""
+    # Liveness heartbeat FIRST: write it before any heavy init so the Docker
+    # healthcheck (and the panel pulse) sees a fresh engine from second zero
+    # of every boot instead of flapping unhealthy during ccxt/market warmup.
+    try:
+        from graph.workflow import write_heartbeat
+
+        write_heartbeat()
+    except Exception:
+        pass
     args = parse_args()
     setup_logging(args.log_level)
     

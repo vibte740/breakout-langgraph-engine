@@ -82,7 +82,8 @@ def anti_pump_rejection(market_data: Any, direction: str) -> str | None:
             or slope15 < 0
         ):
             return "counter_trend_pump_blocked"
-        if bos15 != "bullish" or vol15 < 1.5:
+        min_rvol = float(policy_get("min_volume_ratio", 1.0) or 1.0)
+        if bos15 != "bullish" or vol15 < min_rvol:
             return "no_confirmed_bullish_bos"
         return None
 
@@ -101,7 +102,8 @@ def anti_pump_rejection(market_data: Any, direction: str) -> str | None:
         or slope15 >= 0
     ):
         return "counter_trend_pump_blocked"
-    if bos15 != "bearish" or vol15 < 1.5:
+    min_rvol = float(policy_get("min_volume_ratio", 1.0) or 1.0)
+    if bos15 != "bearish" or vol15 < min_rvol:
         return "no_confirmed_bearish_bos"
     return None
 

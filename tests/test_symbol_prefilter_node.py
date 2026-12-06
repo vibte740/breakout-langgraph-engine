@@ -66,12 +66,19 @@ def test_symbol_blocked_in_utc3_bad_hour_and_allowed_in_healthy_hour(symbol, blo
     assert res_open["hour_utc3"] == open_hour
 
 
-@pytest.mark.parametrize("symbol", ["BTCUSDT", "ETH-USDT-SWAP", "SOL/USDT:USDT", "LINKUSDT", "SUIUSDT", "ARBUSDT"])
+@pytest.mark.parametrize("symbol", ["BTCUSDT", "ETH-USDT-SWAP", "SOL/USDT:USDT", "LINKUSDT", "ARBUSDT"])
 def test_non_blocked_symbols_pass_across_hours(symbol):
     for hour in (0, 2, 8, 15, 17, 22):
         res = evaluate_symbol_prefilter(symbol, now_utc=_utc_for_utc3(hour, 20))
         assert res["approved"] is True
         assert res["reason"] == "OK"
+
+
+def test_hard_blacklisted_symbols_are_always_rejected():
+    # SUI/ADA live on the permanent zero-bypass hard blacklist.
+    res = evaluate_symbol_prefilter("SUIUSDT", now_utc=_utc_for_utc3(15, 20))
+    assert res["approved"] is False
+    assert res["reason"] == "BLOCKED_BLACKLIST"
 
 
 def test_env_override_symbol_blocked_hours_utc3():

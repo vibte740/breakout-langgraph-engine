@@ -27,8 +27,26 @@ from graph.nodes import (
     hourly_scanner_node,
     should_run_ai_gatekeeper,
     should_continue_monitoring,
+    agy_pretrade_gate_node,
+    opencode_anomaly_node,
+    hermes_posttrade_evaluator_node,
+    position_checker_node,
+    order_list_node,
 )
 from models.state import CoinMonitorState, create_initial_state
+from graph.nodes_micro_scalp import (
+    fetch_market_data_node_micro as fetch_market_data_node_micro_scalp,
+    evaluate_breakout_node_micro as evaluate_breakout_node_micro_scalp,
+    ai_gatekeeper_node_micro as ai_gatekeeper_node_micro_scalp,
+    execute_trade_node_micro as execute_trade_node_micro_scalp,
+)
+from graph.nodes_micro_swing import (
+    fetch_market_data_node_micro as fetch_market_data_node_micro_swing,
+    evaluate_breakout_node_micro as evaluate_breakout_node_micro_swing,
+    ai_gatekeeper_node_micro as ai_gatekeeper_node_micro_swing,
+    execute_trade_node_micro as execute_trade_node_micro_swing,
+)
+from graph.micro_edge_node import micro_edge_filter_node
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +109,17 @@ def _route_after_execute(state: CoinMonitorState) -> Literal["continue", "end"]:
     # Single cycle workflow always ends after execute_trade
     # Continuous looping is handled by the engine
     return "end"
+
+
+def _route_after_execute_with_anomaly(
+    state: CoinMonitorState,
+) -> Literal["opencode_anomaly", "hermes_posttrade_evaluator"]:
+    """Escalate execution anomalies to opencode, else run the Hermes post-trade review."""
+    return (
+        "opencode_anomaly"
+        if state.get("execution_anomaly", False)
+        else "hermes_posttrade_evaluator"
+    )
 
 
 async def trading_intelligence_core_workflow_node(state: CoinMonitorState) -> dict[str, Any]:
@@ -222,21 +251,45 @@ async def trading_intelligence_core_workflow_node(state: CoinMonitorState) -> di
 
 
 def create_breakout_workflow() -> StateGraph:
-    """Build the LangGraph StateGraph for mtf regime-momentum trading."""
-    
+    """Build the LangGraph StateGraph for the active micro strategy profile."""
+    settings = get_settings()
+    profile = str(getattr(settings, "micro_strategy_profile", "MICRO_SCALP")).upper()
+
+    if profile == "MICRO_SWING":
+        fetch_node = fetch_market_data_node_micro_swing
+        evaluate_node = evaluate_breakout_node_micro_swing
+        ai_node = ai_gatekeeper_node_micro_swing
+        execute_node = execute_trade_node_micro_swing
+    else:
+        fetch_node = fetch_market_data_node_micro_scalp
+        evaluate_node = evaluate_breakout_node_micro_scalp
+        ai_node = ai_gatekeeper_node_micro_scalp
+        execute_node = execute_trade_node_micro_scalp
+
     workflow = StateGraph(CoinMonitorState)
-    
-    # Add nodes
+
+    # Add nodes. Keep stable graph node names so existing checkpoints and
+    # monitoring integrations continue to work across profile switches.
     workflow.add_node("hourly_scanner", hourly_scanner_node)
-    workflow.add_node("fetch_market_data", fetch_market_data_node)
-    workflow.add_node("evaluate_breakout", evaluate_breakout_node)
-    workflow.add_node("ai_gatekeeper", ai_gatekeeper_node)
+    workflow.add_node("fetch_market_data", fetch_node)
+    workflow.add_node("evaluate_breakout", evaluate_node)
+    workflow.add_node("micro_edge_filter", micro_edge_filter_node)
+    workflow.add_node("ai_gatekeeper", ai_node)
     workflow.add_node("trading_intelligence_core", trading_intelligence_core_workflow_node)
-    workflow.add_node("execute_trade", execute_trade_node)
-    
+    workflow.add_node("execute_trade", execute_node)
+    workflow.add_node("agy_pretrade_gate", agy_pretrade_gate_node)
+    workflow.add_node("opencode_anomaly", opencode_anomaly_node)
+    workflow.add_node("hermes_posttrade_evaluator", hermes_posttrade_evaluator_node)
+    # Producer–consumer order queue: the checker pops ``vibte:order_list_queue``
+    # (and enforces the 60s hard close) while the producer keeps the queue fed.
+    workflow.add_node("position_checker", position_checker_node)
+    workflow.add_node("order_list", order_list_node)
+
     # Define edges
-    workflow.set_entry_point("hourly_scanner")
-    
+    workflow.set_entry_point("position_checker")
+    workflow.add_edge("position_checker", "order_list")
+    workflow.add_edge("order_list", "hourly_scanner")
+
     # Route after hourly scanner
     workflow.add_conditional_edges(
         "hourly_scanner",
@@ -246,33 +299,38 @@ def create_breakout_workflow() -> StateGraph:
             "end": END,
         },
     )
-    
-    # Fetch market data -> evaluate breakout
+
+    # Fetch market data -> evaluate breakout -> deterministic micro edge filter
     workflow.add_edge("fetch_market_data", "evaluate_breakout")
-    
-    # Evaluate breakout -> conditional: AI gatekeeper or execute
+    workflow.add_edge("evaluate_breakout", "micro_edge_filter")
+
+    # Micro edge filter -> conditional: AI gatekeeper or execute
     workflow.add_conditional_edges(
-        "evaluate_breakout",
+        "micro_edge_filter",
         should_run_ai_gatekeeper,
         {
             True: "ai_gatekeeper",
             False: "execute_trade",
         },
     )
-    
-    # AI gatekeeper -> 5-agent Trading Intelligence Core (LIVE only) -> execute trade
+
+    # AI gatekeeper -> 5-agent Trading Intelligence Core (LIVE only) -> agy pre-trade gate -> execute trade
     workflow.add_edge("ai_gatekeeper", "trading_intelligence_core")
-    workflow.add_edge("trading_intelligence_core", "execute_trade")
-    
-    # Execute trade -> end (single cycle)
+    workflow.add_edge("trading_intelligence_core", "agy_pretrade_gate")
+    workflow.add_edge("agy_pretrade_gate", "execute_trade")
+
+    # Execute trade -> anomaly escalation (opencode) or post-trade evaluation (hermes)
     workflow.add_conditional_edges(
         "execute_trade",
-        _route_after_execute,
+        _route_after_execute_with_anomaly,
         {
-            "end": END,
+            "opencode_anomaly": "opencode_anomaly",
+            "hermes_posttrade_evaluator": "hermes_posttrade_evaluator",
         },
     )
-    
+    workflow.add_edge("opencode_anomaly", "hermes_posttrade_evaluator")
+    workflow.add_edge("hermes_posttrade_evaluator", END)
+
     return workflow
 
 
@@ -561,6 +619,8 @@ class BreakoutEngine:
         guardian = None
         hunter = None
         self_improver = None
+        strategy_evolver = None
+        micro_runner = None
         demo_lab = None
         master_controller = None
         status_heartbeat = None
@@ -615,6 +675,48 @@ class BreakoutEngine:
             except Exception as hunter_err:
                 hunter = None
                 logger.warning(f"OPPORTUNITY_HUNTER_START_FAILED: {hunter_err}")
+
+        # Loss-streak triggered DeepSeek strategy evolution: every few minutes it
+        # inspects the last 5/10 closed trades and, when a losing window is
+        # confirmed, designs and hot-switches a new validated strategy profile.
+        # Started before the self-improvement loop because that loop performs a
+        # blocking RAG backfill during startup.
+        if bool(getattr(settings, "loss_streak_switcher_enabled", True)):
+            try:
+                from graph.strategy_evolution_subagent import (
+                    get_strategy_evolution_subagent,
+                )
+
+                se_market = await get_market_service()
+                se_tg = None
+                try:
+                    from services.telegram_service import get_telegram_service
+
+                    se_tg = await get_telegram_service()
+                except Exception:
+                    se_tg = None
+                strategy_evolver = await get_strategy_evolution_subagent(
+                    settings=settings,
+                    gateway=getattr(guardian, "gateway", None)
+                    or getattr(hunter, "gateway", None),
+                    market_service=se_market,
+                    telegram_service=se_tg,
+                )
+                await strategy_evolver.start()
+            except Exception as se_err:
+                strategy_evolver = None
+                logger.warning(f"STRATEGY_EVOLUTION_START_FAILED: {se_err}")
+
+        # 1s/5s micro-scalp feed + deterministic strategy_a/b/c router (no LLM in hot path).
+        if bool(getattr(settings, "micro_scalp_enabled", True)):
+            try:
+                from services.micro_scalp_runner import MicroScalpRunner
+
+                micro_runner = MicroScalpRunner(settings)
+                await micro_runner.start()
+            except Exception as mr_err:
+                micro_runner = None
+                logger.warning(f"MICRO_RUNNER_START_FAILED: {mr_err}")
 
         # Closed-loop self-improvement: immediate startup run, then every 3 min
         # plus an automatic trigger whenever a live position closes.
@@ -1045,6 +1147,16 @@ class BreakoutEngine:
                     await self_improver.stop()
                 except Exception as si_stop_err:
                     logger.warning(f"SELF_IMPROVEMENT_STOP_FAILED: {si_stop_err}")
+            if micro_runner is not None:
+                try:
+                    await micro_runner.stop()
+                except Exception as mr_stop_err:
+                    logger.warning(f"MICRO_RUNNER_STOP_FAILED: {mr_stop_err}")
+            if strategy_evolver is not None:
+                try:
+                    await strategy_evolver.stop()
+                except Exception as se_stop_err:
+                    logger.warning(f"STRATEGY_EVOLUTION_STOP_FAILED: {se_stop_err}")
             if lesson_notifier is not None:
                 try:
                     await lesson_notifier.stop()

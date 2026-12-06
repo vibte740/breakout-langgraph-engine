@@ -160,3 +160,16 @@ def test_late_ny_chop_and_funding_windows_are_blocked():
     assert is_funding_window(datetime(2026, 12, 3, 8, 3, tzinfo=timezone.utc))
     assert not is_funding_window(datetime(2026, 12, 3, 8, 7, tzinfo=timezone.utc))
     assert entry_time_allowed(datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc))[0] is False
+
+
+@pytest.fixture(autouse=True)
+def _brain_allows_both_sides(monkeypatch):
+    """Hermetic brain: live strategy_brain.sqlite may currently disable SHORT."""
+    from services.strategy_brain_db import StrategyBrainDB
+
+    monkeypatch.setattr(
+        StrategyBrainDB,
+        "is_strategy_allowed_for_entry",
+        lambda self, strategy_id=None, side=None: (True, "OK"),
+    )
+    yield

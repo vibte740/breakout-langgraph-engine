@@ -304,12 +304,49 @@ class PostSLAgent:
     def _append_policy_rule(self, rule: dict[str, Any]) -> None:
         try:
             from services.strategy_policy import load_policy, save_policy
+            from services.system_change_alerts import notify_system_change
 
             policy = load_policy(force=True)
             rules = list(policy.get("post_sl_rules") or [])
+            before_count = len(rules)
             rules.append(rule)
             policy["post_sl_rules"] = rules[-200:]
-            save_policy(policy)
+            # The specific post-SL alert below carries the rule context, so the
+            # generic policy writer must not emit a duplicate message.
+            save_policy(policy, notify_change=False)
+            notify_system_change(
+                event_type="POST_SL_POLICY_RULE",
+                trigger_source="Post-SL Forensic Agent",
+                old_strategy="POLICY",
+                new_strategy="POLICY",
+                status="ACTIVE",
+                impact_summary=(
+                    "Added a post-SL guard rule for "
+                    f"{rule.get('symbol') or 'symbol'} {rule.get('side') or ''}; "
+                    "future entries matching the rule are filtered."
+                ),
+                param_diff={
+                    "post_sl_rules": {
+                        "before": f"{before_count} rules",
+                        "after": f"{len(rules)} rules",
+                    },
+                    "new_rule": {
+                        "before": None,
+                        "after": rule.get("block_if") or rule.get("reason"),
+                    },
+                },
+                reason=str(
+                    rule.get("reason")
+                    or rule.get("narrative")
+                    or "Post-SL forensic rule"
+                ),
+                metadata={
+                    "symbol": rule.get("symbol"),
+                    "side": rule.get("side"),
+                    "exit_reason": rule.get("exit_reason"),
+                    "net_pnl": rule.get("net_pnl"),
+                },
+            )
         except Exception as exc:
             logger.warning("post_sl policy append failed: %s", exc)
 

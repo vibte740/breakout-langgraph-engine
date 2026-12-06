@@ -13,11 +13,16 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import hmac
 import inspect
+import json
 import logging
 import os
+from pathlib import Path
+import sqlite3
 from typing import Any
 
 from aiohttp import web
+
+from services.live_telemetry import get_telemetry_hub
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +47,47 @@ def _secret_ok(provided: str | None, expected: str | None) -> bool:
     return hmac.compare_digest(prov, exp)
 
 
+def _clear_expired_symbol_cooldowns() -> int:
+    """Clear per-strategy symbol cooldowns so a manual wake can scan immediately."""
+    cleared = 0
+    state_dir = Path(os.getenv("PARALLEL_NODE_STATE_DIR", "data/node_state"))
+    if not state_dir.exists():
+        return 0
+    for path in state_dir.glob("node_state_*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            if data.get("symbol_cooldowns"):
+                cleared += len(data.get("symbol_cooldowns") or {})
+                data["symbol_cooldowns"] = {}
+            data.pop("last_error", None)
+            path.write_text(json.dumps(data, sort_keys=True, default=str), encoding="utf-8")
+        except Exception:
+            continue
+    return cleared
+
+
+def _clear_symbol_standby_locks() -> int:
+    """Delete persisted negative-PnL standby rows shared by engine + receiver."""
+    try:
+        from config.settings import get_settings
+        from services.symbol_standby_store import resolve_standby_db
+
+        path = resolve_standby_db(get_settings())
+        if not path or path == ":memory:" or not Path(path).is_file():
+            return 0
+        conn = sqlite3.connect(str(path), timeout=5.0)
+        try:
+            cur = conn.execute("DELETE FROM symbol_standby")
+            conn.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
 async def wake_and_force_scan(
     *,
     hunter: Any | None = None,
@@ -49,6 +95,7 @@ async def wake_and_force_scan(
     now_utc: datetime | None = None,
     wait_timeout_sec: float = 1.5,
     skip_new_entries: bool = False,
+    force_parallel_scan: bool = True,
 ) -> dict[str, Any]:
     """Unstick loops, clear stale scan/entry locks, and launch an immediate live scan.
 
@@ -91,6 +138,14 @@ async def wake_and_force_scan(
         clear_producer_idempotency_cache()
     except Exception:
         pass
+    cooldowns_cleared = _clear_expired_symbol_cooldowns()
+    standby_cleared = _clear_symbol_standby_locks()
+    try:
+        from services.risk_guards import clear_hourly_loss_tracker
+
+        clear_hourly_loss_tracker()
+    except Exception:
+        pass
 
     # 2. Restart stalled/stopped background loops if needed
     for svc in (hunter, controller):
@@ -98,6 +153,8 @@ async def wake_and_force_scan(
             continue
         if hasattr(svc, "_opened_ts") and isinstance(getattr(svc, "_opened_ts"), dict):
             svc._opened_ts.clear()
+        if hasattr(svc, "_scan_cursor"):
+            svc._scan_cursor = 0
         task = getattr(svc, "_task", None)
         needs_restart = task is None or (hasattr(task, "done") and task.done())
         if needs_restart and hasattr(svc, "start"):
@@ -126,10 +183,22 @@ async def wake_and_force_scan(
                 from services.ccxt_universe_scheduler import get_ccxt_universe_scheduler
 
                 sched = get_ccxt_universe_scheduler()
-                if sched is not None and not getattr(sched._run_lock, "locked", lambda: False)():
+                if sched is not None and not sched._run_lock.locked():
                     asyncio.create_task(sched.trigger_now())
             except Exception:
                 pass
+            parallel_res: dict[str, Any] = {}
+            if force_parallel_scan:
+                try:
+                    from graph.parallel_scalp_graph import (
+                        run_parallel_scalp_once,
+                        wake_parallel_scalp_scanner,
+                    )
+
+                    wake_parallel_scalp_scanner()
+                    parallel_res = await run_parallel_scalp_once()
+                except Exception as exc:
+                    logger.warning("WAKE_PARALLEL_SCAN_ERROR | %s", exc)
             tick_res = await hunter.tick()
             if isinstance(tick_res, dict):
                 open_before = int(tick_res.get("open_count", open_before) or open_before)
@@ -143,7 +212,12 @@ async def wake_and_force_scan(
                     or sum(int(v or 0) for v in regimes.values() if isinstance(v, (int, float)))
                 )
                 action_tag = str(tick_res.get("action") or "SCANNED")
-            return tick_res if isinstance(tick_res, dict) else {}
+                parallel_enq = int(parallel_res.get("enqueued") or 0)
+                if parallel_enq:
+                    action_tag = f"{action_tag}+PARALLEL_ENQUEUED_{parallel_enq}"
+            tick_res = dict(tick_res) if isinstance(tick_res, dict) else {}
+            tick_res["parallel_scan"] = parallel_res
+            return tick_res
 
         scan_task = asyncio.create_task(_run_background_scan(), name="manual-wake-scan")
         _BACKGROUND_SCAN_TASKS.add(scan_task)
@@ -176,6 +250,8 @@ async def wake_and_force_scan(
         "candidates_scanned": candidates_scanned,
         "orders_dispatched": orders_dispatched,
         "action": action_tag,
+        "cooldowns_cleared": cooldowns_cleared,
+        "standby_cleared": standby_cleared,
         "timestamp_utc3": ts_utc3,
     }
     logger.info(
@@ -186,6 +262,17 @@ async def wake_and_force_scan(
         len(orders_dispatched),
         action_tag,
     )
+    try:
+        get_telemetry_hub().publish(
+            "SCANNER",
+            "MANUAL_WAKE_SCAN",
+            f"Wake & scan: {action_tag} · scanned={candidates_scanned} · "
+            f"dispatched={len(orders_dispatched)}",
+            candidates_scanned=candidates_scanned,
+            orders_dispatched=orders_dispatched,
+        )
+    except Exception:
+        pass
     return result
 
 
@@ -194,6 +281,7 @@ def create_internal_control_app(
     hunter: Any | None = None,
     controller: Any | None = None,
     webhook_secret: str | None = None,
+    force_parallel_scan: bool = True,
 ) -> web.Application:
     """Create the internal aiohttp web application."""
     expected_secret = (
@@ -218,12 +306,84 @@ def create_internal_control_app(
             hunter=hunter,
             controller=controller,
             skip_new_entries=skip_new,
+            force_parallel_scan=force_parallel_scan,
         )
         return web.json_response(res, status=200)
+
+    hub = get_telemetry_hub()
+
+    def _request_secret(request: web.Request) -> str | None:
+        return (
+            request.headers.get("X-Webhook-Secret")
+            or request.headers.get("x-webhook-secret")
+            or request.query.get("secret")
+        )
+
+    def _authorized(request: web.Request) -> bool:
+        return _secret_ok(_request_secret(request), expected_secret)
+
+    async def handle_live_telemetry(request: web.Request) -> web.Response:
+        if not _authorized(request):
+            return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+        return web.json_response(hub.snapshot(), status=200)
+
+    async def handle_ws_telemetry(request: web.Request) -> web.WebSocketResponse:
+        if not _authorized(request):
+            return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+        ws = web.WebSocketResponse(heartbeat=20)
+        await ws.prepare(request)
+        hub.add_subscriber(ws)
+        try:
+            await ws.send_str(json.dumps(
+                {"type": "snapshot", "timestamp_utc3": _now_utc3_iso(), "data": hub.snapshot()},
+                default=str,
+            ))
+            async for _msg in ws:
+                # Inbound frames are only used as a keep-alive / close detector.
+                pass
+        finally:
+            hub.remove_subscriber(ws)
+        return ws
+
+    async def handle_stream_telemetry(request: web.Request) -> web.StreamResponse:
+        if not _authorized(request):
+            return web.json_response({"status": "error", "error": "unauthorized"}, status=401)
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+        try:
+            while True:
+                frame = json.dumps(
+                    {"type": "snapshot", "timestamp_utc3": _now_utc3_iso(), "data": hub.snapshot()},
+                    default=str,
+                )
+                await resp.write(f"data: {frame}\n\n".encode("utf-8"))
+                await asyncio.sleep(1.5)
+        except (asyncio.CancelledError, ConnectionResetError):
+            pass
+        return resp
+
+    async def _start_broadcaster(_app: web.Application) -> None:
+        hub.start()
+
+    async def _stop_broadcaster(_app: web.Application) -> None:
+        await hub.stop()
 
     app = web.Application()
     app.router.add_get("/internal/health", handle_health)
     app.router.add_post("/internal/wake-and-scan", handle_wake_and_scan)
+    app.router.add_get("/internal/live-telemetry", handle_live_telemetry)
+    app.router.add_get("/internal/ws/telemetry", handle_ws_telemetry)
+    app.router.add_get("/internal/stream/telemetry", handle_stream_telemetry)
+    app.on_startup.append(_start_broadcaster)
+    app.on_cleanup.append(_stop_broadcaster)
     return app
 
 
@@ -234,6 +394,7 @@ async def start_internal_control_server(
     host: str = "0.0.0.0",
     port: int | None = None,
     webhook_secret: str | None = None,
+    force_parallel_scan: bool = True,
 ) -> web.AppRunner:
     """Start the non-blocking internal control HTTP server on ``host:port``."""
     bind_port = int(port or os.getenv("INTERNAL_CONTROL_PORT", "8085") or 8085)
@@ -241,6 +402,7 @@ async def start_internal_control_server(
         hunter=hunter,
         controller=controller,
         webhook_secret=webhook_secret,
+        force_parallel_scan=force_parallel_scan,
     )
     runner = web.AppRunner(app)
     await runner.setup()

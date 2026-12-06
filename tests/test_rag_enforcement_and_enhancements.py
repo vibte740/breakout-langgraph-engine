@@ -200,20 +200,22 @@ def _run_guardian(mark, age, tp_count=2):
         runner = GuardianGraphRunner(gateway=gw, ai_enabled=False, use_memory=True, state_path=None)
         try:
             return await runner.ainvoke({"position": pos, "position_age_seconds": age,
-                "regime_flip_min_hold_seconds": 900, "regime_flip_min_loss_roi": -5.0})
+                "regime_flip_min_hold_seconds": 30, "regime_flip_min_loss_roi": -5.0})
         finally:
             await runner.close()
     return asyncio.run(_run()), gw
 
 
 def test_guardian_blocks_early_breakeven_and_small_flip_exit():
-    result, gw = _run_guardian(mark=1.002, age=120)  # -1% ROI
+    # 45s old, -1% ROI on a confirmed flip: under the 60s cap, held (not closed).
+    result, gw = _run_guardian(mark=1.002, age=45)
     assert result["action"] == ACTION_HOLD
     assert not gw.actions
 
 
 def test_guardian_tightens_loss_sl_on_confirmed_flip():
-    result, gw = _run_guardian(mark=1.012, age=120)  # -6% ROI
+    # -6% ROI on a confirmed flip inside the 60s window: tighten the SL.
+    result, gw = _run_guardian(mark=1.012, age=45)
     assert result["executed"] is True
     assert result["action"] == ACTION_TIGHTEN_LOSS_SL
     assert result["target_sl_roi"] == pytest.approx(0.065)
@@ -221,7 +223,8 @@ def test_guardian_tightens_loss_sl_on_confirmed_flip():
 
 
 def test_guardian_flip_in_profit_snaps_sl_to_1_5pct():
-    result, gw = _run_guardian(mark=0.982, age=120)  # +9% ROI SHORT + flip
+    # +9% ROI SHORT + flip inside the 60s window: snap the SL to breakeven.
+    result, gw = _run_guardian(mark=0.982, age=45)
     assert result["action"] == ACTION_TIGHTEN_BREAKEVEN
     assert result["target_sl_roi"] == pytest.approx(0.015)
     assert gw.actions == ["TIGHTEN_SL"]
