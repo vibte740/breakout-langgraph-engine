@@ -1009,7 +1009,8 @@ class BreakoutEngine:
         try:
             while cycles < (max_cycles or float('inf')):
                 cycles += 1
-                reset_cycle()
+                if not exclusive_d:
+                    reset_cycle()
                 cycle_started = time.monotonic()
                 # CENTRAL STRATEGY BRAIN: force a hot-reload read every cycle.
                 # Routine tuning of data/brain_policy.json applies on the next

@@ -101,18 +101,14 @@ def _slot_of(strategy_id: str) -> str | None:
         return "B"
     if sid in {"strategy_c", "micro_strategy_c", "c"}:
         return "C"
-    match = re.search(r"(?:^|[_\s])strategy_?([abc])(?:$|[_\s])", sid)
+    if sid in {"strategy_d", "micro_strategy_d", "d"}:
+        return "D"
+    match = re.search(r"(?:^|[_\s])strategy_?([abcd])(?:$|[_\s])", sid)
     return match.group(1).upper() if match else None
 
 
 def strategy_label(raw: Any) -> str:
-    """Normalize any strategy id to its canonical scanner display label.
-
-    Maps every configured/registered strategy family onto the user-facing
-    slot pills: STRATEGY_A, STRATEGY_B, STRATEGY_C / BURST (the momentum-burst
-    family scored by the cascade engine). Unknown strategies keep their
-    uppercase id so nothing is hidden or misfiled under another slot.
-    """
+    """Normalize any strategy id to its canonical scanner display label."""
     sid = str(raw or "").strip()
     low = sid.lower()
     if not low:
@@ -122,6 +118,8 @@ def strategy_label(raw: Any) -> str:
         return "STRATEGY_A"
     if slot == "B":
         return "STRATEGY_B"
+    if slot == "D":
+        return "STRATEGY_D"
     if "pulse15" in low or low in {"legacy_strategy_b", "legacy strategy b"}:
         return "STRATEGY_B"
     if slot == "C" or "burst" in low or low.endswith("strategy_c"):
@@ -279,7 +277,7 @@ class TelemetryHub:
                 "losses": 0,
                 "net_pnl_usdt": 0.0,
             }
-            for key in ("A", "B", "C")
+            for key in ("A", "B", "C", "D")
         }
         strategies: list[dict[str, Any]] = []
         for row in strategy_rows:
@@ -408,14 +406,21 @@ class TelemetryHub:
         # Deduplicate by normalized symbol (``UNI/USDT:USDT`` == ``UNIUSDT``):
         # merge the richer row so a zero-ATR mirror can never overwrite a
         # canonical row (or vice versa) and hide live metrics.
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        exclusive_d = is_strategy_d_exclusive_enabled()
         by_sym: dict[str, dict[str, Any]] = {}
         for item in tracked:
+            if exclusive_d:
+                item["strategy_id"] = "strategy_d"
+                item["strategy"] = "STRATEGY_D"
+                item["strategy_label"] = "STRATEGY_D"
             key = _norm_symbol(item["symbol"])
             if not key:
                 continue
             prev = by_sym.get(key)
             by_sym[key] = item if prev is None else _merge_tracked_rows(prev, item)
-        tracked = sorted(by_sym.values(), key=lambda r: r["scalp_score"], reverse=True)[:25]
+        tracked = sorted(by_sym.values(), key=lambda r: r["scalp_score"], reverse=True)[:500]
 
         scan_runs = _read_rows(
             universe_db,
@@ -488,6 +493,42 @@ class TelemetryHub:
             )
             if len(evaluations) >= 25:
                 break
+
+        if len(evaluations) < 25 and exclusive_d:
+            sig_rows = _read_rows(
+                scalp_db,
+                "SELECT symbol, broker, direction, signal_status, signal_score, "
+                "rejection_reason, rsi7, rvol20, adx7, created_at_utc3 "
+                "FROM strategy_d_signals ORDER BY id DESC LIMIT 25",
+            )
+            seen_eval_syms = {_norm_symbol(e.get("symbol")) for e in evaluations}
+            for srow in sig_rows:
+                sym = str(srow.get("symbol") or "")
+                nsym = _norm_symbol(sym)
+                if not nsym or nsym in seen_eval_syms:
+                    continue
+                seen_eval_syms.add(nsym)
+                st = str(srow.get("signal_status") or "").upper()
+                verdict = "APPROVED" if st in {"LONG", "SHORT", "STRONG_LONG", "STRONG_SHORT"} else "REJECTED"
+                reason = str(srow.get("rejection_reason") or "").strip() or (
+                    f"score={_num(srow.get('signal_score')):.1f} rsi7={_num(srow.get('rsi7')):.1f} "
+                    f"rvol={_num(srow.get('rvol20')):.2f} adx7={_num(srow.get('adx7')):.1f}"
+                )
+                evaluations.append(
+                    {
+                        "symbol": sym,
+                        "exchange": str(srow.get("broker") or "").upper() or "ALL",
+                        "strategy": "strategy_d",
+                        "strategy_label": "STRATEGY_D",
+                        "signal_side": str(srow.get("direction") or "").upper() or None,
+                        "verdict": verdict,
+                        "exact_reason": reason,
+                        "stage": "strategy_d_1m",
+                        "timestamp_utc3": srow.get("created_at_utc3"),
+                    }
+                )
+                if len(evaluations) >= 25:
+                    break
 
         # Enrich tracked coins with the strategy that evaluated them most
         # recently (falls back to the row's own strategy tag).  A coin with no
@@ -566,13 +607,23 @@ class TelemetryHub:
         # --- ready-order queue producer / checker consumer -----------------
         order_list_state = _read_json(data_dir / "order_list_state.json")
         checker_state = _read_json(data_dir / "position_checker_state.json")
+        if live_tick_count <= 0:
+            live_tick_count = int(_num(checker_state.get("tick")))
+        try:
+            from services.in_memory_queue import get_in_memory_execution_queue
+
+            mem_q = get_in_memory_execution_queue().status()
+        except Exception:
+            mem_q = {"queue_mode": "in-memory", "status": "in-memory", "connected": True, "depth": 0, "in_flight": 0}
         order_queue = {
-            "queue_key": order_list_state.get("queue_key", "vibte:order_list_queue"),
-            "status": order_list_state.get("status", "IDLE"),
+            "queue_mode": "in-memory",
+            "queue_key": "inmemory:execution_queue",
+            "status": mem_q.get("status", "in-memory"),
             "updated_at_utc": order_list_state.get("updated_at_utc"),
             "llm_status": order_list_state.get("llm_status", ""),
-            "depth": int(_num(order_list_state.get("depth"))),
-            "queued": int(_num(order_list_state.get("queued"))),
+            "depth": int(mem_q.get("depth") or order_list_state.get("depth") or 0),
+            "queued": int(mem_q.get("enqueued_total") or order_list_state.get("queued") or 0),
+            "in_flight": int(mem_q.get("in_flight") or 0),
             "orders": list(order_list_state.get("orders") or [])[:10],
         }
         checker_block = {

@@ -1024,9 +1024,16 @@ class MarketService:
         client = self.get_exchange_client(exchange_id)
         if client is None:
             return 0.0
+        resolved = symbol
+        try:
+            cands = self._iter_exchanges_for_symbol(symbol, exchange_id)
+            if cands:
+                resolved = cands[0][2]
+        except Exception:
+            resolved = symbol
         async with self._rate_limited():
             try:
-                book = await client.fetch_order_book(symbol, limit=limit)
+                book = await client.fetch_order_book(resolved, limit=limit)
             except Exception as e:
                 logger.debug(f"[{exchange_id}] depth check failed for {symbol}: {e}")
                 return 0.0

@@ -175,8 +175,8 @@ class Settings(BaseSettings):
         description="Parallel scalp graph tick cadence (each node scans its own slice per tick)",
     )
     redis_url: str = Field(
-        default="redis://trade_redis:6379/0",
-        description="Redis Streams queue shared with tv-webhook-receiver (producer-side XADD only)",
+        default="",
+        description="Deprecated (Redis removed; in-memory asyncio.Queue is used exclusively)",
     )
 
     # --- Deterministic micro-edge filter (1s/5s execution, 1m/5m structure) ---
@@ -421,8 +421,8 @@ class Settings(BaseSettings):
     position_checker_audit_seconds: float = Field(default=60.0, description="LLM audit/recovery pass cadence (seconds)")
     position_checker_target_positions: int = Field(default=6, description="Zero-idle target concurrent live positions (5-6)")
     position_checker_max_scan: int = Field(default=12, description="Max scanner candidates evaluated per flat-book recovery")
-    position_checker_scan_concurrency: int = Field(default=6, description="Concurrent candidate evaluations in position_checker")
-    position_checker_scan_batch_size: int = Field(default=6, description="Priority symbols scanned per 3s tick (rotating)")
+    position_checker_scan_concurrency: int = Field(default=10, description="Concurrent candidate evaluations in position_checker")
+    position_checker_scan_batch_size: int = Field(default=25, description="Broad universe symbols scanned per tick (rotating)")
     position_checker_entry_cooldown_seconds: float = Field(default=15.0, description="Minimum seconds between flat-book recovery dispatches")
     position_checker_symbol_cooldown_seconds: float = Field(default=120.0, description="Per-symbol re-entry cooldown inside position_checker")
     position_checker_max_dispatch_attempts: int = Field(default=3, description="Max deterministic entry attempts before LLM diagnosis")

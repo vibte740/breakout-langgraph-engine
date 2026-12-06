@@ -173,9 +173,63 @@ async def wake_and_force_scan(
     action_tag = "NO_HUNTER"
     status_out = "triggered"
 
+    from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+    exclusive_d = is_strategy_d_exclusive_enabled()
+
     if skip_new_entries:
         action_tag = "CLOSE_ALL_NO_NEW_ENTRIES"
         status_out = "triggered"
+    elif exclusive_d:
+        async def _run_strategy_d_wake() -> dict[str, Any]:
+            nonlocal open_before, candidates_scanned, orders_dispatched, action_tag
+            try:
+                from services.ccxt_universe_scheduler import get_ccxt_universe_scheduler
+
+                sched = get_ccxt_universe_scheduler()
+                if sched is not None and not sched._run_lock.locked():
+                    univ_res = await sched.trigger_now()
+                    candidates_scanned = int((univ_res or {}).get("persisted_count") or candidates_scanned)
+            except Exception as exc:
+                logger.warning("WAKE_CCXT_UNIVERSE_ERROR | %s", exc)
+            checker_res: dict[str, Any] = {}
+            try:
+                from config.settings import get_settings as _get_settings
+                from services.position_checker import get_position_checker
+
+                checker = get_position_checker(settings=_get_settings())
+                checker_res = await checker.check(trigger="wake_scan", force_llm=False)
+                open_before = int(checker_res.get("open_count") or open_before)
+                orders_dispatched = list(checker_res.get("opened") or [])
+                if not candidates_scanned:
+                    candidates_scanned = len(checker._strategy_d_universe_items())
+                action_tag = f"STRATEGY_D:{checker_res.get('action') or 'SCANNED'}"
+            except Exception as exc:
+                logger.warning("WAKE_STRATEGY_D_CHECKER_ERROR | %s", exc)
+                action_tag = f"ERROR:{exc}"
+            return {"position_checker": checker_res, "candidates_scanned": candidates_scanned}
+
+        scan_task = asyncio.create_task(_run_strategy_d_wake(), name="manual-wake-scan-strategy-d")
+        _BACKGROUND_SCAN_TASKS.add(scan_task)
+
+        def _on_sd_done(t: asyncio.Task[Any]) -> None:
+            _BACKGROUND_SCAN_TASKS.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.warning("WAKE_SCAN_BG_ERROR | %s", exc)
+                else:
+                    logger.info("WAKE_SCAN_BG_COMPLETE | result=%s", str(t.result())[:240])
+
+        scan_task.add_done_callback(_on_sd_done)
+        try:
+            await asyncio.wait_for(asyncio.shield(scan_task), timeout=max(0.05, float(wait_timeout_sec)))
+        except asyncio.TimeoutError:
+            status_out = "triggered_async"
+            action_tag = "STRATEGY_D_SCAN_RUNNING_IN_BACKGROUND"
+        except Exception as exc:
+            logger.warning("WAKE_SCAN_TICK_ERROR | %s", exc)
+            action_tag = f"ERROR:{exc}"
     elif hunter is not None:
         async def _run_background_scan() -> dict[str, Any]:
             nonlocal open_before, candidates_scanned, orders_dispatched, action_tag

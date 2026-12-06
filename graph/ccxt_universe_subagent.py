@@ -521,7 +521,9 @@ async def _default_fetch_ccxt_exchange_markets(
             mkt = markets.get(sym) or {}
             if not mkt.get("active", True):
                 continue
-            if not (mkt.get("swap") or mkt.get("linear") or mkt.get("future")):
+            if not (mkt.get("swap") or mkt.get("future")):
+                continue
+            if mkt.get("linear") is False:
                 continue
             if str(mkt.get("quote") or "").upper() != "USDT":
                 continue
@@ -570,7 +572,18 @@ async def _default_fetch_ccxt_exchange_markets(
         candidates.sort(key=lambda x: x["qvol"], reverse=True)
         if top_n and top_n > 0:
             candidates = candidates[: int(top_n)]
-        deep_symbols = {c["ccxt_sym"] for c in candidates[: max(0, int(deep_n))]} if deep_n and deep_n > 0 else {c["ccxt_sym"] for c in candidates}
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        exclusive_d = is_strategy_d_exclusive_enabled()
+        deep_symbols = (
+            set()
+            if exclusive_d
+            else (
+                {c["ccxt_sym"] for c in candidates[: max(0, int(deep_n))]}
+                if deep_n and deep_n > 0
+                else {c["ccxt_sym"] for c in candidates}
+            )
+        )
         sem = asyncio.Semaphore(DEFAULT_OHLCV_CONCURRENCY)
 
         async def _fetch_one(c: dict[str, Any]) -> dict[str, Any] | None:
@@ -582,11 +595,11 @@ async def _default_fetch_ccxt_exchange_markets(
                         return []
 
                 ohlcv_1m, ohlcv_5m = await asyncio.gather(
-                    _tf("1m", 60), _tf("5m", 60)
+                    _tf("1m", 80), _tf("5m", 35)
                 )
                 ohlcv_15m: list[list[float]] = []
                 ohlcv_1h: list[list[float]] = []
-                if c["ccxt_sym"] in deep_symbols:
+                if not exclusive_d and c["ccxt_sym"] in deep_symbols:
                     ohlcv_15m, ohlcv_1h = await asyncio.gather(
                         _tf("15m", 35), _tf("1h", 30)
                     )
@@ -643,6 +656,37 @@ def build_ccxt_universe_graph(
         return {"raw_markets": raw_markets, "errors": errors}
 
     async def evaluate_strategy_ab_node(state: CCXTUniverseState) -> dict[str, Any]:
+        from config.blacklist import is_hard_blacklisted
+        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+
+        if is_strategy_d_exclusive_enabled():
+            evaluated_d: list[dict[str, Any]] = []
+            for item in state.get("raw_markets") or []:
+                symbol = str(item.get("symbol") or "").upper()
+                base = symbol[:-4] if symbol.endswith("USDT") and len(symbol) > 4 else symbol
+                blocked, resolved_base = is_hard_blacklisted(base or symbol)
+                if blocked or not (resolved_base or base):
+                    continue
+                metrics = compute_scalp_metrics(item) or compute_ticker_fallback_metrics(item)
+                if not metrics:
+                    continue
+                row = _scanner_candidate_row(item, metrics)
+                if row is None:
+                    continue
+                row["matched_strategy"] = "STRATEGY_D"
+                row["metrics"] = {
+                    "source": "strategy_d_ccxt_discovery",
+                    "pct_24h": float(item.get("percentage_24h") or 0.0),
+                    "volume_ratio": float(metrics.get("volume_ratio") or 1.0),
+                }
+                evaluated_d.append(row)
+            evaluated_d.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+            return {
+                "evaluated_tickers": evaluated_d,
+                "strategy_a_count": 0,
+                "strategy_b_count": 0,
+            }
+
         evaluated: list[dict[str, Any]] = []
         a_cnt = 0
         b_cnt = 0
@@ -679,7 +723,9 @@ def build_ccxt_universe_graph(
         # Non-qualifying liquid perps still need to be tracked by the broad
         # parallel scalp scanner and the OpportunityHunter.
         from config.blacklist import is_hard_blacklisted
+        from services.strategy_d_scalper import STRATEGY_D_ID, is_strategy_d_exclusive_enabled
 
+        exclusive_d = is_strategy_d_exclusive_enabled()
         eval_by_key: dict[tuple[str, str], dict[str, Any]] = {
             (str(ev.get("exchange") or "").lower(), str(ev.get("symbol") or "").upper()): dict(ev)
             for ev in evaluated
@@ -702,6 +748,8 @@ def build_ccxt_universe_graph(
                 ev = _scanner_candidate_row(item, metrics)
             if ev is None:
                 continue
+            if exclusive_d:
+                ev["matched_strategy"] = "STRATEGY_D"
             canonical_rows.append(ev)
 
         with _DB_LOCK:
@@ -863,8 +911,10 @@ def build_ccxt_universe_graph(
                         "atr_15m_pct": float(metrics.get("atr_15m_pct") or 0.0),
                         "scalp_score": max(prev_score, ev_score),
                         "bias": str(ev.get("side") or "neutral").lower(),
-                        "active_strategy_id": str(
-                            ev.get("matched_strategy") or active_default
+                        "active_strategy_id": (
+                            STRATEGY_D_ID
+                            if exclusive_d
+                            else str(ev.get("matched_strategy") or active_default)
                         ),
                         "last_price": float(
                             item.get("last_price") or ev.get("last_price") or 0.0

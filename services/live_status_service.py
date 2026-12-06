@@ -70,6 +70,10 @@ def record_candidate(
         if strategy:
             row["strategy"] = str(strategy)
         _records[key] = row
+        if len(_records) > 200:
+            oldest = sorted(_records.items(), key=lambda kv: float(kv[1].get("ts") or 0.0))[: len(_records) - 200]
+            for old_k, _ in oldest:
+                _records.pop(old_k, None)
 
 
 def record_gatekeeper(

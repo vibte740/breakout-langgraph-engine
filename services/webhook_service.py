@@ -98,13 +98,13 @@ def clear_producer_idempotency_cache() -> None:
         _PRODUCER_IDEMP_SEEN.clear()
 
 
-def build_redis_queue_envelope(
+def build_in_memory_queue_envelope(
     payload: dict[str, Any],
     *,
     broker: str = "",
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build deterministic Redis queue metadata for an approved LangGraph setup."""
+    """Build deterministic in-memory execution metadata for an approved LangGraph setup."""
     from services.risk_guards import normalize_base_asset
 
     dt_now = now_utc or datetime.now(timezone.utc)
@@ -161,7 +161,7 @@ def build_redis_queue_envelope(
     )
 
     return {
-        "queue_mode": "redis",
+        "queue_mode": "in-memory",
         "idempotency_key": idempotency_key,
         "signal_id": signal_id,
         "enqueued_at_ts": round(now_ts, 3),
@@ -173,6 +173,9 @@ def build_redis_queue_envelope(
         "max_price_drift_pct": round(max_drift, 4),
         "max_atr_chase": round(max_atr_chase, 4),
     }
+
+
+build_redis_queue_envelope = build_in_memory_queue_envelope
 
 
 class WebhookService:

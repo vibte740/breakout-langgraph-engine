@@ -224,8 +224,8 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
 
     ccxt_scheduler = None
     try:
-        if exclusive_d or not bool(getattr(settings, "ccxt_universe_scheduler_enabled", True)):
-            logging.info("CCXT_UNIVERSE_SCHEDULER_DISABLED | strategy_d_exclusive=%s", exclusive_d)
+        if not bool(getattr(settings, "ccxt_universe_scheduler_enabled", True)):
+            logging.info("CCXT_UNIVERSE_SCHEDULER_DISABLED | setting=false")
         else:
             from services.ccxt_universe_scheduler import get_ccxt_universe_scheduler
 

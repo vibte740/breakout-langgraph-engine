@@ -321,3 +321,232 @@ def test_receiver_live_guards_strategy_d_exclusive(monkeypatch):
         ok, err = mod.check_strategy_d_exclusive(bad)
         assert ok is False
         assert err == mod.BLOCKED_NON_STRATEGY_D
+
+
+@pytest.mark.asyncio
+async def test_strategy_d_broad_ccxt_discovery_and_telemetry(tmp_path: Path, monkeypatch):
+    import sqlite3
+    import graph.ccxt_universe_subagent as cu
+    import services.scalping_db as sdb
+    from services.live_telemetry import TelemetryHub
+
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "true")
+    monkeypatch.setenv("ENGINE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ENGINE_LOG_DIR", str(tmp_path))
+
+    brain_db = tmp_path / "strategy_brain.sqlite"
+    canon_db = tmp_path / "canonical_strategy_universe.sqlite"
+    scalp_db = tmp_path / "scalping_system.sqlite"
+    monkeypatch.setenv("STRATEGY_BRAIN_DB", str(brain_db))
+    monkeypatch.setenv("CANONICAL_UNIVERSE_DB_PATH", str(canon_db))
+    monkeypatch.setattr(sdb, "SCALPING_DB_PATH", scalp_db)
+
+    StrategyBrainDB(db_path=brain_db).enforce_strategy_d_exclusive()
+
+    def _candles_1m():
+        base_ts = 1_700_000_000_000
+        return [
+            [base_ts + i * 60_000, 100.0 + i * 0.05, 100.2 + i * 0.05, 99.9 + i * 0.05, 100.1 + i * 0.05, 1200.0]
+            for i in range(40)
+        ]
+
+    def _candles_5m():
+        base_ts = 1_700_000_000_000
+        return [
+            [base_ts + i * 300_000, 100.0 + i * 0.1, 100.5 + i * 0.1, 99.8 + i * 0.1, 100.2 + i * 0.1, 5000.0]
+            for i in range(25)
+        ]
+
+    async def _fake_fetcher(ex_id: str) -> list[dict]:
+        # Produce 40 unique symbols total across 3 exchanges (well above static 25 cap)
+        idx_map = {"binance": range(1, 16), "bybit": range(16, 30), "okx": range(30, 41)}
+        out = []
+        for idx in idx_map.get(ex_id, []):
+            sym = f"COIN{idx}USDT"
+            out.append(
+                {
+                    "exchange": ex_id,
+                    "symbol": sym,
+                    "perp_ccxt": f"COIN{idx}/USDT:USDT",
+                    "last_price": 100.0 + idx * 0.1,
+                    "spread_pct": 0.02,
+                    "quote_volume_24h": 25_000_000.0 + idx * 100_000.0,
+                    "percentage_24h": 1.2 if idx % 2 == 0 else -1.1,
+                    "high_24h": 105.0,
+                    "low_24h": 95.0,
+                    "ohlcv_1m": _candles_1m(),
+                    "ohlcv_5m": _candles_5m(),
+                    "ohlcv_15m": [],
+                    "ohlcv_1h": [],
+                }
+            )
+        return out
+
+    res = await cu.run_ccxt_universe_scan(
+        db_path=canon_db,
+        exchanges=["binance", "bybit", "okx"],
+        market_fetcher=_fake_fetcher,
+    )
+    assert res["persisted_count"] == 40
+
+    conn_c = sqlite3.connect(str(canon_db))
+    c_rows = conn_c.execute("SELECT matched_strategy, COUNT(*) FROM active_strategy_tickers GROUP BY matched_strategy").fetchall()
+    conn_c.close()
+    assert c_rows == [("STRATEGY_D", 40)]
+
+    conn_s = sqlite3.connect(str(scalp_db))
+    s_rows = conn_s.execute("SELECT active_strategy_id, COUNT(*) FROM scalp_universe_tickers GROUP BY active_strategy_id").fetchall()
+    conn_s.close()
+    assert s_rows == [("strategy_d", 40)]
+
+    snap = TelemetryHub().snapshot()
+    assert snap["strategy"]["active_strategy_id"] == "strategy_d"
+    assert snap["strategy"]["slots"]["D"]["status"] == "ACTIVE"
+    assert snap["universe"]["syms_active_count"] == 40
+    assert len(snap["universe"]["top_tracked"]) == 40
+    assert all(row["strategy"] == "STRATEGY_D" for row in snap["universe"]["top_tracked"])
+
+
+@pytest.mark.asyncio
+async def test_strategy_d_scan_records_evaluations_and_dispatches(tmp_path: Path, monkeypatch):
+    import sqlite3
+    import time as _time
+    import services.live_status_service as lss
+    import services.scalping_db as sdb
+    from services.strategy_d_scalper import STRATEGY_D_ID
+
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "true")
+    monkeypatch.setenv("ENGINE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("STRATEGY_BRAIN_DB", str(tmp_path / "brain.sqlite"))
+    monkeypatch.setattr(sdb, "SCALPING_DB_PATH", tmp_path / "scalping.sqlite")
+    lss.reset_cycle()
+
+    # Populate 2 dynamic Strategy D coins in scalping DB
+    sdb.replace_universe_tickers(
+        [
+            {
+                "id": "binance:PASSUSDT",
+                "exchange": "binance",
+                "symbol": "PASSUSDT",
+                "base_asset": "PASS",
+                "volume_24h_usd": 50_000_000.0,
+                "spread_pct": 0.02,
+                "atr_1m_pct": 0.25,
+                "atr_5m_pct": 0.50,
+                "atr_15m_pct": 0.80,
+                "scalp_score": 8.5,
+                "bias": "long",
+                "active_strategy_id": STRATEGY_D_ID,
+                "last_price": 100.0,
+                "updated_at_utc3": "2026-12-07T02:00:00+03:00",
+            },
+            {
+                "id": "bybit:FAILUSDT",
+                "exchange": "bybit",
+                "symbol": "FAILUSDT",
+                "base_asset": "FAIL",
+                "volume_24h_usd": 30_000_000.0,
+                "spread_pct": 0.02,
+                "atr_1m_pct": 0.20,
+                "atr_5m_pct": 0.40,
+                "atr_15m_pct": 0.60,
+                "scalp_score": 7.5,
+                "bias": "neutral",
+                "active_strategy_id": STRATEGY_D_ID,
+                "last_price": 50.0,
+                "updated_at_utc3": "2026-12-07T02:00:00+03:00",
+            },
+        ]
+    )
+
+    now = _time.time()
+    base_ms = int((now - 60 * 35) // 60 * 60 * 1000)
+
+    def _strong_long_candles():
+        rows = []
+        price = 100.0
+        for i in range(36):
+            # Stair-step uptrend with mild dips so RSI7 stays 55..75 and ext <= 1.5 ATR
+            step = -0.04 if i in (8, 16, 24, 30) else 0.14
+            o = price
+            c = o + step
+            h = max(o, c) + 0.03
+            l = min(o, c) - 0.03
+            vol = 1000.0 if i < 34 else 2200.0
+            rows.append([base_ms + i * 60_000, o, h, l, c, vol])
+            price = c
+        return rows
+
+    def _flat_candles():
+        return [[base_ms + i * 60_000, 50.0, 50.01, 49.99, 50.0, 500.0] for i in range(36)]
+
+    class _MockMarket:
+        async def fetch_ohlcv(self, symbol, tf, limit=80, exchange_id=None):
+            return _strong_long_candles() if symbol == "PASSUSDT" else _flat_candles()
+
+        async def fetch_top_of_book(self, symbol, exchange_id=None):
+            return {"bid": 99.99, "ask": 100.01, "mid": 100.0, "spread_pct": 0.0002, "exchange": exchange_id or "binance"}
+
+        async def fetch_orderbook_depth_usd(self, ex_id, symbol, limit=5):
+            return 120_000.0
+
+        async def fetch_last_price(self, symbol, exchange_id=None):
+            return 104.0
+
+    class _MockWebhook:
+        def __init__(self):
+            self.sent = []
+
+        async def send_signal(self, payload, url=None):
+            self.sent.append(dict(payload))
+            return {"success": True, "response": {"status": "ok", "entry": payload["entry"], "order_id": "ord-sd-1"}}
+
+    class _FakeSettings:
+        strategy_d_exclusive_enabled = True
+        strategy_d_live_execution_enabled = True
+        position_checker_enabled = True
+        position_checker_require_market_cap = True  # Even if True, Strategy D bypasses CoinGecko
+        position_checker_scan_batch_size = 20
+        position_checker_scan_concurrency = 4
+        position_checker_min_margin_usdt = 2.5
+        order_list_leverage = 5
+        dry_run = False
+
+        @staticmethod
+        def get_enabled_exchanges():
+            return ["binance", "bybit", "okx"]
+
+    checker = PositionChecker(settings=_FakeSettings(), market_service=_MockMarket(), webhook_service=_MockWebhook(), state_path=tmp_path / "pc.json")
+    found = await checker._scan_live_candidates(now)
+    # FAILUSDT rejected & recorded; PASSUSDT evaluated & recorded (and if approved, dispatchable)
+    snaps = lss.candidate_snapshot(limit=25, direction="")
+    eval_syms = {row["symbol"] for row in snaps}
+    assert "FAILUSDT" in eval_syms
+    assert "PASSUSDT" in eval_syms
+    assert all(row.get("strategy") == "strategy_d" for row in snaps)
+    fail_row = next(row for row in snaps if row["symbol"] == "FAILUSDT")
+    assert fail_row["action"] == "reject"
+
+    # Also verify direct dispatch works cleanly with Strategy D contract & origin="lg"
+    disp = await checker._dispatch_direct_setup(
+        {
+            "symbol": "NEWPERPUSDT",
+            "side": "LONG",
+            "broker": "binance",
+            "strategy": "STRATEGY_D",
+            "strategy_id": "strategy_d",
+            "source": "strategy_d_1m",
+            "sl_roi_pct": 2.5,
+            "tp1_roi_pct": 2.5,
+            "tp2_roi_pct": 4.5,
+            "market_cap_usd": 0.0,  # missing CoinGecko cap must NOT block Strategy D
+        },
+        entry_price=10.0,
+        now=now,
+    )
+    assert disp["ok"] is True
+    sent_payload = checker._webhook_service.sent[-1]
+    assert sent_payload["strategy_id"] == "strategy_d"
+    assert sent_payload["origin"] == "lg"
+    assert sent_payload["leverage"] == 5
+    assert sent_payload["max_margin_usdt"] == 2.5

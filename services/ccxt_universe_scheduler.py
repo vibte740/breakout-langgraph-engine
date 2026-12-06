@@ -16,7 +16,7 @@ from graph.ccxt_universe_subagent import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SCAN_INTERVAL_SEC = 90.0
+DEFAULT_SCAN_INTERVAL_SEC = 45.0
 DEFAULT_WATCHDOG_INTERVAL_SEC = 30.0
 
 

@@ -58,6 +58,7 @@ from services.lifetime_exit import (
     position_net_pnl_usdt,
 )
 from services.order_list_queue import OrderListQueue
+from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
 from services.order_utils import f, reprice_signal_to_market
 
 CHECKER_LOG_TAG = "[POSITION_CHECKER]"
@@ -1255,6 +1256,108 @@ class PositionChecker:
         out.sort(key=lambda item: -f(item.get("score")))
         return out[:24]
 
+    def _strategy_d_universe_items(self) -> list[dict[str, Any]]:
+        """Load the broad dynamically-discovered USDT perpetual universe for Strategy D.
+
+        Reads both ``scalping_system.sqlite`` (``scalp_universe_tickers``) and
+        ``canonical_strategy_universe.sqlite`` (``active_strategy_tickers``)
+        where rows are tagged under ``strategy_d`` / ``STRATEGY_D``, filtered by
+        blacklist, and sorted by liquidity/score descending. Falls back to
+        ``_priority_symbols()`` only when both tables are empty on cold start.
+        """
+        from config.blacklist import is_hard_blacklisted
+        from services import scalping_db as _sdb
+
+        by_sym: dict[str, dict[str, Any]] = {}
+        scalp_path = Path(getattr(_sdb, "SCALPING_DB_PATH", _data_dir() / "scalping_system.sqlite"))
+        if scalp_path.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{scalp_path}?mode=ro", uri=True, timeout=3.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT exchange, symbol, base_asset, volume_24h_usd, spread_pct, scalp_score, last_price
+                        FROM scalp_universe_tickers
+                        WHERE LOWER(active_strategy_id) = 'strategy_d'
+                          AND last_price > 0
+                        ORDER BY scalp_score DESC, volume_24h_usd DESC
+                        LIMIT 500
+                        """
+                    ).fetchall()
+                    for r in rows:
+                        sym = str(r["symbol"] or "").strip().upper()
+                        base = str(r["base_asset"] or sym[:-4]).strip().upper()
+                        blocked, _ = is_hard_blacklisted(base or sym)
+                        if not sym or blocked:
+                            continue
+                        prev = by_sym.get(sym)
+                        score = f(r["scalp_score"])
+                        if prev is None or score > f(prev.get("scalp_score")):
+                            by_sym[sym] = {
+                                "symbol": sym,
+                                "broker": str(r["exchange"] or "").strip().lower(),
+                                "spread_pct": f(r["spread_pct"]),
+                                "quote_volume_24h": f(r["volume_24h_usd"]),
+                                "scalp_score": score,
+                            }
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        canon_raw = (
+            os.getenv("CANONICAL_STRATEGY_UNIVERSE_DB", "").strip()
+            or os.getenv("CANONICAL_UNIVERSE_DB", "").strip()
+            or str(_data_dir() / "canonical_strategy_universe.sqlite")
+        )
+        canon_path = Path(canon_raw)
+        if canon_path.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{canon_path}?mode=ro", uri=True, timeout=3.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT exchange, symbol, base_asset, quote_volume_24h, spread_pct, score, last_price
+                        FROM active_strategy_tickers
+                        WHERE UPPER(matched_strategy) = 'STRATEGY_D'
+                          AND last_price > 0
+                        ORDER BY score DESC, quote_volume_24h DESC
+                        LIMIT 500
+                        """
+                    ).fetchall()
+                    for r in rows:
+                        sym = str(r["symbol"] or "").strip().upper()
+                        base = str(r["base_asset"] or sym[:-4]).strip().upper()
+                        blocked, _ = is_hard_blacklisted(base or sym)
+                        if not sym or blocked:
+                            continue
+                        prev = by_sym.get(sym)
+                        score = f(r["score"])
+                        if prev is None or score > f(prev.get("scalp_score")):
+                            by_sym[sym] = {
+                                "symbol": sym,
+                                "broker": str(r["exchange"] or "").strip().lower(),
+                                "spread_pct": f(r["spread_pct"]),
+                                "quote_volume_24h": f(r["quote_volume_24h"]),
+                                "scalp_score": score,
+                            }
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        if by_sym:
+            out = list(by_sym.values())
+            out.sort(key=lambda it: (-f(it.get("scalp_score")), -f(it.get("quote_volume_24h"))))
+            return out
+
+        return [
+            {"symbol": sym, "broker": "", "spread_pct": 0.0, "quote_volume_24h": 0.0, "scalp_score": 0.0}
+            for sym in self._priority_symbols()
+        ]
+
     async def _scan_strategy_d_candidates(
         self,
         now: float,
@@ -1262,7 +1365,8 @@ class PositionChecker:
         open_positions: Sequence[Mapping[str, Any]] = (),
         persist_signals: bool = True,
     ) -> list[dict[str, Any]]:
-        """Evaluate the liquid universe with Strategy D (closed 1m candles + spread + depth)."""
+        """Evaluate the broad dynamic USDT perpetual universe with Strategy D (1m)."""
+        from services.live_status_service import record_candidate
         from services.scalping_db import record_strategy_d_signal
         from services.strategy_d_scalper import (
             STRATEGY_D_ID,
@@ -1274,47 +1378,103 @@ class PositionChecker:
         if market_service is None:
             return []
         cfg = _sd_cfg_fn(self.settings)
-        symbols = self._priority_symbols()
-        if not symbols:
+        universe_items = self._strategy_d_universe_items()
+        if not universe_items:
             return []
-        batch_size = max(1, int(getattr(self.settings, "position_checker_scan_batch_size", 8) or 8))
-        if batch_size < len(symbols):
-            start = self._scan_cursor % len(symbols)
-            symbols = [symbols[(start + idx) % len(symbols)] for idx in range(batch_size)]
-            self._scan_cursor = (start + batch_size) % len(symbols)
+        batch_size = max(1, int(getattr(self.settings, "position_checker_scan_batch_size", 25) or 25))
+        if batch_size < len(universe_items):
+            start = self._scan_cursor % len(universe_items)
+            batch_items = [universe_items[(start + idx) % len(universe_items)] for idx in range(batch_size)]
+            self._scan_cursor = (start + batch_size) % len(universe_items)
+        else:
+            batch_items = universe_items
 
         open_syms = _open_symbol_set(open_positions)
         market_caps = _load_market_cap_cache()
-        concurrency = max(1, int(getattr(self.settings, "position_checker_scan_concurrency", 6) or 6))
+        concurrency = max(1, int(getattr(self.settings, "position_checker_scan_concurrency", 10) or 10))
         sem = asyncio.Semaphore(concurrency)
         enabled_exchanges = list(self.settings.get_enabled_exchanges() or ["binance", "bybit", "okx"])
 
-        async def _eval_one(symbol: str) -> dict[str, Any] | None:
+        def _record_eval(
+            *,
+            symbol: str,
+            broker_hint: str,
+            direction: str,
+            reason: str,
+            approved: bool,
+            score: float = 0.0,
+            detail: str = "",
+        ) -> None:
+            try:
+                record_candidate(
+                    symbol=symbol,
+                    exchange=broker_hint or "all",
+                    stage="strategy_d",
+                    reason=reason,
+                    direction=direction,
+                    action="approve" if approved else "reject",
+                    detail=detail,
+                    confidence=round(min(1.0, max(0.0, score / 100.0)), 3),
+                    strategy=STRATEGY_D_ID,
+                )
+            except Exception:
+                pass
+
+        async def _eval_one(item: Mapping[str, Any]) -> dict[str, Any] | None:
+            symbol = str(item.get("symbol") or "").strip().upper()
+            preferred_broker = str(item.get("broker") or "").strip().lower()
+            ordered_exchanges = (
+                [preferred_broker] + [e for e in enabled_exchanges if e != preferred_broker]
+                if preferred_broker in enabled_exchanges
+                else list(enabled_exchanges)
+            )
             async with sem:
                 try:
-                    rows_1m, spread = await asyncio.gather(
-                        market_service.fetch_ohlcv(symbol, "1m", 80),
-                        market_service.fetch_spread_pct(symbol, "futures"),
+                    rows_1m, tob = await asyncio.gather(
+                        market_service.fetch_ohlcv(symbol, "1m", 80, exchange_id=preferred_broker or None),
+                        market_service.fetch_top_of_book(symbol, exchange_id=preferred_broker or None),
                         return_exceptions=True,
                     )
                 except Exception:
+                    _record_eval(
+                        symbol=symbol,
+                        broker_hint=preferred_broker,
+                        direction="",
+                        reason="market_fetch_error",
+                        approved=False,
+                    )
                     return None
                 if isinstance(rows_1m, BaseException) or not rows_1m:
+                    _record_eval(
+                        symbol=symbol,
+                        broker_hint=preferred_broker,
+                        direction="",
+                        reason="no_1m_ohlcv_data",
+                        approved=False,
+                    )
                     return None
-                spread_val: float | None = (
-                    None
-                    if isinstance(spread, BaseException) or spread is None
-                    else float(spread)
-                )
+                spread_val: float | None = None
+                resolved_ex = preferred_broker
+                if not isinstance(tob, BaseException) and isinstance(tob, dict):
+                    if tob.get("spread_pct") is not None:
+                        spread_val = float(tob["spread_pct"])
+                    resolved_ex = str(tob.get("exchange") or preferred_broker).lower()
+                if spread_val is None:
+                    db_spread_pct = f(item.get("spread_pct"), 0.0)
+                    if db_spread_pct > 0:
+                        spread_val = db_spread_pct / 100.0
+
                 depth_usd: float | None = None
                 try:
-                    for ex_id in enabled_exchanges:
+                    for ex_id in ordered_exchanges:
                         d = await asyncio.wait_for(
                             market_service.fetch_orderbook_depth_usd(ex_id, symbol, limit=5),
                             timeout=2.5,
                         )
                         if d and d > 0:
                             depth_usd = float(d)
+                            if not resolved_ex:
+                                resolved_ex = ex_id
                             break
                 except Exception:
                     depth_usd = None
@@ -1349,27 +1509,58 @@ class PositionChecker:
                     if log_key not in self._strategy_d_logged_candles:
                         self._strategy_d_logged_candles[log_key] = now
                         try:
-                            record_strategy_d_signal(sig.to_dict(), broker="", dispatched=False)
+                            record_strategy_d_signal(sig.to_dict(), broker=resolved_ex or "", dispatched=False)
                         except Exception:
                             pass
 
+                detail_str = (
+                    f"score={sig.signal_score:.1f} rsi7={sig.rsi7:.1f} "
+                    f"rvol={sig.rvol20:.2f} adx7={sig.adx7:.1f}"
+                )
                 if not sig.is_executable:
+                    _record_eval(
+                        symbol=symbol,
+                        broker_hint=resolved_ex,
+                        direction=sig.direction or "",
+                        reason=str(sig.rejection_reason or sig.signal_status or "below_threshold"),
+                        approved=False,
+                        score=sig.signal_score,
+                        detail=detail_str,
+                    )
                     return None
                 try:
                     from services.risk_guards import evaluate_symbol_prefilter
 
                     verdict = evaluate_symbol_prefilter(symbol, side=sig.direction)
                     if not bool(verdict.get("approved")):
+                        _record_eval(
+                            symbol=symbol,
+                            broker_hint=resolved_ex,
+                            direction=sig.direction or "",
+                            reason=str(verdict.get("reason") or "prefilter_rejected"),
+                            approved=False,
+                            score=sig.signal_score,
+                            detail=detail_str,
+                        )
                         return None
                 except Exception:
                     pass
+
                 market_cap = _market_cap_for(symbol, market_caps)
-                if bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= 500_000_000.0:
-                    return None
+                _record_eval(
+                    symbol=symbol,
+                    broker_hint=resolved_ex,
+                    direction=sig.direction or "",
+                    reason=f"{sig.signal_status} (score={sig.signal_score:.1f}, net=${sig.expected_net_profit:+.4f})",
+                    approved=True,
+                    score=sig.signal_score,
+                    detail=detail_str,
+                )
 
                 return {
                     "symbol": symbol,
                     "side": sig.direction,
+                    "broker": resolved_ex,
                     "price": sig.entry_price,
                     "breakout_candle_close_ts": sig.candle_close_ts_ms,
                     "breakout_candle_close": sig.entry_price,
@@ -1399,8 +1590,8 @@ class PositionChecker:
                     "scanned_at": now,
                 }
 
-        tasks = [asyncio.create_task(_eval_one(sym)) for sym in symbols]
-        done, pending = await asyncio.wait(tasks, timeout=18.0)
+        tasks = [asyncio.create_task(_eval_one(it)) for it in batch_items]
+        done, pending = await asyncio.wait(tasks, timeout=20.0)
         for task in pending:
             task.cancel()
         out: list[dict[str, Any]] = []
@@ -1414,18 +1605,16 @@ class PositionChecker:
         out.sort(key=lambda row: -f(row.get("score")))
         return out
 
-    async def _scan_live_candidates(self, now: float) -> list[dict[str, Any]]:
-        """Scan the liquid universe directly from live 1m/5m candles.
-
-        When ``strategy_d_live_execution_enabled`` is True, evaluates exclusively
-        via Strategy D (closed 1m candles). While False (shadow/STANDBY mode),
-        runs a throttled Strategy D diagnostic shadow pass to populate SQLite
-        alongside the existing fallback path.
-        """
+    async def _scan_live_candidates(
+        self, now: float, *, open_positions: Sequence[Mapping[str, Any]] = ()
+    ) -> list[dict[str, Any]]:
+        """Scan the broad liquid universe directly from live 1m candles."""
         if is_strategy_d_exclusive_enabled(self.settings) or bool(
             getattr(self.settings, "strategy_d_live_execution_enabled", False)
         ):
-            return await self._scan_strategy_d_candidates(now, persist_signals=True)
+            return await self._scan_strategy_d_candidates(
+                now, open_positions=open_positions, persist_signals=True
+            )
 
         if now - self._strategy_d_shadow_ts >= 15.0:
             self._strategy_d_shadow_ts = now
@@ -1808,8 +1997,12 @@ class PositionChecker:
                     setup.get("source"),
                 )
                 return {"ok": False, "error": sd_reason}
+        is_strategy_d = (
+            str(setup.get("source") or "") == "strategy_d_1m"
+            or str(setup.get("strategy_id") or "").lower() == "strategy_d"
+        )
         market_cap = f(setup.get("market_cap_usd"), 0.0)
-        if bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= 500_000_000.0:
+        if not is_strategy_d and bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= 500_000_000.0:
             return {"ok": False, "error": "market_cap_unverified"}
         # The DB/scan price can be minutes old. Re-anchor to the exact live
         # mark so the receiver's anti-chase drift guard does not reject a valid
@@ -1829,10 +2022,6 @@ class PositionChecker:
         leverage = max(
             1,
             int(getattr(self.settings, "order_list_leverage", 5) or 5),
-        )
-        is_strategy_d = (
-            str(setup.get("source") or "") == "strategy_d_1m"
-            or str(setup.get("strategy_id") or "").lower() == "strategy_d"
         )
         if is_strategy_d:
             sl_roi = max(0.5, f(setup.get("sl_roi_pct"), 3.0))
@@ -1899,7 +2088,7 @@ class PositionChecker:
                 f"{str(setup.get('reason') or '')[:120]}"
             ),
             "setup_type": "zero_idle_live" if is_strategy_d else "position_checker_live",
-            "origin": "lg_strategy_d" if is_strategy_d else "lg",
+            "origin": "lg",
             "mode": "LIVE",
             "size_mode": "balance_pct",
             "balance_pct": 0.25,
@@ -1919,12 +2108,21 @@ class PositionChecker:
         webhook = await self._ensure_webhook()
         if webhook is None:
             return {"ok": False, "error": "webhook_unavailable"}
-        try:
-            result = await asyncio.wait_for(webhook.send_signal(payload), timeout=8.0)
-        except asyncio.TimeoutError:
-            return {"ok": False, "error": "webhook_timeout"}
-        except Exception as exc:
-            return {"ok": False, "error": f"webhook_error:{exc}"}
+
+        from services.in_memory_queue import get_in_memory_execution_queue
+
+        async def _send_direct(_queued: dict[str, Any]) -> dict[str, Any]:
+            try:
+                return await asyncio.wait_for(webhook.send_signal(payload), timeout=8.0)
+            except asyncio.TimeoutError:
+                return {"success": False, "error": "webhook_timeout"}
+            except Exception as exc:
+                return {"success": False, "error": f"webhook_error:{exc}"}
+
+        mem_queue = get_in_memory_execution_queue()
+        result = await mem_queue.execute_now(payload, _send_direct)
+        if result.get("skipped") and not result.get("response"):
+            return {"ok": False, "skipped": True, "error": str(result.get("error") or "in_flight")}
         body = result.get("response") if isinstance(result.get("response"), dict) else {}
         status = str(body.get("status") or "").lower()
         accepted = {"ok", "executed", "partial_brackets", "accepted", "dry_run"}
@@ -2013,7 +2211,7 @@ class PositionChecker:
         if use_cache:
             candidates = list(self._direct_scan_rows)
         else:
-            candidates = await self._scan_live_candidates(now)
+            candidates = await self._scan_live_candidates(now, open_positions=positions)
             if candidates:
                 self._direct_scan_ts = now
                 self._direct_scan_rows = list(candidates)
@@ -2436,6 +2634,10 @@ class PositionChecker:
     async def check(self, *, trigger: str = "cycle", force_llm: bool = False) -> dict[str, Any]:
         async with self._lock:
             self.tick_count += 1
+            if trigger == "wake_scan":
+                self._direct_scan_ts = 0.0
+                self._last_entry_ts = 0.0
+                self._direct_reject_ts.clear()
             result = CheckerResult()
             now = self.clock()
             state_trigger = "flat_ok"

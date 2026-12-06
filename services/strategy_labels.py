@@ -15,6 +15,7 @@ from __future__ import annotations
 STRATEGY_A = "STRATEGY_A"
 STRATEGY_B = "STRATEGY_B"
 STRATEGY_C = "STRATEGY_C"
+STRATEGY_D = "STRATEGY_D"
 UNTAGGED = "EXTERNAL / UNTAGGED"
 
 
@@ -23,6 +24,8 @@ def strategy_display_label(strategy_id: str | None) -> str:
     sid = str(strategy_id or "").strip().lower()
     if not sid:
         return UNTAGGED
+    if sid in {"strategy_d", "strategy d", "strategy-d"}:
+        return STRATEGY_D
     if "liquidity_sweep" in sid:
         return STRATEGY_A
     if "momentum_burst" in sid or "burst" in sid:
