@@ -381,7 +381,8 @@ async def test_guardian_enforces_1s_two_stage_exit_and_live_close_flag(tmp_path)
     res = await guardian.tick()
     close_calls = [a for a in gw.actions if a["action"] == "EXIT_ON_BOUNCE"]
     assert [(c["symbol"], c["reason"]) for c in close_calls] == [
-        ("SOLUSDT", "FIRST_10S_POSITIVE_EXIT"),
-        ("DOGE-USDT-SWAP", "POST_1M_UNCONDITIONAL_EXIT"),
+        ("SOLUSDT", "FIRST_20S_POSITIVE_MANUAL_EXIT"),
+        ("DOGE-USDT-SWAP", "MAX_60S_MANUAL_EXIT"),
     ]
+    assert [a["exit_reason"] for a in res["actions"]] == ["Manual", "Manual"]
     assert res["positions"] == 3

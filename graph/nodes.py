@@ -2314,8 +2314,16 @@ async def agy_pretrade_gate_node(state: CoinMonitorState) -> Command:
         "leverage": int(getattr(settings, "target_leverage", 5)),
         "margin_usdt": float(getattr(settings, "min_position_margin_usdt", 5.0) or 5.0),
         "sl_roi_pct": float(getattr(settings, "sl_roi_pct", 0.088) or 0.088),
-        "tp1_roi_pct": float(getattr(settings, "tp1_roi_pct", 0.08) or 0.08),
-        "tp2_roi_pct": float(getattr(settings, "tp2_roi_pct", 0.12) or 0.12),
+        "tp1_roi_pct": (
+            0.0
+            if bool(getattr(settings, "disable_native_tp_orders", True))
+            else float(getattr(settings, "tp1_roi_pct", 0.08) or 0.08)
+        ),
+        "tp2_roi_pct": (
+            0.0
+            if bool(getattr(settings, "disable_native_tp_orders", True))
+            else float(getattr(settings, "tp2_roi_pct", 0.12) or 0.12)
+        ),
     }
 
     try:
@@ -2384,7 +2392,7 @@ async def hermes_posttrade_evaluator_node(state: CoinMonitorState) -> Command:
             "exit_price": float(payload.get("exit_price", 0.0) or 0.0),
             "pnl_usdt": float(payload.get("pnl_usdt", 0.0) or 0.0),
             "fees_usdt": float(payload.get("fees_usdt", 0.0) or 0.0),
-            "exit_reason": str(payload.get("exit_reason", "UNKNOWN")),
+            "exit_reason": str(payload.get("exit_reason", "Manual")),
             "held_seconds": float(payload.get("held_seconds", 0.0) or 0.0),
         }
         try:

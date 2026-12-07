@@ -7,20 +7,20 @@ reasons identical everywhere.
 
 Exact Two-Stage Rule (for EVERY open position):
 
-1. **First 10 seconds (``hold_seconds <= 10s``) — Instant Positive Close:**
+1. **First 20 seconds (``hold_seconds <= 20s``) — Instant Positive Manual Close:**
    * Poll live ``net_pnl_usdt`` (gross unrealized PnL minus estimated round-trip
      taker fees and funding) every ``1s`` immediately upon entry fill.
-   * If ``net_pnl_usdt > 0`` (strictly positive), immediately close at market
-     (``reduce_only=True``) and cancel all leftover SL/TP orders
-     (``Reason=FIRST_10S_POSITIVE_EXIT``).
+   * If ``net_pnl_usdt > 0`` (strictly positive), immediately close manually at
+     market (``reduce_only=True``, ``Exit Reason=Manual``) and cancel all leftover
+     orders (``Reason=FIRST_20S_POSITIVE_MANUAL_EXIT``).
 
-2. **Negative at 10s -> Wait 1 Minute (``60s``), Then Unconditional Close:**
-   * If ``net_pnl_usdt <= 0`` past ``10s``, do **NOT** close early — hold and
+2. **Hard 60-Second Cap (``hold_seconds >= 60s``) — Unconditional Manual Close:**
+   * If ``net_pnl_usdt <= 0`` past ``20s``, do **NOT** close early — hold and
      wait until ``hold_seconds >= 60s``.
-   * At ``hold_seconds >= 60s``, immediately close at market
-     (``reduce_only=True``) regardless of whether ``net_pnl_usdt`` is positive
-     or negative, and cancel all remaining SL/TP orders
-     (``Reason=POST_1M_UNCONDITIONAL_EXIT``).
+   * At ``hold_seconds >= 60s``, immediately close manually at market
+     (``reduce_only=True``, ``Exit Reason=Manual``) regardless of whether
+     ``net_pnl_usdt`` is positive or negative, and cancel all remaining orders
+     (``Reason=MAX_60S_MANUAL_EXIT``).
 """
 
 from __future__ import annotations
@@ -29,11 +29,11 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-FIRST_STAGE_POSITIVE_SECONDS = 10.0
+FIRST_STAGE_POSITIVE_SECONDS = 20.0
 UNCONDITIONAL_CLOSE_SECONDS = 60.0
 
 # Legacy constants retained for backward-compatible imports.
-FAST_PROFIT_LOCK_SECONDS = 10.0
+FAST_PROFIT_LOCK_SECONDS = 20.0
 HARD_MAX_HOLD_SECONDS = 60.0
 PROFIT_LOCK_MIN_NET_PNL_USDT = 0.0
 GIVEBACK_PEAK_USDT = 0.06
@@ -42,13 +42,15 @@ TIME_STOP_SECONDS = 60.0
 TIME_STOP_MIN_NET_PNL_USDT = 0.03
 DEFAULT_TAKER_FEE_PCT = 0.055
 
-REASON_FIRST_10S_POSITIVE = "FIRST_10S_POSITIVE_EXIT"
-REASON_POST_1M_UNCONDITIONAL = "POST_1M_UNCONDITIONAL_EXIT"
-REASON_FAST_PROFIT = REASON_FIRST_10S_POSITIVE
-REASON_MAX_HOLD = REASON_POST_1M_UNCONDITIONAL
+REASON_FIRST_20S_POSITIVE = "FIRST_20S_POSITIVE_MANUAL_EXIT"
+REASON_MAX_60S_MANUAL = "MAX_60S_MANUAL_EXIT"
+REASON_FIRST_10S_POSITIVE = REASON_FIRST_20S_POSITIVE
+REASON_POST_1M_UNCONDITIONAL = REASON_MAX_60S_MANUAL
+REASON_FAST_PROFIT = REASON_FIRST_20S_POSITIVE
+REASON_MAX_HOLD = REASON_MAX_60S_MANUAL
 REASON_OUT_OF_SCOPE = "NOT_SCALP_SCOPE"
 REASON_GIVEBACK = "LIFETIME_GIVEBACK_GUARD"
-REASON_TIME_STOP = REASON_POST_1M_UNCONDITIONAL
+REASON_TIME_STOP = REASON_MAX_60S_MANUAL
 
 SCALP_STRATEGY_MARKERS = (
     "parallel_scalp",
@@ -197,11 +199,11 @@ def evaluate_lifetime_exit(
     peak_net_pnl_usdt: float | None = None,
     scalp_only: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate the exact two-stage 1s exit rule for an open position.
+    """Evaluate the exact two-stage 1s manual-exit rule for an open position.
 
-    * ``hold_seconds <= 10.0`` and ``net_pnl_usdt > 0`` -> ``FIRST_10S_POSITIVE_EXIT``
-    * ``10.0 < hold_seconds < 60.0`` -> hold (never close early)
-    * ``hold_seconds >= 60.0`` -> ``POST_1M_UNCONDITIONAL_EXIT`` (regardless of PnL)
+    * ``hold_seconds <= 20.0`` and ``net_pnl_usdt > 0`` -> ``FIRST_20S_POSITIVE_MANUAL_EXIT``
+    * ``20.0 < hold_seconds < 60.0`` -> hold (never close early)
+    * ``hold_seconds >= 60.0`` -> ``MAX_60S_MANUAL_EXIT`` (regardless of PnL)
     """
     del profit_lock_seconds, max_hold_seconds, min_net_pnl_usdt
     lifetime = position_lifetime_seconds(pos, now=now)
@@ -214,6 +216,7 @@ def evaluate_lifetime_exit(
     decision: dict[str, Any] = {
         "should_close": False,
         "reason": "",
+        "exit_reason": "",
         "lifetime_seconds": lifetime,
         "net_pnl_usdt": net_pnl,
         "peak_net_pnl_usdt": peak,
@@ -230,7 +233,15 @@ def evaluate_lifetime_exit(
 
     if lifetime <= first_stage:
         if net_pnl is not None and net_pnl > 0.0:
-            decision.update(should_close=True, reason=REASON_FIRST_10S_POSITIVE)
+            decision.update(
+                should_close=True,
+                reason=REASON_FIRST_20S_POSITIVE,
+                exit_reason="Manual",
+            )
     elif lifetime >= unconditional_sec:
-        decision.update(should_close=True, reason=REASON_POST_1M_UNCONDITIONAL)
+        decision.update(
+            should_close=True,
+            reason=REASON_MAX_60S_MANUAL,
+            exit_reason="Manual",
+        )
     return decision

@@ -55,6 +55,8 @@ from services.lifetime_exit import (
     PROFIT_LOCK_MIN_NET_PNL_USDT,
     REASON_FAST_PROFIT,
     REASON_FIRST_10S_POSITIVE,
+    REASON_FIRST_20S_POSITIVE,
+    REASON_MAX_60S_MANUAL,
     REASON_MAX_HOLD,
     REASON_POST_1M_UNCONDITIONAL,
     UNCONDITIONAL_CLOSE_SECONDS,
@@ -620,10 +622,14 @@ class PositionChecker:
                     is_sd = False
             if not is_sd:
                 continue
+            _disable_native_tp = (
+                os.getenv("DISABLE_NATIVE_TP_ORDERS", "true").strip().lower()
+                in {"1", "true", "yes", "on"}
+            )
             sl = float(pos.get("stop_loss") or pos.get("current_sl") or 0.0)
             tp_count = int(pos.get("tp_count") or 0)
             tp = float(pos.get("take_profit") or 0.0)
-            if sl > 0 and (tp_count > 0 or tp > 0):
+            if sl > 0 and (_disable_native_tp or tp_count > 0 or tp > 0):
                 continue
             try:
                 res = await method(
@@ -653,10 +659,16 @@ class PositionChecker:
                     broker, sym, res.get("new_sl"), res.get("tp"),
                 )
             elif res.get("sl_verified"):
-                logger.warning(
-                    "POSITION_CHECKER_HEAL_PARTIAL | %s | %s | SL active, TP retry pending",
-                    broker, sym,
-                )
+                if _disable_native_tp:
+                    logger.info(
+                        "POSITION_CHECKER_HEALED_SL_ONLY | %s | %s | SL=%s (native TPs disabled)",
+                        broker, sym, res.get("new_sl"),
+                    )
+                else:
+                    logger.warning(
+                        "POSITION_CHECKER_HEAL_PARTIAL | %s | %s | SL active, TP retry pending",
+                        broker, sym,
+                    )
 
     # -- Tier 1a: 1s two-stage lifetime + net-PnL exit rule -------------
     async def _enforce_exits(
@@ -753,6 +765,7 @@ class PositionChecker:
                         "side": str(pos.get("side") or ""),
                         "held_sec": round(held, 1),
                         "reason": reason,
+                        "exit_reason": str(decision.get("exit_reason") or "Manual"),
                         "net_pnl_usdt": None
                         if net_pnl is None
                         else round(net_pnl, 4),
@@ -773,13 +786,13 @@ class PositionChecker:
                     )
                 log_fn = (
                     logger.warning
-                    if reason == REASON_FIRST_10S_POSITIVE
+                    if reason == REASON_FIRST_20S_POSITIVE
                     else logger.critical
                 )
                 net_txt = "unknown" if net_pnl is None else f"{net_pnl:+.4f}"
                 log_fn(
                     f"LIFETIME_EXIT | {broker} | {sym} | Lifetime={held:.1f}s | "
-                    f"NetPnL={net_txt} USDT | Reason={reason}"
+                    f"NetPnL={net_txt} USDT | ExitReason=Manual | Reason={reason}"
                 )
             else:
                 survivors.append(pos)
@@ -2075,6 +2088,15 @@ class PositionChecker:
                 sl_price = entry_price * (1.0 + move_sl)
                 tp1_price = entry_price * (1.0 - move_tp)
                 tp2_price = 0.0
+        _disable_native_tp = (
+            os.getenv("DISABLE_NATIVE_TP_ORDERS", "true").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        if _disable_native_tp:
+            tp1_price = 0.0
+            tp2_price = 0.0
+            tp1_roi = 0.0
+            tp2_roi = 0.0
         bucket = int(now // 60)
         candle_ts_ms = int(setup.get("breakout_candle_close_ts") or int(now * 1000))
         payload: dict[str, Any] = {
@@ -2088,17 +2110,17 @@ class PositionChecker:
             "entry": round(entry_price, 10),
             "entry_price": round(entry_price, 10),
             "stop_loss": round(sl_price, 10),
-            "tp1": round(tp1_price, 10),
-            "tp2": round(tp2_price, 10) if tp2_price > 0 else 0.0,
+            "tp1": 0.0 if _disable_native_tp else round(tp1_price, 10),
+            "tp2": 0.0 if _disable_native_tp else (round(tp2_price, 10) if tp2_price > 0 else 0.0),
             "breakout_candle_close_ts": candle_ts_ms,
             "breakout_candle_close": round(entry_price, 10),
             "breakout_close": round(entry_price, 10),
             "sl_roi_pct": sl_roi,
             "tp1_roi_pct": tp1_roi,
             "tp2_roi_pct": tp2_roi,
-            "single_tp": True,
-            "backstop_only": False,
-            "tp1_close_pct": 1.0,
+            "single_tp": False if _disable_native_tp else True,
+            "backstop_only": _disable_native_tp,
+            "tp1_close_pct": 0.0 if _disable_native_tp else 1.0,
             "tp2_close_pct": 0.0,
             "leverage": leverage,
             "margin_mode": "isolated",

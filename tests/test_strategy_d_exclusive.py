@@ -228,8 +228,10 @@ async def test_position_checker_and_webhook_service_gates(tmp_path: Path, monkey
     assert good_res["success"] is True
     assert captured[-1]["margin_usdt"] == pytest.approx(2.5)
     assert captured[-1]["leverage"] == 5
+    assert captured[-1]["backstop_only"] is True
     assert captured[-1]["single_tp"] is False
-    assert captured[-1]["tp2"] == pytest.approx(100.9)
+    assert float(captured[-1]["tp1"]) == 0.0
+    assert float(captured[-1]["tp2"]) == 0.0
 
     close_res = await ws.send_signal(
         {"exchange": "binance", "symbol": "SOLUSDT", "side": "close", "reduce_only": True, "strategy_id": "strategy_a"}

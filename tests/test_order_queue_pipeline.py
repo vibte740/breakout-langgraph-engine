@@ -350,7 +350,8 @@ async def test_checker_holds_unprofitable_until_safety_max(tmp_path):
     gateway.positions[0]["opened_at"] = now - 61.0
     payload = await checker.check(trigger="test")
     assert payload["closed_60s"] == 1
-    assert payload["closed"][0]["reason"] == "POST_1M_UNCONDITIONAL_EXIT"
+    assert payload["closed"][0]["reason"] == "MAX_60S_MANUAL_EXIT"
+    assert payload["closed"][0]["exit_reason"] == "Manual"
 
 
 class _FakeLiveMarketService:
@@ -442,15 +443,16 @@ async def test_zero_idle_direct_live_scan_fills_target(tmp_path):
     assert top["strategy_id"] == "POSITION_CHECKER"
     assert top["immediate_sync"] is True
     assert top["leverage"] == 5
-    # Every entry now carries its explicit reduce-only SL + TP prices.
+    # Native TPs disabled: entry carries protective reduce-only SL only.
     assert float(top["stop_loss"]) > 0
-    assert float(top["tp1"]) > 0
+    assert float(top["tp1"]) == 0.0
+    assert float(top["tp2"]) == 0.0
     if top["side"] == "LONG":
         assert float(top["stop_loss"]) < float(top["entry"])
-        assert float(top["tp1"]) > float(top["entry"])
-    assert top["single_tp"] is True
+    assert top["backstop_only"] is True
+    assert top["single_tp"] is False
     assert top["sl_roi_pct"] == 7.5
-    assert top["tp1_roi_pct"] == 8.0
+    assert top["tp1_roi_pct"] == 0.0
     assert top["breakout_candle_close"] > 0
     assert top["breakout_candle_close_ts"] > 0
 

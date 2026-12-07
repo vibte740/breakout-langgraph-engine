@@ -336,5 +336,55 @@ async def test_parallel_five_strategies_enqueue_and_drain_fifo(monkeypatch):
         "strategy_e",
     }
     assert all(p["leverage"] == 5 and p["margin_mode"] == "isolated" for p in dispatched)
-    assert all(p["stop_loss"] > 0 and p["take_profit"] > 0 and p["reduce_only_exits"] is True for p in dispatched)
+    assert all(
+        p["stop_loss"] > 0
+        and p["take_profit"] == 0.0
+        and p["tp1"] == 0.0
+        and p["backstop_only"] is True
+        and p["reduce_only_exits"] is True
+        for p in dispatched
+    )
     assert get_in_memory_execution_queue().depth() == 0
+
+
+@pytest.mark.asyncio
+async def test_in_memory_queue_instant_dispatch_under_200ms(monkeypatch):
+    import time
+    from services.in_memory_queue import get_in_memory_execution_queue, reset_in_memory_execution_queue
+
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    reset_in_memory_execution_queue()
+    q = get_in_memory_execution_queue()
+    seen: list[tuple[str, str, float]] = []
+    t_start = time.perf_counter()
+
+    async def _instant_dispatch(item: dict[str, Any]) -> dict[str, Any]:
+        seen.append((item["broker"], item["symbol"], time.perf_counter() - t_start))
+        return {"ok": True, "success": True}
+
+    q.set_instant_dispatcher(_instant_dispatch)
+    try:
+        ok, status = await q.enqueue(
+            {
+                "broker": "binance",
+                "symbol": "SOLUSDT",
+                "side": "LONG",
+                "strategy_id": "strategy_a",
+                "entry": 100.0,
+                "sl": 99.0,
+                "tp1": 0.0,
+                "idempotency_key": "instant-dispatch-1",
+            }
+        )
+        assert ok is True
+        assert status == "INSTANT_DISPATCH"
+        await q.flush_instant_tasks()
+        assert q.depth() == 0
+        assert len(seen) == 1
+        assert seen[0][0] == "binance" and seen[0][1] == "SOLUSDT"
+        assert seen[0][2] < 0.2
+        assert q.executed_total == 1
+        assert q.instant_dispatched_total == 1
+        assert ("binance", "SOLUSDT") not in q.in_flight_symbols
+    finally:
+        q.clear_instant_dispatcher()

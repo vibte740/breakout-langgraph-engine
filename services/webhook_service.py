@@ -608,6 +608,37 @@ class WebhookService:
                 logger.error(f"Webhook blocked: {roi_reason} | payload={payload.get('symbol')}")
                 return {"success": False, "error": roi_reason}
 
+        # When native exchange TP orders are disabled, strip TP1/TP2 after local
+        # bracket validation so exchanges attach protective SL only and manual
+        # market exits control taking profit without TP limit interference.
+        _disable_native_tp = (
+            str(
+                getattr(
+                    self.settings,
+                    "disable_native_tp_orders",
+                    os.getenv("DISABLE_NATIVE_TP_ORDERS", "true"),
+                )
+            )
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"}
+        )
+        if not is_demo_trainer and not is_reduce_only and _disable_native_tp and isinstance(payload, dict):
+            payload = {
+                **payload,
+                "backstop_only": True,
+                "single_tp": False,
+                "tp1": 0.0,
+                "tp2": 0.0,
+                "take_profit": 0.0,
+                "take_profit_2": 0.0,
+                "tp": 0.0,
+                "tp1_roi_pct": 0.0,
+                "tp2_roi_pct": 0.0,
+                "tp1_close_pct": 0.0,
+                "tp2_close_pct": 0.0,
+            }
+
         if is_demo_trainer:
             # Always route DEMO practice dispatches to /webhook/all (strictly DEMO, never LIVE).
             base = str(self.settings.webhook_url or "").strip()

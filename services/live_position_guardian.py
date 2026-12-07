@@ -527,7 +527,11 @@ class LivePosition:
 
     @property
     def is_naked(self) -> bool:
-        return self.current_sl <= 0 or self.tp_count < 1
+        disable_tp = (
+            os.getenv("DISABLE_NATIVE_TP_ORDERS", "true").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        return self.current_sl <= 0 or ((not disable_tp) and self.tp_count < 1)
 
 
 def _normalize_symbol(symbol: str) -> str:
@@ -605,14 +609,25 @@ def evaluate_position(
 
     # 1. Zero-orphan protection always wins over every other rule.
     if position.is_naked:
+        disable_tp = (
+            os.getenv("DISABLE_NATIVE_TP_ORDERS", "true").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
         return GuardianDecision(
             action="PROTECT",
             reason=(
-                f"naked live position (SL={position.current_sl:.8g}, "
+                f"naked live position (SL={position.current_sl:.8g}); "
+                "attaching protective SL only"
+                if disable_tp
+                else f"naked live position (SL={position.current_sl:.8g}, "
                 f"TPs={position.tp_count}); attaching 6.5% ROI SL + TP1/TP2"
             ),
             sl_roi_pct=-INITIAL_SL_ROI * 100.0,
-            badge="🛡️ Protected | Native SL 6.5% + TP1/TP2 attached",
+            badge=(
+                "🛡️ Protected | Native SL only (manual exit)"
+                if disable_tp
+                else "🛡️ Protected | Native SL 6.5% + TP1/TP2 attached"
+            ),
             severity="warning",
         )
 
@@ -1356,9 +1371,9 @@ class LivePositionGuardian:
                         state.first_seen_ts = now
                     state.peak_roi_pct = max(state.peak_roi_pct, pos.roi_pct)
 
-                    # 1s two-stage lifetime + net-PnL exit rule for EVERY open position:
-                    # 1) hold_seconds <= 10s & net_pnl_usdt > 0 -> FIRST_10S_POSITIVE_EXIT
-                    # 2) negative at 10s -> hold until hold_seconds >= 60s -> POST_1M_UNCONDITIONAL_EXIT
+                    # 1s two-stage lifetime + net-PnL manual-exit rule for EVERY open position:
+                    # 1) hold_seconds <= 20s & net_pnl_usdt > 0 -> FIRST_20S_POSITIVE_MANUAL_EXIT (Manual)
+                    # 2) negative at 20s -> hold until hold_seconds >= 60s -> MAX_60S_MANUAL_EXIT (Manual)
                     raw_with_open = {**dict(raw), "mode": pos.mode}
                     if position_opened_at(raw_with_open) <= 0:
                         raw_with_open["opened_at"] = state.first_seen_ts
@@ -1399,7 +1414,7 @@ class LivePositionGuardian:
                             close_result = {"ok": False, "error": str(exc)}
                         logger.warning(
                             "LIFETIME_EXIT | %s | %s | Lifetime=%.1fs | "
-                            "NetPnL=%s USDT | Reason=%s",
+                            "NetPnL=%s USDT | ExitReason=Manual | Reason=%s",
                             pos.broker,
                             pos.symbol,
                             lifetime_sec,
@@ -1414,6 +1429,7 @@ class LivePositionGuardian:
                                     "side": pos.side,
                                     "action": "EXIT_ON_BOUNCE",
                                     "reason": exit_reason,
+                                    "exit_reason": "Manual",
                                     "lifetime_seconds": round(lifetime_sec, 1),
                                     "net_pnl_usdt": None
                                     if net_pnl is None

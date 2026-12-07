@@ -794,6 +794,78 @@ def load_active_parallel_strategies(brain: Any) -> list[dict[str, Any]]:
     return out
 
 
+async def _dispatch_queued_item(
+    item: Mapping[str, Any],
+    *,
+    ws: Any,
+    open_pairs: set[tuple[str, str]],
+    cap: int,
+) -> dict[str, Any]:
+    """Build webhook payload and dispatch one queued setup immediately."""
+    from services.in_memory_queue import normalize_symbol
+    from services.strategy_labels import strategy_display_label
+    from services.trading_control import is_trading_halted
+
+    if is_trading_halted():
+        return {"ok": False, "skipped": True, "error": "trading_halted"}
+    broker = str(item.get("broker") or item.get("exchange") or "").strip().lower()
+    symbol = normalize_symbol(item.get("symbol") or "")
+    if not broker or not symbol:
+        return {"ok": False, "skipped": True, "error": "invalid_broker_or_symbol"}
+    if (broker, symbol) in open_pairs or len(open_pairs) >= cap:
+        return {"ok": False, "skipped": True, "error": "slot_or_duplicate_guard"}
+
+    side = str(item.get("side") or "LONG").strip().upper()
+    action = "BUY" if side == "LONG" else "SELL"
+    sid = str(item.get("strategy_id") or "strategy_d").strip()
+    margin = max(2.5, min(6.0, float(item.get("margin_usdt") or 2.5)))
+    entry = float(item.get("entry") or 0.0)
+    sl = float(item.get("sl") or 0.0)
+    disable_native_tp = (
+        os.getenv("DISABLE_NATIVE_TP_ORDERS", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+    tp1 = 0.0 if disable_native_tp else float(item.get("tp1") or 0.0)
+    if entry <= 0 or sl <= 0 or ((not disable_native_tp) and tp1 <= 0):
+        return {"ok": False, "skipped": True, "error": "missing_sl_or_tp"}
+
+    payload = {
+        "exchange": broker,
+        "symbol": symbol,
+        "perp_ticker": symbol,
+        "side": side,
+        "action": action,
+        "strategy_id": sid,
+        "strategy": strategy_display_label(sid),
+        "strategy_detail": sid,
+        "entry_price": entry,
+        "stop_loss": sl,
+        "take_profit": tp1,
+        "tp1": tp1,
+        "tp2": 0.0 if disable_native_tp else item.get("tp2"),
+        "sl_roi_pct": float(item.get("sl_roi_pct") or 5.0),
+        "tp1_roi_pct": 0.0 if disable_native_tp else float(item.get("tp1_roi_pct") or 5.0),
+        "tp2_roi_pct": 0.0 if disable_native_tp else float(item.get("tp2_roi_pct") or 0.0),
+        "single_tp": False if disable_native_tp else (item.get("tp2") is None),
+        "backstop_only": disable_native_tp,
+        "leverage": 5,
+        "margin_mode": "isolated",
+        "margin_usdt": margin,
+        "reduce_only": False,
+        "reduce_only_exits": True,
+        "origin": "lg",
+        "source": "LANGGRAPH",
+        "immediate_sync": True,
+        "idempotency_key": item.get("idempotency_key"),
+        "signal_id": item.get("signal_id"),
+    }
+    res = await ws.send_signal(payload)
+    if res.get("success"):
+        open_pairs.add((broker, symbol))
+        return {"ok": True, **res}
+    return {"ok": False, **res}
+
+
 async def drain_parallel_execution_queue(
     *,
     webhook_service: Any | None = None,
@@ -803,7 +875,6 @@ async def drain_parallel_execution_queue(
     """Drain queued setups from ``InMemoryExecutionQueue`` and dispatch via WebhookService."""
     from config.settings import get_settings
     from services.in_memory_queue import get_in_memory_execution_queue, normalize_symbol
-    from services.strategy_labels import strategy_display_label
     from services.trading_control import is_trading_halted
 
     if is_trading_halted():
@@ -829,66 +900,20 @@ async def drain_parallel_execution_queue(
     if q.depth() <= 0:
         return []
 
-    ws = webhook_service
-    if ws is None:
-        from services.webhook_service import WebhookService
+    async def _exec_with(ws: Any) -> list[dict[str, Any]]:
+        return await q.drain(
+            lambda item: _dispatch_queued_item(
+                item, ws=ws, open_pairs=open_pairs, cap=cap
+            )
+        )
 
-        ws = WebhookService(settings)
+    if webhook_service is not None:
+        return await _exec_with(webhook_service)
 
-    async def _exec(item: Mapping[str, Any]) -> dict[str, Any]:
-        broker = str(item.get("broker") or item.get("exchange") or "").strip().lower()
-        symbol = normalize_symbol(item.get("symbol") or "")
-        if not broker or not symbol:
-            return {"ok": False, "skipped": True, "error": "invalid_broker_or_symbol"}
-        if (broker, symbol) in open_pairs or len(open_pairs) >= cap:
-            return {"ok": False, "skipped": True, "error": "slot_or_duplicate_guard"}
+    from services.webhook_service import WebhookService
 
-        side = str(item.get("side") or "LONG").strip().upper()
-        action = "BUY" if side == "LONG" else "SELL"
-        sid = str(item.get("strategy_id") or "strategy_d").strip()
-        margin = max(2.5, min(6.0, float(item.get("margin_usdt") or 2.5)))
-        entry = float(item.get("entry") or 0.0)
-        sl = float(item.get("sl") or 0.0)
-        tp1 = float(item.get("tp1") or 0.0)
-        if entry <= 0 or sl <= 0 or tp1 <= 0:
-            return {"ok": False, "skipped": True, "error": "missing_sl_or_tp"}
-
-        payload = {
-            "exchange": broker,
-            "symbol": symbol,
-            "perp_ticker": symbol,
-            "side": side,
-            "action": action,
-            "strategy_id": sid,
-            "strategy": strategy_display_label(sid),
-            "strategy_detail": sid,
-            "entry_price": entry,
-            "stop_loss": sl,
-            "take_profit": tp1,
-            "tp1": tp1,
-            "tp2": item.get("tp2"),
-            "sl_roi_pct": float(item.get("sl_roi_pct") or 5.0),
-            "tp1_roi_pct": float(item.get("tp1_roi_pct") or 5.0),
-            "tp2_roi_pct": float(item.get("tp2_roi_pct") or 0.0),
-            "single_tp": item.get("tp2") is None,
-            "leverage": 5,
-            "margin_mode": "isolated",
-            "margin_usdt": margin,
-            "reduce_only": False,
-            "reduce_only_exits": True,
-            "origin": "lg",
-            "source": "LANGGRAPH",
-            "immediate_sync": True,
-            "idempotency_key": item.get("idempotency_key"),
-            "signal_id": item.get("signal_id"),
-        }
-        res = await ws.send_signal(payload)
-        if res.get("success"):
-            open_pairs.add((broker, symbol))
-            return {"ok": True, **res}
-        return {"ok": False, **res}
-
-    return await q.drain(_exec)
+    async with WebhookService(settings) as own_ws:
+        return await _exec_with(own_ws)
 
 
 _WAKE_EVENT: asyncio.Event | None = None
@@ -1035,59 +1060,92 @@ async def run_parallel_scalp_forever(
     except Exception as exc:
         logger.warning("PARALLEL_SCALP_REGISTER_FAILED | %s", exc)
 
+    from config.settings import get_settings
+    from services.in_memory_queue import get_in_memory_execution_queue, normalize_symbol
+    from services.webhook_service import WebhookService
+
     graph = build_parallel_scalp_graph()
     register_graph_services(brain=brain, market_service=market_service)
     logger.info(
         "PARALLEL_SCALP_GRAPH_STARTED | tick=%.0fs | ts=%s", float(tick_seconds), _utc3_iso()
     )
-    while not (stop_event is not None and stop_event.is_set()):
-        started = time.time()
+    settings = get_settings()
+    cap = int(getattr(settings, "max_concurrent_positions", 10) or 10)
+    live_open_pairs: set[tuple[str, str]] = set()
+    mem_queue = get_in_memory_execution_queue()
+
+    async with WebhookService(settings) as instant_ws:
+        mem_queue.set_instant_dispatcher(
+            lambda item: _dispatch_queued_item(
+                item, ws=instant_ws, open_pairs=live_open_pairs, cap=cap
+            )
+        )
         try:
-            strategies = load_active_parallel_strategies(brain)
-            history: list[dict[str, Any]] = []
-            open_positions: list[dict[str, Any]] = []
-            if gateway is not None:
+            while not (stop_event is not None and stop_event.is_set()):
+                started = time.time()
                 try:
-                    history = await gateway.list_closed_trades(limit=60, mode="live") or []
-                except Exception:
-                    history = []
+                    strategies = load_active_parallel_strategies(brain)
+                    history: list[dict[str, Any]] = []
+                    open_positions: list[dict[str, Any]] = []
+                    if gateway is not None:
+                        try:
+                            history = await gateway.list_closed_trades(limit=60, mode="live") or []
+                        except Exception:
+                            history = []
+                        try:
+                            open_positions = await gateway.list_live_positions() or []
+                        except Exception:
+                            open_positions = []
+                    live_open_pairs.clear()
+                    for p in open_positions:
+                        try:
+                            qty_val = abs(float(p.get("qty") or p.get("size") or 0.0))
+                        except (TypeError, ValueError):
+                            qty_val = 0.0
+                        if qty_val > 0:
+                            b_id = str(p.get("broker") or p.get("exchange") or "").strip().lower()
+                            s_id = normalize_symbol(p.get("symbol") or "")
+                            if b_id and s_id:
+                                live_open_pairs.add((b_id, s_id))
+                    if strategies:
+                        tick_timeout = float(os.getenv("PARALLEL_SCALP_TICK_TIMEOUT_SECONDS", "75") or 75)
+                        async with _tick_lock():
+                            await asyncio.wait_for(
+                                graph.ainvoke(
+                                    {
+                                        "strategies": strategies,
+                                        "scan_ts": started,
+                                        "history": history,
+                                        "open_positions": open_positions,
+                                        "brain": brain,
+                                        "market_service": market_service,
+                                        "node_results": [],
+                                        "enqueue_events": [],
+                                        "errors": [],
+                                    },
+                                    config={"recursion_limit": 60},
+                                ),
+                                timeout=tick_timeout,
+                            )
+                        await mem_queue.flush_instant_tasks()
+                        await drain_parallel_execution_queue(
+                            webhook_service=instant_ws,
+                            open_positions=open_positions,
+                        )
+                    else:
+                        logger.info("PARALLEL_SCALP_NO_ACTIVE_NODES | waiting for factory registration")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("PARALLEL_SCALP_TICK_ERROR | %s", exc)
+                elapsed = time.time() - started
+                sleep_for = max(2.0, float(tick_seconds) - elapsed)
                 try:
-                    open_positions = await gateway.list_live_positions() or []
-                except Exception:
-                    open_positions = []
-            if strategies:
-                tick_timeout = float(os.getenv("PARALLEL_SCALP_TICK_TIMEOUT_SECONDS", "75") or 75)
-                async with _tick_lock():
-                    await asyncio.wait_for(
-                        graph.ainvoke(
-                            {
-                                "strategies": strategies,
-                                "scan_ts": started,
-                                "history": history,
-                                "open_positions": open_positions,
-                                "brain": brain,
-                                "market_service": market_service,
-                                "node_results": [],
-                                "enqueue_events": [],
-                                "errors": [],
-                            },
-                            config={"recursion_limit": 60},
-                        ),
-                        timeout=tick_timeout,
-                    )
-                await drain_parallel_execution_queue(open_positions=open_positions)
-            else:
-                logger.info("PARALLEL_SCALP_NO_ACTIVE_NODES | waiting for factory registration")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("PARALLEL_SCALP_TICK_ERROR | %s", exc)
-        elapsed = time.time() - started
-        sleep_for = max(2.0, float(tick_seconds) - elapsed)
-        try:
-            await asyncio.wait_for(_wake_event().wait(), timeout=sleep_for)
-            _wake_event().clear()
-        except asyncio.TimeoutError:
-            pass
-        except asyncio.CancelledError:
-            raise
+                    await asyncio.wait_for(_wake_event().wait(), timeout=sleep_for)
+                    _wake_event().clear()
+                except asyncio.TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    raise
+        finally:
+            mem_queue.clear_instant_dispatcher()

@@ -45,8 +45,31 @@ class InMemoryExecutionQueue:
         self._idempotency_seen: dict[str, float] = {}
         self.enqueued_total: int = 0
         self.executed_total: int = 0
+        self.instant_dispatched_total: int = 0
         self.discarded_total: int = 0
         self.last_discard_reason: str = ""
+        self._instant_dispatcher: (
+            Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None
+        ) = None
+        self._instant_tasks: set[asyncio.Task[Any]] = set()
+
+    def set_instant_dispatcher(
+        self,
+        dispatcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None,
+    ) -> None:
+        """Register an async callback spawned immediately via asyncio.create_task on enqueue."""
+        self._instant_dispatcher = dispatcher
+
+    def clear_instant_dispatcher(self) -> None:
+        """Detach the instant dispatcher (fallback to buffered drain mode)."""
+        self._instant_dispatcher = None
+
+    async def flush_instant_tasks(self) -> list[Any]:
+        """Await all currently running instant-dispatch tasks (primarily for tests)."""
+        pending = list(self._instant_tasks)
+        if not pending:
+            return []
+        return list(await asyncio.gather(*pending, return_exceptions=True))
 
     def _get_queue(self) -> asyncio.Queue[dict[str, Any]]:
         loop = asyncio.get_running_loop()
@@ -105,8 +128,13 @@ class InMemoryExecutionQueue:
         if release_idempotency_key:
             self._idempotency_seen.pop(str(release_idempotency_key).strip(), None)
 
-    async def enqueue(self, item: Mapping[str, Any]) -> tuple[bool, str]:
-        """Validate, claim ``(broker, symbol)``, and push onto ``asyncio.Queue`` (non-blocking)."""
+    async def enqueue(
+        self,
+        item: Mapping[str, Any],
+        *,
+        _trigger_instant: bool = True,
+    ) -> tuple[bool, str]:
+        """Validate, claim ``(broker, symbol)``, and enqueue or instant-dispatch (<200ms)."""
         from services.strategy_d_scalper import (
             is_strategy_allowed,
             is_strategy_d_allowed,
@@ -147,17 +175,40 @@ class InMemoryExecutionQueue:
             self.last_discard_reason = reason
             return False, reason
 
+        queued_item = {
+            **payload,
+            "_mem_broker": broker,
+            "_mem_claim_broker": claim_broker,
+            "_mem_symbol": symbol,
+            "_mem_idem": idem,
+        }
+
+        dispatcher = self._instant_dispatcher if _trigger_instant else None
+        if dispatcher is not None:
+            self.enqueued_total += 1
+
+            async def _run_instant() -> dict[str, Any]:
+                try:
+                    res = await dispatcher(queued_item)
+                    self.executed_total += 1
+                    self.instant_dispatched_total += 1
+                    if isinstance(res, dict) and not res.get("ok") and not res.get("success"):
+                        self.release(claim_broker, symbol, release_idempotency_key=idem)
+                    else:
+                        self.release(claim_broker, symbol)
+                    return res if isinstance(res, dict) else {"ok": bool(res)}
+                except Exception as exc:
+                    self.release(claim_broker, symbol, release_idempotency_key=idem)
+                    return {"ok": False, "error": str(exc)}
+
+            task = asyncio.create_task(_run_instant())
+            self._instant_tasks.add(task)
+            task.add_done_callback(self._instant_tasks.discard)
+            return True, "INSTANT_DISPATCH"
+
         q = self._get_queue()
         try:
-            q.put_nowait(
-                {
-                    **payload,
-                    "_mem_broker": broker,
-                    "_mem_claim_broker": claim_broker,
-                    "_mem_symbol": symbol,
-                    "_mem_idem": idem,
-                }
-            )
+            q.put_nowait(queued_item)
             self.enqueued_total += 1
             return True, "OK"
         except asyncio.QueueFull:
@@ -172,7 +223,7 @@ class InMemoryExecutionQueue:
         executor: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
         """Enqueue one item into ``asyncio.Queue`` and execute FIFO immediately."""
-        ok, err = await self.enqueue(item)
+        ok, err = await self.enqueue(item, _trigger_instant=False)
         if not ok:
             return {"ok": False, "skipped": True, "error": err}
 
