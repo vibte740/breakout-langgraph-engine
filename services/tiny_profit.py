@@ -88,9 +88,9 @@ class TinyProfitConfig:
 
     # Entry quality mirrors (fraction unless noted)
     min_move_mult: float = field(default_factory=lambda: _env_float("TINY_PROFIT_MIN_MOVE_MULT", 2.2))
-    max_spread_pct: float = field(default_factory=lambda: _env_float("TINY_PROFIT_MAX_SPREAD_PCT", 0.0005))
-    min_rvol: float = field(default_factory=lambda: _env_float("TINY_PROFIT_MIN_RVOL", 1.15))
-    min_body_ratio: float = field(default_factory=lambda: _env_float("TINY_PROFIT_MIN_BODY_RATIO", 0.45))
+    max_spread_pct: float = field(default_factory=lambda: _env_float("TINY_PROFIT_MAX_SPREAD_PCT", 0.0008))
+    min_rvol: float = field(default_factory=lambda: _env_float("TINY_PROFIT_MIN_RVOL", 0.90))
+    min_body_ratio: float = field(default_factory=lambda: _env_float("TINY_PROFIT_MIN_BODY_RATIO", 0.35))
     max_per_side: int = field(default_factory=lambda: _env_int("TINY_PROFIT_MAX_PER_SIDE", 1))
 
     # Risk ledger

@@ -356,17 +356,22 @@ async def test_checker_holds_unprofitable_until_safety_max(tmp_path):
 
 
 class _FakeLiveMarketService:
-    """Synthetic 1m/5m uptrend so the zero-idle live scan has candidates."""
+    """Synthetic 1m/5m trend so the zero-idle live scan has candidates."""
 
-    def __init__(self) -> None:
+    def __init__(self, down_symbols: set[str] | None = None) -> None:
         self.price = 200.0
+        self.down_symbols = {str(s).upper() for s in (down_symbols or set())}
 
     async def fetch_ohlcv(self, symbol, timeframe, limit=80, exchange_id=None):
+        down = str(symbol).upper() in self.down_symbols
         step = 0.05 if timeframe == "1m" else 0.03
+        if down:
+            step = -step
+        base = 200.0 if down else 100.0
         noise = (0.0, 0.20, -0.15, 0.10)
         rows = []
         for idx in range(80):
-            close = 100.0 + idx * step + noise[idx % len(noise)]
+            close = base + idx * step + noise[idx % len(noise)]
             rows.append(
                 [
                     idx * 60_000,
@@ -420,7 +425,7 @@ async def test_zero_idle_direct_live_scan_fills_target(tmp_path):
         settings=settings,
         gateway=gateway,
         hunter=_FakeHunter(),
-        market_service=_FakeLiveMarketService(),
+        market_service=_FakeLiveMarketService(down_symbols={"XRPUSDT"}),
         queue=OrderListQueue(settings=settings, use_memory=True),
         llm=_FailingLLM(asyncio.TimeoutError("llm timeout")),
         webhook_service=webhook,
@@ -428,10 +433,13 @@ async def test_zero_idle_direct_live_scan_fills_target(tmp_path):
     )
     payload = await checker.check(trigger="test", force_llm=True)
     assert payload["llm_selection"] == "deterministic"
-    assert len(webhook.sent) == 3
-    assert len(payload["opened"]) == 3
+    # Global per-direction cap: at most 1 LONG + 1 SHORT (2 concurrent).
+    assert len(webhook.sent) == 2
+    assert len(payload["opened"]) == 2
+    assert {row["side"] for row in payload["opened"]} == {"LONG", "SHORT"}
     assert payload["opened"][0]["trigger"] == "direct_live_scan"
     assert len({row["broker"] for row in payload["opened"]}) >= 2
+    assert any("max_per_side_reached" in r for r in payload["rejections"])
     top = webhook.sent[0]
     assert top["strategy"] == "POSITION_CHECKER"
     assert top["strategy_id"] == "POSITION_CHECKER"

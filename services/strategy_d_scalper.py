@@ -7,7 +7,8 @@ backtester.  Zero LLM calls in the hot path.
 Key guarantees:
   * Exclusively 1-minute timeframe; unfinished trailing candle is dropped.
   * Never treats missing/unconfirmed spread as zero spread.
-  * Hard entry gates override the 100-point score (75+ entry, 85+ STRONG).
+  * Three hard safety gates (5m trend, non-exhausted RSI, 0.08% spread cap)
+    plus a weighted 0-100 setup score (approve at >= 65).
   * Fee + slippage + funding expectancy must be strictly positive.
   * Exchange-native reduce-only SL, TP1 (50%, +0.5%), TP2 (50%, +0.8..1.0%),
     fee-adjusted breakeven + trailing after TP1, momentum reversal, 3-5 candle
@@ -81,35 +82,54 @@ class StrategyDConfig:
     min_closed_candles: int = 30
     max_candle_age_seconds: float = 75.0
 
-    # Directional Sweet-Spot Quality Zone. Never short an already-dumped
-    # oversold extreme and never buy an already-pumped overbought top.
-    long_rsi_min: float = 46.0
-    long_rsi_max: float = 64.0
-    short_rsi_min: float = 36.0
-    short_rsi_max: float = 54.0
-    min_rvol: float = 1.15
-    min_body_ratio: float = 0.45
-    breakout_lookback_bars: int = 3
-    # Multi-timeframe confirmation: block 1m entries against the 5m EMA20.
+    # ------------------------------------------------------------------
+    # HARD SAFETY GATES (the only all-or-nothing setup rejections)
+    # ------------------------------------------------------------------
+    # Gate 1: 5m trend alignment (block counter-trend 1m entries).
     ema_5m_period: int = 20
     require_5m_trend: bool = True
     min_closed_5m_candles: int = 21
-    min_adx: float = 12.0
-    max_extension_atr: float = 2.50
-    max_extension_pct: float = 1.00  # % above/below EMA9
 
-    # Spread, liquidity, and volatility bounds (percentages in %)
-    max_spread_pct: float = 0.05  # 0.05% == 5 bps (strict fee-edge spread cap)
+    # Gate 2: non-exhausted RSI(7) zone. Never short an already-dumped
+    # oversold extreme and never buy an already-pumped overbought top.
+    long_rsi_min: float = 42.0
+    long_rsi_max: float = 65.0
+    short_rsi_min: float = 35.0
+    short_rsi_max: float = 58.0
+
+    # Gate 3: spread cap (percentage points, 0.08% == 8 bps).
+    max_spread_pct: float = 0.08
     min_orderbook_depth_usd: float = 500.0
     min_quote_volume_24h_usd: float = 5_000_000.0
     require_orderbook_depth: bool = False
     min_atr_pct: float = 0.03  # 0.03%
     max_atr_pct: float = 2.50  # 2.50%
 
-    # 100-point scoring thresholds
-    min_entry_score: float = 55.0
-    strong_entry_score: float = 75.0
-    watchlist_min_score: float = 45.0
+    # ------------------------------------------------------------------
+    # WEIGHTED SETUP SCORE (0-100, approve >= 65). Each metric contributes
+    # points instead of hard-failing the whole setup on a single miss.
+    # ------------------------------------------------------------------
+    ema_alignment_points: float = 25.0
+    breakout_lookback_bars: int = 2
+    breakout_full_points: float = 30.0   # clean 2-bar high/low break
+    breakout_partial_points: float = 15.0  # only a 1-bar break
+    rvol_full_score: float = 0.90
+    rvol_partial_score: float = 0.75
+    rvol_full_points: float = 25.0
+    rvol_partial_points: float = 15.0
+    body_full_score: float = 0.35
+    body_partial_score: float = 0.25
+    body_full_points: float = 20.0
+    body_partial_points: float = 10.0
+
+    min_entry_score: float = 65.0
+    strong_entry_score: float = 85.0
+    watchlist_min_score: float = 55.0
+
+    # Legacy soft indicators kept for diagnostics/telemetry only.
+    min_adx: float = 12.0
+    max_extension_atr: float = 2.50
+    max_extension_pct: float = 1.00  # % above/below EMA9
 
     # Exits (price-move fractions, e.g. 0.005 == 0.50%)
     tp1_pct: float = 0.005
@@ -199,13 +219,13 @@ def config_from_settings(settings: Any = None) -> StrategyDConfig:
     lev = max(1, min(5, int(_get("default_leverage", 5) or 5)))
     margin = float(_get("position_checker_min_margin_usdt", 2.5) or 2.5)
     return StrategyDConfig(
-        min_entry_score=float(_get("strategy_d_min_score", 55.0)),
-        strong_entry_score=float(_get("strategy_d_strong_score", 75.0)),
+        min_entry_score=float(_get("strategy_d_min_score", 65.0)),
+        strong_entry_score=float(_get("strategy_d_strong_score", 85.0)),
         tp1_pct=float(_get("strategy_d_tp1_pct", 0.005)),
         tp2_pct=tp2,
         sl_atr_mult=float(_get("strategy_d_sl_atr_mult", 1.5)),
         max_sl_pct=float(_get("strategy_d_max_sl_pct", 0.008)),
-        max_spread_pct=float(_get("strategy_d_max_spread_pct", 0.06)),
+        max_spread_pct=float(_get("strategy_d_max_spread_pct", 0.08)),
         min_orderbook_depth_usd=float(_get("strategy_d_min_depth_usd", 500.0)),
         stagnation_bars=stag,
         max_hold_bars=max(1, min(10, int(_get("strategy_d_max_hold_bars", 10)))),
@@ -505,97 +525,61 @@ def _score_setup(
     close: float,
     ema9: float,
     ema21: float,
-    rsi7: float,
-    vwap: float,
     rvol20: float,
-    candle: ClosedCandle,
     body_ratio: float,
-    adx7: float,
-    atr_pct: float,
-    spread_pct: float,
-    orderbook_depth_usd: float | None,
+    prior_high: float,
+    prior_low: float,
+    prior_high_1: float,
+    prior_low_1: float,
     cfg: StrategyDConfig,
 ) -> tuple[float, dict[str, float]]:
-    # 1. EMA direction & price reclaim/breakout (0-15)
-    ema_gap_pct = abs(ema9 - ema21) / max(close, 1e-12) * 100.0
-    ema_aligned = (ema9 > ema21) if direction == "LONG" else (ema9 < ema21)
-    price_above_any = (close > ema9 or close > ema21) if direction == "LONG" else (close < ema9 or close < ema21)
-    ema_pts = 0.0
-    if ema_aligned:
-        ema_pts = 10.0 + min(5.0, ema_gap_pct / 0.15 * 5.0)
-    elif price_above_any:
-        ema_pts = 9.0
+    """Weighted 0-100 setup score (never a single-metric hard rejection).
 
-    # 2. RSI7 momentum (0-15)
-    rsi_pts = 0.0
-    if direction == "LONG" and cfg.long_rsi_min <= rsi7 <= cfg.long_rsi_max:
-        dist_center = abs(rsi7 - 62.0)
-        rsi_pts = max(9.0, 15.0 - max(0.0, dist_center - 5.0) * 0.4)
-    elif direction == "SHORT" and cfg.short_rsi_min <= rsi7 <= cfg.short_rsi_max:
-        dist_center = abs(rsi7 - 38.0)
-        rsi_pts = max(9.0, 15.0 - max(0.0, dist_center - 5.0) * 0.4)
+    Components (max 100):
+      * 1m EMA9 directional alignment ................ +25
+      * 2-bar high/low breakout ...................... +30 (+15 if 1-bar only)
+      * RVOL >= 0.90 ................................. +25 (+15 if >= 0.75)
+      * Candle body ratio >= 0.35 .................... +20 (+10 if >= 0.25)
+    """
+    breakdown: dict[str, float] = {}
 
-    # 3. VWAP positioning (0-15) — soft bonus rather than hard block
-    vwap_dist_pct = ((close - vwap) / max(vwap, 1e-12) * 100.0) if direction == "LONG" else ((vwap - close) / max(vwap, 1e-12) * 100.0)
-    if vwap_dist_pct > 0:
-        vwap_pts = 9.0 + min(6.0, vwap_dist_pct / 0.25 * 6.0)
+    # 1. 1m EMA9 directional alignment (+25)
+    if direction == "LONG":
+        aligned = close > ema9 and ema9 > ema21
     else:
-        vwap_pts = 5.0
+        aligned = close < ema9 and ema9 < ema21
+    breakdown["ema_alignment"] = float(cfg.ema_alignment_points) if aligned else 0.0
 
-    # 4. Relative volume (0-15) — soft score bonus when >= min_rvol
-    if rvol20 >= cfg.min_rvol:
-        rvol_pts = 9.0 + min(6.0, (rvol20 - cfg.min_rvol) / 1.00 * 6.0)
+    # 2. 2-bar high/low breakout (+30), 1-bar partial (+15)
+    if direction == "LONG":
+        broke_2 = close > prior_high
+        broke_1 = close > prior_high_1
     else:
-        rvol_pts = max(4.0, 8.0 * (rvol20 / max(cfg.min_rvol, 1e-9)))
-
-    # 5. Candle strength (0-15)
-    rng = max(candle.high - candle.low, 1e-12)
-    close_loc = (candle.close - candle.low) / rng if direction == "LONG" else (candle.high - candle.close) / rng
-    dir_candle = (candle.close > candle.open) if direction == "LONG" else (candle.close < candle.open)
-    if body_ratio >= cfg.min_body_ratio:
-        body_part = 6.0 + min(5.0, (body_ratio - cfg.min_body_ratio) / 0.55 * 5.0)
-        close_part = min(4.0, max(0.0, (close_loc - 0.3) / 0.7 * 4.0))
-        candle_pts = (body_part + close_part) if dir_candle else max(6.0, body_part)
+        broke_2 = close < prior_low
+        broke_1 = close < prior_low_1
+    if broke_2:
+        breakdown["breakout"] = float(cfg.breakout_full_points)
+    elif broke_1:
+        breakdown["breakout"] = float(cfg.breakout_partial_points)
     else:
-        candle_pts = 0.0
+        breakdown["breakout"] = 0.0
 
-    # 6. ADX7 trend strength (0-10)
-    if adx7 >= cfg.min_adx:
-        adx_pts = 6.0 + min(4.0, (adx7 - cfg.min_adx) / 16.0 * 4.0)
+    # 3. Relative volume (+25 full, +15 partial)
+    if rvol20 >= cfg.rvol_full_score:
+        breakdown["relative_volume"] = float(cfg.rvol_full_points)
+    elif rvol20 >= cfg.rvol_partial_score:
+        breakdown["relative_volume"] = float(cfg.rvol_partial_points)
     else:
-        adx_pts = 4.0
+        breakdown["relative_volume"] = 0.0
 
-    # 7. ATR suitability (0-5)
-    atr_pts = 0.0
-    if cfg.min_atr_pct <= atr_pct <= cfg.max_atr_pct:
-        if 0.06 <= atr_pct <= 1.20:
-            atr_pts = 5.0
-        else:
-            atr_pts = 3.5
-
-    # 8. Spread / liquidity (0-10)
-    spread_ratio = min(1.0, max(0.0, spread_pct / max(cfg.max_spread_pct, 1e-9)))
-    spread_part = 6.0 * (1.0 - 0.50 * spread_ratio)
-    if orderbook_depth_usd is None:
-        depth_part = 3.0
-    elif orderbook_depth_usd >= cfg.min_orderbook_depth_usd * 10.0:
-        depth_part = 4.0
-    elif orderbook_depth_usd >= cfg.min_orderbook_depth_usd:
-        depth_part = 3.0
+    # 4. Candle body ratio (+20 full, +10 partial)
+    if body_ratio >= cfg.body_full_score:
+        breakdown["candle_body"] = float(cfg.body_full_points)
+    elif body_ratio >= cfg.body_partial_score:
+        breakdown["candle_body"] = float(cfg.body_partial_points)
     else:
-        depth_part = 0.0
-    liq_pts = spread_part + depth_part
+        breakdown["candle_body"] = 0.0
 
-    breakdown = {
-        "ema_direction": round(ema_pts, 2),
-        "rsi_momentum": round(rsi_pts, 2),
-        "vwap_positioning": round(vwap_pts, 2),
-        "relative_volume": round(rvol_pts, 2),
-        "candle_strength": round(candle_pts, 2),
-        "adx": round(adx_pts, 2),
-        "atr_suitability": round(atr_pts, 2),
-        "spread_liquidity": round(liq_pts, 2),
-    }
     total = min(100.0, max(0.0, round(sum(breakdown.values()), 2)))
     return total, breakdown
 
@@ -768,137 +752,159 @@ def evaluate_strategy_d_signal(
                     close_ts_ms=close_ts_ms, entry_px=last.close, ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
                 )
 
-    # Hard environment / risk rejections (NEVER reject when orderbook_depth_usd is None!)
-    hard_reason = ""
+    # ------------------------------------------------------------------
+    # HARD SAFETY GATE 3: spread cap (0.08%) + execution guards.
+    # These are the only all-or-nothing environment rejections; liquidity,
+    # ATR, ADX, VWAP and volume are score inputs instead of hard blockers.
+    # ------------------------------------------------------------------
     if spread_val_pct > cfg.max_spread_pct:
-        hard_reason = f"excessive_spread:{spread_val_pct:.4f}%>{cfg.max_spread_pct:.4f}%"
-    elif orderbook_depth_usd is not None and orderbook_depth_usd < cfg.min_orderbook_depth_usd:
-        hard_reason = f"low_orderbook_liquidity:{orderbook_depth_usd:.0f}<{cfg.min_orderbook_depth_usd:.0f}"
-    elif quote_volume_24h_usd is not None and quote_volume_24h_usd < cfg.min_quote_volume_24h_usd:
-        hard_reason = f"low_24h_volume:{quote_volume_24h_usd:.0f}<{cfg.min_quote_volume_24h_usd:.0f}"
-    elif atr_pct < cfg.min_atr_pct or atr_pct > cfg.max_atr_pct:
-        hard_reason = f"abnormal_volatility:atr={atr_pct:.4f}%"
-    elif has_open_position:
-        hard_reason = "existing_position_open"
-    elif is_duplicate_candle:
-        hard_reason = "duplicate_same_candle_signal"
-    elif in_loss_cooldown:
-        hard_reason = "post_sl_cooldown_active"
+        return _reject(
+            f"excessive_spread:{spread_val_pct:.4f}%>{cfg.max_spread_pct:.4f}%",
+            ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20, vwap_pos=vwap_pos,
+            adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+        )
+    if has_open_position:
+        return _reject(
+            "existing_position_open",
+            ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20, vwap_pos=vwap_pos,
+            adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+        )
+    if is_duplicate_candle:
+        return _reject(
+            "duplicate_same_candle_signal",
+            ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20, vwap_pos=vwap_pos,
+            adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+        )
+    if in_loss_cooldown:
+        return _reject(
+            "post_sl_cooldown_active",
+            ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20, vwap_pos=vwap_pos,
+            adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+        )
 
-    # Candidate directional intent: strict 1m EMA9/EMA20 alignment plus a
-    # clean break of the prior N-bar (default 2) high/low on the closed candle.
+    # Candidate direction from 1m structure (breakout side, then EMA9/EMA20).
     lookback = max(1, int(cfg.breakout_lookback_bars))
     prior = candles[-(lookback + 1) : -1]
     prior_high = max(c.high for c in prior)
     prior_low = min(c.low for c in prior)
+    prior_high_1 = candles[-2].high
+    prior_low_1 = candles[-2].low
+
     long_trend = last.close > ema9 > ema21
     short_trend = last.close < ema9 < ema21
     long_break = last.close > prior_high
     short_break = last.close < prior_low
-    long_ok = long_trend and long_break
-    short_ok = short_trend and short_break
+
     cand_dir = "NONE"
-    if long_ok and not short_ok:
+    if long_break and not short_break:
         cand_dir = "LONG"
-    elif short_ok and not long_ok:
+    elif short_break and not long_break:
         cand_dir = "SHORT"
-    elif long_ok and short_ok:
-        cand_dir = "LONG" if ema9 >= ema21 else "SHORT"
+    elif long_trend and not short_trend:
+        cand_dir = "LONG"
+    elif short_trend and not long_trend:
+        cand_dir = "SHORT"
     elif ema9 > ema21:
         cand_dir = "LONG"
     elif ema9 < ema21:
         cand_dir = "SHORT"
 
-    score = 0.0
-    breakdown: dict[str, float] = {}
-    if cand_dir in {"LONG", "SHORT"}:
-        score, breakdown = _score_setup(
-            direction=cand_dir,
-            close=last.close,
-            ema9=ema9,
-            ema21=ema21,
-            rsi7=rsi7,
-            vwap=vwap,
-            rvol20=rvol20,
-            candle=last,
-            body_ratio=body_ratio,
-            adx7=adx7,
-            atr_pct=atr_pct,
-            spread_pct=spread_val_pct,
-            orderbook_depth_usd=orderbook_depth_usd,
-            cfg=cfg,
-        )
-
-    if hard_reason:
+    if cand_dir == "NONE":
         return _reject(
-            hard_reason,
-            direction=cand_dir, score=score, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
-            vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            "no_ema_direction",
+            ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20, vwap_pos=vwap_pos,
+            adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
             spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
-            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14, breakdown=breakdown,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
         )
 
-    # Directional structure gates. RVOL, body and trend/breakout are hard
-    # blockers; VWAP/ADX remain score inputs.
-    dir_reasons: list[str] = []
-    if body_ratio < cfg.min_body_ratio:
-        dir_reasons.append(f"weak_candle_body:{body_ratio:.2f}<{cfg.min_body_ratio:.2f}")
-    if rvol20 < cfg.min_rvol:
-        dir_reasons.append(f"dead_volume_rvol:{rvol20:.3f}<{cfg.min_rvol:.2f}")
+    # ------------------------------------------------------------------
+    # HARD SAFETY GATE 1: 5m trend alignment (block counter-trend 1m).
+    # ------------------------------------------------------------------
     if cfg.require_5m_trend:
         if ema5m is None or close5m is None:
-            dir_reasons.append(
-                f"incomplete_5m_trend_data:bars={len(candles_5m)}<{cfg.ema_5m_period + 1}"
+            return _reject(
+                f"incomplete_5m_trend_data:bars={len(candles_5m)}<{cfg.ema_5m_period + 1}",
+                direction=cand_dir, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
+                vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+                spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+                ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
             )
-        elif cand_dir == "LONG" and not (close5m > ema5m):
-            dir_reasons.append(
-                f"counter_trend_5m_long:close5m={close5m:.8f}<=ema20_5m={ema5m:.8f}"
+        if cand_dir == "LONG" and not (close5m > ema5m):
+            return _reject(
+                f"counter_trend_5m_long:close5m={close5m:.8f}<=ema20_5m={ema5m:.8f}",
+                direction=cand_dir, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
+                vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+                spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+                ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
             )
-        elif cand_dir == "SHORT" and not (close5m < ema5m):
-            dir_reasons.append(
-                f"counter_trend_5m_short:close5m={close5m:.8f}>=ema20_5m={ema5m:.8f}"
+        if cand_dir == "SHORT" and not (close5m < ema5m):
+            return _reject(
+                f"counter_trend_5m_short:close5m={close5m:.8f}>=ema20_5m={ema5m:.8f}",
+                direction=cand_dir, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
+                vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+                spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+                ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
             )
 
-    if cand_dir == "LONG":
-        if not long_trend:
-            dir_reasons.append(
-                f"ema_trend_not_aligned_long:close={last.close:.8f},ema9={ema9:.8f},ema20={ema21:.8f}"
-            )
-        if not long_break:
-            dir_reasons.append(
-                f"no_clean_{lookback}bar_breakout_long:close={last.close:.8f}<=high={prior_high:.8f}"
-            )
-        if not (cfg.long_rsi_min <= rsi7 <= cfg.long_rsi_max):
-            dir_reasons.append(f"rsi7_out_of_long_range:{rsi7:.1f}")
-        ext_atr = (last.close - ema9) / max(atr14, 1e-12)
-        ext_pct = (last.close - ema9) / max(ema9, 1e-12) * 100.0
-        if ext_atr > cfg.max_extension_atr or ext_pct > cfg.max_extension_pct:
-            dir_reasons.append(f"overextended_above_ema9:atr={ext_atr:.2f},pct={ext_pct:.3f}%")
-    elif cand_dir == "SHORT":
-        if not short_trend:
-            dir_reasons.append(
-                f"ema_trend_not_aligned_short:close={last.close:.8f},ema9={ema9:.8f},ema20={ema21:.8f}"
-            )
-        if not short_break:
-            dir_reasons.append(
-                f"no_clean_{lookback}bar_breakout_short:close={last.close:.8f}>=low={prior_low:.8f}"
-            )
-        if not (cfg.short_rsi_min <= rsi7 <= cfg.short_rsi_max):
-            dir_reasons.append(f"rsi7_out_of_short_range:{rsi7:.1f}")
-        ext_atr = (ema9 - last.close) / max(atr14, 1e-12)
-        ext_pct = (ema9 - last.close) / max(ema9, 1e-12) * 100.0
-        if ext_atr > cfg.max_extension_atr or ext_pct > cfg.max_extension_pct:
-            dir_reasons.append(f"overextended_below_ema9:atr={ext_atr:.2f},pct={ext_pct:.3f}%")
-    else:
-        dir_reasons.append("no_ema_direction")
-
-    if dir_reasons:
+    # ------------------------------------------------------------------
+    # HARD SAFETY GATE 2: non-exhausted RSI(7) zone.
+    # ------------------------------------------------------------------
+    if cand_dir == "LONG" and not (cfg.long_rsi_min <= rsi7 <= cfg.long_rsi_max):
         return _reject(
-            ";".join(dir_reasons),
+            f"rsi7_out_of_long_range:{rsi7:.1f}",
+            direction=cand_dir, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
+            vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+        )
+    if cand_dir == "SHORT" and not (cfg.short_rsi_min <= rsi7 <= cfg.short_rsi_max):
+        return _reject(
+            f"rsi7_out_of_short_range:{rsi7:.1f}",
+            direction=cand_dir, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
+            vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
+            spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+        )
+
+    # ------------------------------------------------------------------
+    # WEIGHTED SETUP SCORE: approve only when >= min_entry_score (65).
+    # ------------------------------------------------------------------
+    score, breakdown = _score_setup(
+        direction=cand_dir,
+        close=last.close,
+        ema9=ema9,
+        ema21=ema21,
+        rvol20=rvol20,
+        body_ratio=body_ratio,
+        prior_high=prior_high,
+        prior_low=prior_low,
+        prior_high_1=prior_high_1,
+        prior_low_1=prior_low_1,
+        cfg=cfg,
+    )
+
+    if score < cfg.min_entry_score:
+        status = (
+            SIGNAL_WATCHLIST
+            if score >= cfg.watchlist_min_score
+            else SIGNAL_NO_TRADE
+        )
+        return _reject(
+            f"score_below_threshold:{score:.1f}<{cfg.min_entry_score:.1f}",
             direction=cand_dir, score=score, ema_dir=ema_dir, rsi7=rsi7, rvol20=rvol20,
             vwap_pos=vwap_pos, adx7=adx7, atr_pct=atr_pct, candle_str=body_ratio,
             spread_out=spread_val_pct, close_ts_ms=close_ts_ms, entry_px=last.close,
-            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14, breakdown=breakdown,
+            ema9_v=ema9, ema21_v=ema21, vwap_v=vwap, atr14_v=atr14,
+            breakdown=breakdown, status=status,
         )
 
     # Calculate ATR SL + TP1/TP2 + full fee/slippage/funding expectancy

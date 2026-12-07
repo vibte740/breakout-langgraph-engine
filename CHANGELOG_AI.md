@@ -5,6 +5,40 @@ Human- and AI-readable. Update this file in the same change as the code.
 
 ---
 
+## 2026-12-07 — v1.6.4 — Strategy D 2-gate + weighted setup score (no 100% rejection)
+
+### Why
+
+The previous all-or-nothing `AND` gate stack rejected nearly every 1m setup:
+one weak metric (body, RVOL, ADX, extension, liquidity) vetoed the whole trade.
+That caused long no-trade droughts while still admitting the occasional bad
+trade. Entry quality is now a small set of true safety gates plus a graded
+score.
+
+### Changed
+
+- **Only three hard safety gates remain** in `strategy_d_scalper.py`:
+  1. 5m trend alignment (`5m close > EMA20` LONG / `< EMA20` SHORT).
+  2. Non-exhausted RSI(7): LONG `42-65`, SHORT `35-58`.
+  3. Spread `<= 0.08%`; execution guards for open position / duplicate candle /
+     900s post-SL cooldown. `max_per_side = 1` is now enforced **globally per
+     direction** (max 1 LONG + 1 SHORT = 2 concurrent), not per broker.
+- **Weighted 0-100 setup score** replaces single-metric hard failures:
+  - 1m EMA9 directional alignment: `+25`
+  - 2-bar high/low breakout: `+30` (`+15` for a 1-bar break)
+  - RVOL `>= 0.90`: `+25` (`+15` when `>= 0.75`)
+  - Candle body `>= 0.35`: `+20` (`+10` when `>= 0.25`)
+  - Approve at `score >= 65`; `55-65` is WATCHLIST; `85+` is STRONG.
+- Liquidity, ATR, ADX, VWAP and overextension are no longer hard vetoes.
+- `tiny_profit.py` entry mirrors updated to `max_spread_pct=0.0008`,
+  `min_rvol=0.90`, `min_body_ratio=0.35`, keeping `max_per_side=1` and the
+  900s SQLite-backed symbol cooldown.
+- Receiver Strategy D spread cap raised to `0.08%` to match the engine.
+- Tests cover each hard gate, partial/full score tiers, the 65-point approval
+  boundary, and the global per-direction cap.
+
+---
+
 ## 2026-12-07 — v1.6.3 — Zero naked positions + stricter Strategy D entry quality
 
 ### Why

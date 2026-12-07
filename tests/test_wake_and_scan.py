@@ -65,7 +65,10 @@ async def test_internal_wake_and_scan_auth_restart_clears_locks_and_scans():
         assert hunter.started is True
         import asyncio as _asyncio
 
-        await _asyncio.sleep(6.0)
+        for _ in range(100):
+            if hunter.tick_called:
+                break
+            await _asyncio.sleep(0.1)
         assert hunter.tick_called is True
         assert hunter._opened_ts == {}
 
@@ -95,8 +98,11 @@ async def test_wake_and_force_scan_returns_quickly_on_slow_scan():
     assert res["background_scan_started"] is True
     assert res["loop_restarted"] is True
     assert hunter._opened_ts == {}
-    # Let the detached background task finish cleanly
-    await asyncio.sleep(8.0)
+    # Let the detached background task finish cleanly (poll, don't race).
+    for _ in range(150):
+        if hunter.tick_called:
+            break
+        await asyncio.sleep(0.1)
     assert hunter.tick_called is True
 
 

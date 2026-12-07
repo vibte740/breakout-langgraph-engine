@@ -302,9 +302,9 @@ def test_strategy_d_brackets_always_include_native_sl_and_tp():
     cfg = TinyProfitConfig()
     assert cfg.max_per_side == 1
     assert cfg.symbol_cooldown_sec == 900.0
-    assert cfg.max_spread_pct == 0.0005
-    assert cfg.min_rvol == 1.15
-    assert cfg.min_body_ratio == 0.45
+    assert cfg.max_spread_pct == 0.0008
+    assert cfg.min_rvol == 0.90
+    assert cfg.min_body_ratio == 0.35
 
     entry = 100.0
     long_sl = protective_stop_price(entry, "LONG")

@@ -2460,20 +2460,21 @@ class PositionChecker:
             result.llm_selection = "deterministic_fast_tick"
 
         counts = self._broker_counts(positions)
-        # Hard per-broker per-side exposure cap (default 2) on top of the
-        # global ``1 symbol = 1 open position`` dedupe below.
+        # Global per-direction exposure cap (default 1 LONG + 1 SHORT = max 2
+        # concurrent) on top of the ``1 symbol = 1 open position`` dedupe below.
+        # A single market-wide bounce must never stop out several same-side
+        # positions at once.
         try:
             from services.tiny_profit import TinyProfitConfig
 
             max_per_side = max(1, int(TinyProfitConfig().max_per_side))
         except Exception:
-            max_per_side = 2
-        side_counts: dict[tuple[str, str], int] = {}
+            max_per_side = 1
+        side_counts: dict[str, int] = {}
         for pos in positions:
-            b = str(pos.get("broker") or "").strip().lower()
             sd = str(pos.get("side") or "").strip().upper()
-            if b and sd in {"LONG", "SHORT"}:
-                side_counts[(b, sd)] = side_counts.get((b, sd), 0) + 1
+            if sd in {"LONG", "SHORT"}:
+                side_counts[sd] = side_counts.get(sd, 0) + 1
         existing = _open_symbol_set(positions)
         # Snapshot lag can hide a just-opened symbol for a cycle; keep a short
         # local lock so the same symbol is never opened on a second broker.
@@ -2505,11 +2506,11 @@ class PositionChecker:
                     result.rejections.append(f"no_funded_broker:{sym}")
                 return False
             setup_side = str(setup.get("side") or "").strip().upper()
-            if side_counts.get((broker, setup_side), 0) >= max_per_side:
+            if side_counts.get(setup_side, 0) >= max_per_side:
                 if annotate:
                     result.rejections.append(
-                        f"max_per_side_reached:{sym}:{broker}:{setup_side}:"
-                        f"{side_counts[(broker, setup_side)]}>={max_per_side}"
+                        f"max_per_side_reached:{sym}:{setup_side}:"
+                        f"{side_counts[setup_side]}>={max_per_side}"
                     )
                 return False
             available = 0.0
@@ -2533,7 +2534,7 @@ class PositionChecker:
                 return False
             existing.add(sym)
             counts[broker] = int(counts.get(broker, 0) or 0) + 1
-            side_counts[(broker, setup_side)] = side_counts.get((broker, setup_side), 0) + 1
+            side_counts[setup_side] = side_counts.get(setup_side, 0) + 1
             planned.append(
                 {
                     **setup,
