@@ -342,7 +342,7 @@ async def test_guardian_enforces_1s_two_stage_exit_and_live_close_flag(tmp_path)
             "mark_price": 100.6,
             "leverage": 5.0,
             "current_sl": 98.0,
-            "opened_at": now - 4.0,
+            "opened_at": now - 15.0,
             "strategy_id": "strategy_d",
         },
         {
@@ -351,10 +351,10 @@ async def test_guardian_enforces_1s_two_stage_exit_and_live_close_flag(tmp_path)
             "side": "LONG",
             "qty": 10.0,
             "entry_price": 1.0,
-            "mark_price": 0.98,
+            "mark_price": 1.05,
             "leverage": 5.0,
             "current_sl": 0.95,
-            "opened_at": now - 25.0,
+            "opened_at": now - 30.0,
             "strategy_id": "strategy_a",
         },
         {
@@ -366,7 +366,7 @@ async def test_guardian_enforces_1s_two_stage_exit_and_live_close_flag(tmp_path)
             "mark_price": 0.21,
             "leverage": 5.0,
             "current_sl": 0.22,
-            "opened_at": now - 61.0,
+            "opened_at": now - 31.0,
             "strategy_id": "strategy_e",
         },
     ]
@@ -381,8 +381,8 @@ async def test_guardian_enforces_1s_two_stage_exit_and_live_close_flag(tmp_path)
     res = await guardian.tick()
     close_calls = [a for a in gw.actions if a["action"] == "EXIT_ON_BOUNCE"]
     assert [(c["symbol"], c["reason"]) for c in close_calls] == [
-        ("SOLUSDT", "FIRST_20S_POSITIVE_MANUAL_EXIT"),
-        ("DOGE-USDT-SWAP", "MAX_60S_MANUAL_EXIT"),
+        ("XRPUSDT", "TIME_30S_UNCONDITIONAL_EXIT"),
+        ("DOGE-USDT-SWAP", "TIME_30S_UNCONDITIONAL_EXIT"),
     ]
-    assert [a["exit_reason"] for a in res["actions"]] == ["Manual", "Manual"]
+    assert [a["exit_reason"] for a in res["actions"] if a.get("action") == "EXIT_ON_BOUNCE"] == ["Manual", "Manual"]
     assert res["positions"] == 3

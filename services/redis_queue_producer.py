@@ -96,6 +96,7 @@ class InMemoryQueueProducer:
             "account_mode": account_mode,
             "candle_close_ts": int(candle_close_ts_ms) if candle_close_ts_ms else now_ms,
             "candle_close": float(candle_close_price if candle_close_price is not None else entry_price),
+            "market_cap_usd": float(market_cap_usd) if (market_cap_usd and float(market_cap_usd) > 0) else 1_000_000_000.0,
             "enqueued_at_utc3": _utc3_iso(ts),
         }
         ok, err = await self._queue.enqueue(item)

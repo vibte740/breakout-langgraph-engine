@@ -59,6 +59,7 @@ from services.lifetime_exit import (
     REASON_MAX_60S_MANUAL,
     REASON_MAX_HOLD,
     REASON_POST_1M_UNCONDITIONAL,
+    REASON_TIME_30S_UNCONDITIONAL,
     UNCONDITIONAL_CLOSE_SECONDS,
     evaluate_lifetime_exit,
     position_net_pnl_usdt,
@@ -707,7 +708,7 @@ class PositionChecker:
                 pos_eval,
                 now=now,
                 fee_pct=fee_pct,
-                first_stage_seconds=FIRST_STAGE_POSITIVE_SECONDS,
+                first_stage_seconds=UNCONDITIONAL_CLOSE_SECONDS,
                 unconditional_close_seconds=UNCONDITIONAL_CLOSE_SECONDS,
                 peak_net_pnl_usdt=peak,
                 scalp_only=False,
@@ -720,16 +721,6 @@ class PositionChecker:
             if new_peak is not None:
                 self._peak_net_pnl[peak_key] = float(new_peak)
             if not decision.get("should_close"):
-                if held > FIRST_STAGE_POSITIVE_SECONDS and held < UNCONDITIONAL_CLOSE_SECONDS:
-                    last_log = self._hold_log_ts.get(f"{broker}:{sym}", 0.0)
-                    if now - last_log >= 30.0:
-                        self._hold_log_ts[f"{broker}:{sym}"] = now
-                        net_txt = "unknown" if net_pnl is None else f"{net_pnl:.4f}"
-                        logger.info(
-                            f"{CHECKER_LOG_TAG} HOLD_UNTIL_60S | broker={broker} "
-                            f"symbol={sym} side={pos.get('side')} held={held:.1f}s "
-                            f"net_pnl_usdt={net_txt} wait_until={UNCONDITIONAL_CLOSE_SECONDS:.0f}s"
-                        )
                 survivors.append(pos)
                 continue
             reason = str(decision.get("reason") or "")
@@ -784,11 +775,7 @@ class PositionChecker:
                         CHECKER_LOG_TAG,
                         lock_exc,
                     )
-                log_fn = (
-                    logger.warning
-                    if reason == REASON_FIRST_20S_POSITIVE
-                    else logger.critical
-                )
+                log_fn = logger.critical
                 net_txt = "unknown" if net_pnl is None else f"{net_pnl:+.4f}"
                 log_fn(
                     f"LIFETIME_EXIT | {broker} | {sym} | Lifetime={held:.1f}s | "
@@ -1085,9 +1072,14 @@ class PositionChecker:
         path = Path(raw_path)
         if not path.exists():
             return []
-        min_rvol = max(
-            0.0,
-            f(getattr(self.settings, "position_checker_min_rvol", 0.70), 0.70),
+        fast_mode = (
+            os.getenv("FAST_MOMENTUM_ENTRY_ENABLED", "true").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        min_rvol = (
+            0.0
+            if fast_mode
+            else max(0.0, f(getattr(self.settings, "position_checker_min_rvol", 0.70), 0.70))
         )
         max_spread_fraction = max(
             0.0,
@@ -1503,8 +1495,8 @@ class PositionChecker:
                             pass
 
                 detail_str = (
-                    f"score={sig.signal_score:.1f} rsi7={sig.rsi7:.1f} "
-                    f"rvol={sig.rvol20:.2f} adx7={sig.adx7:.1f}"
+                    f"score={f(sig.signal_score):.1f} rsi7={f(sig.rsi7):.1f} "
+                    f"rvol={f(sig.rvol20):.2f} adx7={f(sig.adx7):.1f}"
                 )
                 if not sig.is_executable:
                     _record_eval(
@@ -1649,9 +1641,14 @@ class PositionChecker:
                 for idx in range(batch_size)
             ]
             self._scan_cursor = (start + batch_size) % len(symbols)
-        min_rvol = max(
-            0.0,
-            f(getattr(self.settings, "position_checker_min_rvol", 0.70), 0.70),
+        fast_mode = (
+            os.getenv("FAST_MOMENTUM_ENTRY_ENABLED", "true").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        min_rvol = (
+            0.0
+            if fast_mode
+            else max(0.0, f(getattr(self.settings, "position_checker_min_rvol", 0.70), 0.70))
         )
         max_spread = max(
             0.0,
@@ -1664,15 +1661,27 @@ class PositionChecker:
         sem = asyncio.Semaphore(concurrency)
         market_caps = _load_market_cap_cache()
 
+        fast_mode = (
+            os.getenv("FAST_MOMENTUM_ENTRY_ENABLED", "true").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
         async def _one(symbol: str) -> dict[str, Any] | None:
             async with sem:
                 try:
-                    rows_1m, rows_5m, spread = await asyncio.gather(
-                        market_service.fetch_ohlcv(symbol, "1m", 80),
-                        market_service.fetch_ohlcv(symbol, "5m", 80),
-                        market_service.fetch_spread_pct(symbol, "futures"),
-                        return_exceptions=True,
-                    )
+                    if fast_mode:
+                        rows_1m, spread = await asyncio.gather(
+                            market_service.fetch_ohlcv(symbol, "1m", 35),
+                            market_service.fetch_spread_pct(symbol, "futures"),
+                            return_exceptions=True,
+                        )
+                        rows_5m = []
+                    else:
+                        rows_1m, rows_5m, spread = await asyncio.gather(
+                            market_service.fetch_ohlcv(symbol, "1m", 80),
+                            market_service.fetch_ohlcv(symbol, "5m", 80),
+                            market_service.fetch_spread_pct(symbol, "futures"),
+                            return_exceptions=True,
+                        )
                 except Exception:
                     return None
             if isinstance(rows_1m, BaseException) or isinstance(rows_5m, BaseException):
@@ -1680,7 +1689,8 @@ class PositionChecker:
             closes_1m = _closed_closes(rows_1m or [])
             volumes_1m = _closed_volumes(rows_1m or [])
             closes_5m = _closed_closes(rows_5m or [])
-            if len(closes_1m) < 25 or len(volumes_1m) < 22:
+            min_bars = 2 if fast_mode else 25
+            if len(closes_1m) < min_bars or ((not fast_mode) and len(volumes_1m) < 22):
                 return None
             if isinstance(spread, BaseException) or spread is None:
                 return None
@@ -1688,19 +1698,26 @@ class PositionChecker:
             if spread_pct <= 0 or spread_pct > max_spread + 1e-12:
                 return None
             price = closes_1m[-1]
-            close_ts_ms = int(rows_1m[-2][0]) + 60_000
-            ema9 = _ema(closes_1m, 9)
-            ema21 = _ema(closes_1m, 21)
+            open_px = float((rows_1m[-2][1] if len(rows_1m) >= 2 else rows_1m[-1][1]) or 0.0)
+            close_ts_ms = int((rows_1m[-2][0] if len(rows_1m) >= 2 else rows_1m[-1][0])) + 60_000
+            ema9 = _ema(closes_1m, 9) if len(closes_1m) >= 9 else price
+            ema21 = _ema(closes_1m, 21) if len(closes_1m) >= 21 else ema9
             ema9_5m = _ema(closes_5m, 9) if len(closes_5m) >= 9 else 0.0
-            rsi = _rsi(closes_1m, 14)
-            rvol = _rvol(volumes_1m, 20)
-            if price <= 0 or ema9 <= 0 or ema21 <= 0 or rvol < min_rvol:
-                return None
-            long_ok = price > ema9 > ema21 and 35.0 <= rsi <= 85.0
-            short_ok = price < ema9 < ema21 and 15.0 <= rsi <= 65.0
-            if ema9_5m > 0:
-                long_ok = long_ok and price >= ema9_5m
-                short_ok = short_ok and price <= ema9_5m
+            rsi = _rsi(closes_1m, 14) if len(closes_1m) >= 15 else 50.0
+            rvol = _rvol(volumes_1m, 20) if len(volumes_1m) >= 22 else 1.0
+            if fast_mode:
+                if price <= 0 or open_px <= 0:
+                    return None
+                long_ok = price > open_px
+                short_ok = price < open_px
+            else:
+                if price <= 0 or ema9 <= 0 or ema21 <= 0 or rvol < min_rvol:
+                    return None
+                long_ok = price > ema9 > ema21 and 35.0 <= rsi <= 85.0
+                short_ok = price < ema9 < ema21 and 15.0 <= rsi <= 65.0
+                if ema9_5m > 0:
+                    long_ok = long_ok and price >= ema9_5m
+                    short_ok = short_ok and price <= ema9_5m
             if long_ok == short_ok:
                 return None
             side = "LONG" if long_ok else "SHORT"

@@ -162,8 +162,9 @@ class StrategyDConfig:
     short_rsi_min: float = 35.0
     short_rsi_max: float = 58.0
 
-    # Gate 3: spread cap (percentage points, 0.08% == 8 bps).
-    max_spread_pct: float = 0.08
+    # Gate 3: spread cap (percentage points, 0.15% == 15 bps).
+    max_spread_pct: float = 0.15
+    fast_momentum_only: bool = False
     min_orderbook_depth_usd: float = 500.0
     min_quote_volume_24h_usd: float = 5_000_000.0
     require_orderbook_depth: bool = False
@@ -290,7 +291,14 @@ def config_from_settings(settings: Any = None) -> StrategyDConfig:
         tp2_pct=tp2,
         sl_atr_mult=float(_get("strategy_d_sl_atr_mult", 1.5)),
         max_sl_pct=float(_get("strategy_d_max_sl_pct", 0.008)),
-        max_spread_pct=float(_get("strategy_d_max_spread_pct", 0.08)),
+        max_spread_pct=float(_get("strategy_d_max_spread_pct", 0.15)),
+        fast_momentum_only=bool(
+            _get(
+                "fast_momentum_entry_enabled",
+                os.getenv("FAST_MOMENTUM_ENTRY_ENABLED", "true").strip().lower()
+                in {"1", "true", "yes", "on"},
+            )
+        ),
         min_orderbook_depth_usd=float(_get("strategy_d_min_depth_usd", 500.0)),
         stagnation_bars=stag,
         max_hold_bars=max(1, min(10, int(_get("strategy_d_max_hold_bars", 10)))),
@@ -737,6 +745,105 @@ def evaluate_strategy_d_signal(
             orderbook_depth_usd=orderbook_depth_usd,
             quote_volume_24h_usd=quote_volume_24h_usd,
             score_breakdown=breakdown or {},
+        )
+
+    if cfg.fast_momentum_only:
+        fast_list = [
+            ClosedCandle(
+                ts_ms=int(float(r[0])),
+                open=float(r[1]),
+                high=float(r[2]),
+                low=float(r[3]),
+                close=float(r[4]),
+                volume=float(r[5]),
+            )
+            for r in (ohlcv_1m or [])
+            if len(r) >= 6 and float(r[4]) > 0 and float(r[1]) > 0
+        ]
+        if not already_closed and len(fast_list) >= 3:
+            fast_list = fast_list[:-1]
+        if len(fast_list) < 2:
+            return _reject(
+                "incomplete_or_stale_1m_data:warmup_lt_2",
+                rsi7=50.0, rvol20=1.0, adx7=20.0,
+            )
+        last_f = fast_list[-1]
+        close_ts_f = last_f.ts_ms + 60_000
+        if spread_pct is None or not isinstance(spread_pct, (int, float)) or not math.isfinite(float(spread_pct)):
+            sp_pct_f = 0.02
+        else:
+            sp_pct_f = float(spread_pct) * 100.0 if spread_is_fraction else float(spread_pct)
+        if sp_pct_f > max(0.15, float(cfg.max_spread_pct or 0.15)):
+            return _reject(
+                f"excessive_spread:{sp_pct_f:.4f}%",
+                rsi7=50.0, rvol20=1.0, adx7=20.0,
+                spread_out=sp_pct_f, close_ts_ms=close_ts_f, entry_px=last_f.close, ema9_v=last_f.close,
+            )
+        if has_open_position:
+            return _reject(
+                "existing_position_open",
+                rsi7=50.0, rvol20=1.0, adx7=20.0,
+                close_ts_ms=close_ts_f, entry_px=last_f.close, ema9_v=last_f.close,
+            )
+        if is_duplicate_candle:
+            return _reject(
+                "duplicate_same_candle_signal",
+                rsi7=50.0, rvol20=1.0, adx7=20.0,
+                close_ts_ms=close_ts_f, entry_px=last_f.close, ema9_v=last_f.close,
+            )
+        if in_loss_cooldown:
+            return _reject(
+                "post_sl_cooldown_active",
+                rsi7=50.0, rvol20=1.0, adx7=20.0,
+                close_ts_ms=close_ts_f, entry_px=last_f.close, ema9_v=last_f.close,
+            )
+        if last_f.close > last_f.open:
+            fast_dir = "LONG"
+            fast_status = SIGNAL_LONG
+        elif last_f.close < last_f.open:
+            fast_dir = "SHORT"
+            fast_status = SIGNAL_SHORT
+        else:
+            return _reject(
+                "flat_1m_candle_skip",
+                rsi7=50.0, rvol20=1.0, adx7=20.0,
+                spread_out=sp_pct_f, close_ts_ms=close_ts_f, entry_px=last_f.close, ema9_v=last_f.close,
+            )
+        lev_f = cfg.effective_leverage()
+        sl_dist_f = cfg.max_sl_pct
+        sl_f = round(last_f.close * (1.0 - sl_dist_f if fast_dir == "LONG" else 1.0 + sl_dist_f), 10)
+        return StrategyDSignal(
+            symbol=sym,
+            timeframe=cfg.timeframe,
+            direction=fast_dir,
+            signal_score=80.0,
+            ema_direction="BULLISH" if fast_dir == "LONG" else "BEARISH",
+            rsi7=50.0,
+            rvol20=1.0,
+            vwap_position="ABOVE" if fast_dir == "LONG" else "BELOW",
+            adx7=20.0,
+            atr_percentage=0.25,
+            candle_strength=1.0,
+            spread_percentage=round(sp_pct_f, 5),
+            expected_net_profit=0.05,
+            estimated_fees=0.01,
+            stop_loss=sl_f,
+            take_profit_1=0.0,
+            take_profit_2=0.0,
+            rejection_reason="",
+            signal_status=fast_status,
+            candle_close_ts_ms=close_ts_f,
+            entry_price=round(last_f.close, 10),
+            ema9=round(last_f.close, 10),
+            ema21=round(last_f.close, 10),
+            vwap=round(last_f.close, 10),
+            atr14=round(last_f.close * 0.0025, 10),
+            sl_roi_pct=round(sl_dist_f * lev_f * 100.0, 4),
+            tp1_roi_pct=0.0,
+            tp2_roi_pct=0.0,
+            orderbook_depth_usd=orderbook_depth_usd,
+            quote_volume_24h_usd=quote_volume_24h_usd,
+            score_breakdown={"fast_1m_direction": 80.0},
         )
 
     candles, candle_err = _extract_closed_candles(

@@ -566,8 +566,8 @@ class PositionGuardianState:
     last_action: str = "HOLD"
     last_action_ts: float = 0.0
     last_reason: str = ""
-    badge: str = "🛡️ Active Tracking | Anti-Hunt SL: 6.5%→7.5% ROI"
-    status: str = "ACTIVE_TRACKING"
+    badge: str = "🛡️ Tracking 30s Cap | SL Only (Manual Close @ 30s)"
+    status: str = "TRACKING_30S_CAP"
     ai_last_ts: float = 0.0
     ai_last_action: str = ""
     widened: bool = False
@@ -1371,9 +1371,8 @@ class LivePositionGuardian:
                         state.first_seen_ts = now
                     state.peak_roi_pct = max(state.peak_roi_pct, pos.roi_pct)
 
-                    # 1s two-stage lifetime + net-PnL manual-exit rule for EVERY open position:
-                    # 1) hold_seconds <= 20s & net_pnl_usdt > 0 -> FIRST_20S_POSITIVE_MANUAL_EXIT (Manual)
-                    # 2) negative at 20s -> hold until hold_seconds >= 60s -> MAX_60S_MANUAL_EXIT (Manual)
+                    # 1s unconditional 30-second lifetime manual-exit rule for EVERY open position:
+                    # poll every 1s; at hold_seconds >= 30s -> TIME_30S_UNCONDITIONAL_EXIT (Manual).
                     raw_with_open = {**dict(raw), "mode": pos.mode}
                     if position_opened_at(raw_with_open) <= 0:
                         raw_with_open["opened_at"] = state.first_seen_ts
@@ -1389,7 +1388,7 @@ class LivePositionGuardian:
                             )
                             or DEFAULT_TAKER_FEE_PCT
                         ),
-                        first_stage_seconds=FIRST_STAGE_POSITIVE_SECONDS,
+                        first_stage_seconds=UNCONDITIONAL_CLOSE_SECONDS,
                         unconditional_close_seconds=UNCONDITIONAL_CLOSE_SECONDS,
                         peak_net_pnl_usdt=exit_peak,
                         scalp_only=False,
@@ -1456,7 +1455,7 @@ class LivePositionGuardian:
                             f"{close_result.get('error') or 'unknown'}"
                         )
 
-                    # Guard: never allow guardian-graph early closes before 60s;
+                    # Guard: never allow guardian-graph early closes before 30s;
                     # SL management (WIDEN_SL / TIGHTEN_SL / PROTECT) still runs.
                     held_for_graph = float(
                         lifetime_decision.get("lifetime_seconds")
@@ -1731,10 +1730,10 @@ def _status_for(decision: GuardianDecision, state: PositionGuardianState) -> str
     if decision.action == "TIGHTEN_SL":
         return "PROFIT_LOCK" if "Profit" in decision.badge else "REGIME_FLIP"
     if decision.action == "RESTORE_SL":
-        return "ACTIVE_TRACKING"
+        return "TRACKING_30S_CAP"
     if state.widened:
         return "ANTI_HUNT"
-    return "ACTIVE_TRACKING"
+    return "TRACKING_30S_CAP"
 
 
 def _status_for_result(result: dict[str, Any], state: PositionGuardianState) -> str:
@@ -1747,12 +1746,12 @@ def _status_for_result(result: dict[str, Any], state: PositionGuardianState) -> 
     if action in {"TIGHTEN_TO_BREAKEVEN", "EXIT_ON_BOUNCE", "REGIME_FLIP_HARD_EXIT"}:
         return "REGIME_FLIP"
     if action == "RESTORE_SL_TO_8_ROI":
-        return "ACTIVE_TRACKING"
+        return "TRACKING_30S_CAP"
     if action == "HOLD_SL" and str(result.get("zone") or "") == "DANGER":
-        return "ANTI_HUNT" if state.widened else "ACTIVE_TRACKING"
+        return "ANTI_HUNT" if state.widened else "TRACKING_30S_CAP"
     if state.widened:
         return "ANTI_HUNT"
-    return "ACTIVE_TRACKING"
+    return "TRACKING_30S_CAP"
 
 
 

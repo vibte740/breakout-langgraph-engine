@@ -1187,31 +1187,20 @@ class StrategyDSessionManager:
                 metrics.get("realized_net_usdt") or sess.realized_net_usdt or 0.0
             )
 
-        # Two-stage 1s manual-exit timer:
-        # 1) hold_seconds <= 20s and net_pnl_usdt > 0 -> FIRST_20S_POSITIVE_MANUAL_EXIT
-        # 2) 20s < hold_seconds < 60s -> HOLD (never close early)
-        # 3) hold_seconds >= 60s -> MAX_60S_MANUAL_EXIT (unconditional close)
+        # Unconditional 30-second manual close (no PnL, ROI, TP, or multi-stage gates):
+        # close via reduce-only market order the moment hold_seconds >= 30.0.
         from services.lifetime_exit import (
-            FIRST_STAGE_POSITIVE_SECONDS,
-            REASON_FIRST_20S_POSITIVE,
-            REASON_MAX_60S_MANUAL,
+            REASON_TIME_30S_UNCONDITIONAL,
             UNCONDITIONAL_CLOSE_SECONDS,
         )
 
         hold_sec = max(0.0, float(sess.hold_seconds or 0.0))
-        if hold_sec <= FIRST_STAGE_POSITIVE_SECONDS:
-            if float(sess.net_pnl_usdt or 0.0) > 0.0:
-                decision = "CLOSE_MARKET"
-                reason = REASON_FIRST_20S_POSITIVE
-            else:
-                decision = "HOLD"
-                reason = ""
-        elif hold_sec < UNCONDITIONAL_CLOSE_SECONDS:
+        if hold_sec >= UNCONDITIONAL_CLOSE_SECONDS:
+            decision = "CLOSE_MARKET"
+            reason = REASON_TIME_30S_UNCONDITIONAL
+        else:
             decision = "HOLD"
             reason = ""
-        else:
-            decision = "CLOSE_MARKET"
-            reason = REASON_MAX_60S_MANUAL
 
         # The DeepSeek advisor may only soften a *soft* exit; hard stops and the
         # 300s cap always execute. It is throttled per session and bounded by a

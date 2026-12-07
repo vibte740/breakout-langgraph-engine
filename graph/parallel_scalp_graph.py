@@ -290,29 +290,46 @@ def _bb(closes: Sequence[float], period: int = 20, std_mult: float = 2.0):
 # --------------------------------------------------------------------------- #
 # Per-strategy entry evaluators (pure; candles = [ts,o,h,l,c,v], newest last)
 # --------------------------------------------------------------------------- #
+def _fast_momentum_enabled() -> bool:
+    return os.getenv("FAST_MOMENTUM_ENTRY_ENABLED", "true").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def evaluate_entry(
     cfg: Mapping[str, Any], candles: Sequence[Sequence[float]]
 ) -> dict[str, Any] | None:
     """Return a setup dict for this node's own strategy, or ``None``."""
-    if len(candles) < 25:
-        return None
     sid = str(cfg.get("strategy_id") or "")
     closes = _closes(candles)
+    if not closes:
+        return None
     last = candles[-1]
     o, h, l, c, v = float(last[1]), float(last[2]), float(last[3]), float(last[4]), float(last[5] or 0.0)
     rng = max(h - l, 1e-12)
-    prior_v = float(candles[-2][5] or 0.0)
-    avg_v = sum(float(x[5] or 0.0) for x in candles[-21:-1]) / 20.0
+    prior_v = float(candles[-2][5] or 0.0) if len(candles) >= 2 else 0.0
+    avg_v = (
+        sum(float(x[5] or 0.0) for x in candles[-21:-1]) / max(1, min(20, len(candles) - 1))
+        if len(candles) >= 2
+        else v
+    )
     atr = _atr(candles, 14) or (c * 0.002)
     atr_pct = atr / c * 100.0
+    disable_native_tp = (
+        os.getenv("DISABLE_NATIVE_TP_ORDERS", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
 
     def setup(side: str, reason: str) -> dict[str, Any]:
         d = 1.0 if side == "LONG" else -1.0
         sl_roi = float(cfg.get("sl_roi", 0.05))
-        tp1_roi = float(cfg.get("tp1_roi", 0.05))
+        tp1_roi = 0.0 if disable_native_tp else float(cfg.get("tp1_roi", 0.05))
         lev = float(cfg.get("leverage", 5))
         sl = c * (1.0 - d * sl_roi / lev)
-        tp1 = c * (1.0 + d * tp1_roi / lev)
+        tp1 = 0.0 if disable_native_tp else c * (1.0 + d * tp1_roi / lev)
         return {
             "side": side,
             "entry": c,
@@ -321,6 +338,24 @@ def evaluate_entry(
             "atr_pct": round(atr_pct, 4),
             "reason": reason,
         }
+
+    # Unblocked high-throughput 1m directional momentum for all 5 parallel strategies:
+    # LONG: close > open; SHORT: close < open (zero multi-indicator rejections).
+    if (
+        sid in {"strategy_a", "strategy_b", "strategy_c", "strategy_d", "strategy_e"}
+        and _fast_momentum_enabled()
+        and not cfg.get("strict_legacy_rules")
+    ):
+        if len(candles) < 2:
+            return None
+        if c > o:
+            return setup("LONG", f"{sid}_fast_1m_direction_long")
+        if c < o:
+            return setup("SHORT", f"{sid}_fast_1m_direction_short")
+        return None
+
+    if len(candles) < 25:
+        return None
 
     if sid == "scalp_vwap_reversion":
         vwap = _vwap(candles, 90)
@@ -510,7 +545,7 @@ def _fan_out(state: ParallelScalpState) -> list[Send]:
         sid = str(cfg.get("strategy_id") or "")
         if not sid:
             continue
-        slice_syms = market_slice_for(cfg, limit=int(cfg.get("slice_size", 10)))
+        slice_syms = market_slice_for(cfg, limit=int(cfg.get("slice_size", 5) or 5))
         sends.append(
             Send(
                 SCALP_NODE,
@@ -540,6 +575,14 @@ async def scalp_strategy_node(payload: Mapping[str, Any]) -> dict[str, Any]:
     node_state = load_node_state(sid)
     brain = payload.get("brain") or _registered_service("brain")
     market_service = payload.get("market_service") or _registered_service("market_service")
+    if market_service is None:
+        try:
+            from services.market_service import get_market_service
+
+            market_service = await get_market_service()
+            register_graph_services(market_service=market_service)
+        except Exception:
+            market_service = None
 
     result: dict[str, Any] = {
         "strategy_id": sid,
@@ -574,29 +617,36 @@ async def scalp_strategy_node(payload: Mapping[str, Any]) -> dict[str, Any]:
     raw_tf = str(cfg.get("timeframe") or "1m").strip().lower()
     timeframe = "1m" if raw_tf in {"1s", "5s", "15s", ""} else raw_tf
     cooldowns: dict[str, float] = dict(node_state.get("symbol_cooldowns") or {})
-    cooldown_sec = float(cfg.get("cooldown_seconds", 900.0) or 900.0)
+    raw_cd = float(cfg.get("cooldown_seconds", 15.0) or 15.0)
+    cooldown_sec = min(raw_cd, 15.0) if _fast_momentum_enabled() else raw_cd
 
     for sym_row in slice_syms:
         sym = str(sym_row.get("symbol") or "")
         broker = str(sym_row.get("broker") or "").strip().lower()
         if not sym or broker not in {"binance", "bybit", "okx"}:
             continue
+        raw_sp = float(sym_row.get("spread_pct") or 0.0)
+        sp_pct = (raw_sp * 100.0) if (0.0 < raw_sp < 0.01) else raw_sp
+        if sp_pct > 0.15:
+            continue
         if scan_ts - float(cooldowns.get(sym, 0.0)) < cooldown_sec:
             continue
         candles: list[list[float]] = []
         if market_service is not None:
+            fetch_limit = 35 if _fast_momentum_enabled() else 140
             for attempt in range(2):
                 try:
-                    async def _fetch() -> list[list[float]]:
+                    async def _fetch(pinned: str | None) -> list[list[float]]:
                         try:
                             return await market_service.fetch_ohlcv(
-                                sym, timeframe, limit=140, exchange_id=broker
+                                sym, timeframe, limit=fetch_limit, exchange_id=pinned
                             )
                         except TypeError:
-                            # Backwards-compatible with lightweight test doubles.
-                            return await market_service.fetch_ohlcv(sym, timeframe, limit=140)
+                            return await market_service.fetch_ohlcv(sym, timeframe, limit=fetch_limit)
 
-                    candles = await asyncio.wait_for(_fetch(), timeout=8.0)
+                    candles = await asyncio.wait_for(_fetch(broker), timeout=15.0)
+                    if not candles:
+                        candles = await asyncio.wait_for(_fetch(None), timeout=10.0)
                 except Exception:
                     candles = []
                 if candles:
@@ -635,7 +685,7 @@ async def scalp_strategy_node(payload: Mapping[str, Any]) -> dict[str, Any]:
                 symbol=sym,
                 exchange=broker,
                 stage="parallel_node_scan",
-                reason=(found["reason"] if found else "no_qualifying_setup_on_live_candles"),
+                reason=(found["reason"] if found else "flat_1m_candle_skip"),
                 direction=(found["side"] if found else ""),
                 action=("approved" if found else "rejected"),
                 detail=f"{sid}:{'setup' if found else 'skip'}",
@@ -829,6 +879,14 @@ async def _dispatch_queued_item(
     if entry <= 0 or sl <= 0 or ((not disable_native_tp) and tp1 <= 0):
         return {"ok": False, "skipped": True, "error": "missing_sl_or_tp"}
 
+    candle_ts_ms = int(
+        item.get("candle_close_ts")
+        or item.get("breakout_candle_close_ts")
+        or int(time.time() * 1000)
+    )
+    candle_close_px = float(
+        item.get("candle_close") or item.get("breakout_candle_close") or entry
+    )
     payload = {
         "exchange": broker,
         "symbol": symbol,
@@ -843,6 +901,10 @@ async def _dispatch_queued_item(
         "take_profit": tp1,
         "tp1": tp1,
         "tp2": 0.0 if disable_native_tp else item.get("tp2"),
+        "breakout_candle_close_ts": candle_ts_ms,
+        "breakout_candle_close": candle_close_px,
+        "breakout_close": candle_close_px,
+        "market_cap_usd": float(item.get("market_cap_usd") or 1_000_000_000.0),
         "sl_roi_pct": float(item.get("sl_roi_pct") or 5.0),
         "tp1_roi_pct": 0.0 if disable_native_tp else float(item.get("tp1_roi_pct") or 5.0),
         "tp2_roi_pct": 0.0 if disable_native_tp else float(item.get("tp2_roi_pct") or 0.0),
@@ -883,7 +945,7 @@ async def drain_parallel_execution_queue(
     cap = int(
         max_concurrent
         if max_concurrent is not None
-        else (getattr(settings, "max_concurrent_positions", 10) or 10)
+        else (getattr(settings, "max_concurrent_positions", 6) or 6)
     )
     open_pairs = {
         (
@@ -939,6 +1001,36 @@ def wake_parallel_scalp_scanner() -> None:
     _wake_event().set()
 
 
+async def _warm_startup_1m_candles(
+    market_service: Any | None,
+    strategies: Sequence[Mapping[str, Any]],
+) -> None:
+    """Warm initial 1m OHLCV bars immediately so nodes do not hit candles_unavailable_warming."""
+    if market_service is None or not hasattr(market_service, "warm_1m_candles"):
+        return
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for cfg in strategies or ():
+        for row in market_slice_for(cfg, limit=4):
+            b = str(row.get("broker") or "").strip().lower()
+            s = str(row.get("symbol") or "").strip().upper()
+            if b and s and (b, s) not in seen:
+                seen.add((b, s))
+                pairs.append((b, s))
+    for sym in (
+        "SOLUSDT", "ETHUSDT", "BTCUSDT", "XRPUSDT", "DOGEUSDT", "AVAXUSDT",
+        "SUIUSDT", "LINKUSDT", "ARBUSDT", "ONDOUSDT", "WLDUSDT", "HBARUSDT",
+    ):
+        for ex in ("binance", "bybit", "okx"):
+            if (ex, sym) not in seen and len(pairs) < 24:
+                seen.add((ex, sym))
+                pairs.append((ex, sym))
+    try:
+        await asyncio.wait_for(market_service.warm_1m_candles(pairs[:24], limit=35), timeout=12.0)
+    except Exception as exc:
+        logger.debug("WARM_1M_CANDLES_SKIPPED | %s", exc)
+
+
 async def run_parallel_scalp_once(
     *,
     brain: Any | None = None,
@@ -981,6 +1073,7 @@ async def run_parallel_scalp_once(
             open_positions = []
     graph = build_parallel_scalp_graph()
     register_graph_services(brain=brain, market_service=market_service)
+    await _warm_startup_1m_candles(market_service, strategies)
     started = float(scan_ts if scan_ts is not None else time.time())
     tick_timeout = float(os.getenv("PARALLEL_SCALP_TICK_TIMEOUT_SECONDS", "75") or 75)
     async with _tick_lock():
@@ -1066,11 +1159,15 @@ async def run_parallel_scalp_forever(
 
     graph = build_parallel_scalp_graph()
     register_graph_services(brain=brain, market_service=market_service)
+    try:
+        await _warm_startup_1m_candles(market_service, load_active_parallel_strategies(brain))
+    except Exception:
+        pass
     logger.info(
         "PARALLEL_SCALP_GRAPH_STARTED | tick=%.0fs | ts=%s", float(tick_seconds), _utc3_iso()
     )
     settings = get_settings()
-    cap = int(getattr(settings, "max_concurrent_positions", 10) or 10)
+    cap = int(getattr(settings, "max_concurrent_positions", 6) or 6)
     live_open_pairs: set[tuple[str, str]] = set()
     mem_queue = get_in_memory_execution_queue()
 

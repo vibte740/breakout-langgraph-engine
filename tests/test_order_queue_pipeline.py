@@ -347,10 +347,10 @@ async def test_checker_holds_unprofitable_until_safety_max(tmp_path):
     assert payload["closed_60s"] == 0
     assert not gateway.closes, "negative position past 10s must be held until 60s"
 
-    gateway.positions[0]["opened_at"] = now - 61.0
+    gateway.positions[0]["opened_at"] = now - 31.0
     payload = await checker.check(trigger="test")
     assert payload["closed_60s"] == 1
-    assert payload["closed"][0]["reason"] == "MAX_60S_MANUAL_EXIT"
+    assert payload["closed"][0]["reason"] == "TIME_30S_UNCONDITIONAL_EXIT"
     assert payload["closed"][0]["exit_reason"] == "Manual"
 
 
@@ -374,7 +374,7 @@ class _FakeLiveMarketService:
             rows.append(
                 [
                     idx * 60_000,
-                    close - 0.01,
+                    close + 0.01 if down else close - 0.01,
                     close + 0.02,
                     close - 0.02,
                     close,

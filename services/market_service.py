@@ -21,13 +21,13 @@ from config.settings import get_settings
 logger = logging.getLogger(__name__)
 
 TICKER_TTL_SECONDS = 30.0
-PACE_CONCURRENCY = 2
-PACE_SECONDS = 0.35
+PACE_CONCURRENCY = max(1, int(os.getenv("MARKET_PACE_CONCURRENCY", "6") or 6))
+PACE_SECONDS = max(0.05, float(os.getenv("MARKET_PACE_SECONDS", "0.12") or 0.12))
 RATE_LIMIT_BACKOFF_SECONDS = 120.0
 OHLCV_REQUEST_TIMEOUT_SECONDS = float(os.getenv("OHLCV_REQUEST_TIMEOUT_SECONDS", "12") or 12.0)
 OHLCV_TTL_SECONDS = {
-    "1m": 15.0,
-    "3m": 20.0,
+    "1m": 25.0,
+    "3m": 25.0,
     "5m": 30.0,
     "15m": 60.0,
     "30m": 90.0,
@@ -60,6 +60,7 @@ class MarketService:
         self._init_attempt_ts: dict[str, float] = {}
         self._ticker_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._ohlcv_cache: dict[tuple[str, str, str], tuple[float, list[list[float]]]] = {}
+        self._inflight_ohlcv: dict[tuple[str, str, str], asyncio.Task[list[list[float]]]] = {}
 
     # ------------------------------------------------------------------
     # Rate-limit / pacing helpers
@@ -402,9 +403,9 @@ class MarketService:
                 if cached:
                     return cached[1]
                 continue
-            async with self._semaphore:
-                await self._pace(ex_id)
-                try:
+            async def _fetch_and_cache() -> list[list[float]]:
+                async with self._semaphore:
+                    await self._pace(ex_id)
                     ohlcv = await asyncio.wait_for(
                         client.fetch_ohlcv(
                             symbol=resolved_symbol,
@@ -413,30 +414,83 @@ class MarketService:
                         ),
                         timeout=OHLCV_REQUEST_TIMEOUT_SECONDS,
                     )
-                except asyncio.TimeoutError:
+                if ohlcv:
+                    self._ohlcv_cache[key] = (self._now(), ohlcv)
+                return list(ohlcv or [])
+
+            task = self._inflight_ohlcv.get(key)
+            owns_task = False
+            if task is None or task.done():
+                task = asyncio.create_task(_fetch_and_cache())
+                self._inflight_ohlcv[key] = task
+                owns_task = True
+            try:
+                ohlcv = await task
+                if ohlcv:
+                    return ohlcv
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "OHLCV_TIMEOUT | %s %s %s on %s after %.1fs",
+                    symbol, resolved_symbol, timeframe, ex_id,
+                    OHLCV_REQUEST_TIMEOUT_SECONDS,
+                )
+                if cached:
+                    return cached[1]
+                continue
+            except Exception as e:
+                if _looks_rate_limited(e):
+                    self.arm_backoff(ex_id, e)
+                else:
                     logger.warning(
-                        "OHLCV_TIMEOUT | %s %s %s on %s after %.1fs",
-                        symbol, resolved_symbol, timeframe, ex_id,
-                        OHLCV_REQUEST_TIMEOUT_SECONDS,
+                        f"Failed to fetch OHLCV for {symbol} ({resolved_symbol}) "
+                        f"{timeframe} on {ex_id}: {e}"
                     )
-                    if cached:
-                        return cached[1]
-                    continue
-                except Exception as e:
-                    if _looks_rate_limited(e):
-                        self.arm_backoff(ex_id, e)
-                    else:
-                        logger.warning(
-                            f"Failed to fetch OHLCV for {symbol} ({resolved_symbol}) "
-                            f"{timeframe} on {ex_id}: {e}"
-                        )
-                    if cached:
-                        return cached[1]
-                    continue
-            if ohlcv:
-                self._ohlcv_cache[key] = (self._now(), ohlcv)
-                return ohlcv
+                if cached:
+                    return cached[1]
+                continue
+            finally:
+                if owns_task and self._inflight_ohlcv.get(key) is task:
+                    self._inflight_ohlcv.pop(key, None)
         return []
+
+    async def warm_1m_candles(
+        self,
+        pairs: list[tuple[str, str]] | list[str],
+        *,
+        limit: int = 35,
+        concurrency: int = 6,
+    ) -> int:
+        """Warm 1m OHLCV cache immediately on startup to avoid warming gaps."""
+        if not pairs or not self._exchanges:
+            return 0
+        sem = asyncio.Semaphore(max(1, int(concurrency)))
+        default_ex = next(iter(self._exchanges.keys()), self.settings.exchange_id)
+        norm_pairs: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in pairs:
+            if isinstance(item, tuple) and len(item) >= 2:
+                ex_id, sym = str(item[0] or default_ex).strip().lower(), str(item[1] or "").strip().upper()
+            else:
+                ex_id, sym = default_ex, str(item or "").strip().upper()
+            if sym and (ex_id, sym) not in seen:
+                seen.add((ex_id, sym))
+                norm_pairs.append((ex_id, sym))
+
+        async def _warm_one(ex_id: str, sym: str) -> bool:
+            async with sem:
+                try:
+                    rows = await asyncio.wait_for(
+                        self.fetch_ohlcv(sym, "1m", limit=limit, exchange_id=ex_id),
+                        timeout=8.0,
+                    )
+                    return bool(rows)
+                except Exception:
+                    return False
+
+        results = await asyncio.gather(*[_warm_one(b, s) for b, s in norm_pairs], return_exceptions=True)
+        warmed = sum(1 for r in results if r is True)
+        logger.info("WARM_1M_CANDLES_COMPLETE | warmed=%d/%d", warmed, len(norm_pairs))
+        return warmed
 
     async def fetch_last_price(
         self,

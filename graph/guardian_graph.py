@@ -586,7 +586,7 @@ def _persist_action_row(state_path: Path | str | None, row: dict[str, Any]) -> N
             positions = {}
         key = f"{row.get('broker')}:{row.get('symbol')}:{row.get('side')}"
         positions[key] = {
-            "status": row.get("status") or "ACTIVE_TRACKING",
+            "status": row.get("status") or "TRACKING_30S_CAP",
             "badge": row.get("badge") or "",
             "last_action": row.get("action"),
             "last_reason": row.get("reason"),
@@ -1366,8 +1366,13 @@ def create_guardian_graph(
                 "badge": "🛡️ Anti-Hunt | Deterministic widen",
             }
 
-        # 3. Naked / orphaned position always wins.
-        if current_sl <= 0 or tp_count < 1:
+        # 3. Naked / orphaned position always wins. When native TP orders are disabled,
+        # only missing protective SL counts as naked.
+        _disable_native_tp = (
+            os.getenv("DISABLE_NATIVE_TP_ORDERS", "true").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        if current_sl <= 0 or ((not _disable_native_tp) and tp_count < 1):
             action = ACTION_ATTACH_MISSING_SL
             return {
                 "zone": "NAKED",
@@ -1377,16 +1382,21 @@ def create_guardian_graph(
                 "target_sl_roi": INITIAL_SL_ROI_FRACTION,
                 "confidence": 1.0,
                 "reasoning": (
-                    f"naked live position (SL={current_sl:.8g}, TPs={tp_count}); "
+                    f"naked live position (SL={current_sl:.8g}); "
+                    "attaching protective native SL only"
+                    if _disable_native_tp
+                    else f"naked live position (SL={current_sl:.8g}, TPs={tp_count}); "
                     "attaching native SL + single 100% TP1 immediately"
                 ),
                 "regime_flip_confirmed": flip,
                 "badge": _badge_for(action, {**state, "target_sl_roi": INITIAL_SL_ROI_FRACTION}),
             }
 
-        # 1a. Hard Max-Drawdown Emergency Exit: never let a 5x position bleed to -30%+ ROI.
+        # PnL/ROI/multi-stage exits are disabled when unconditional 30s time exit
+        # is active; only protective SL management remains below.
+        _unconditional_30s_only = True
         _max_dd_roi = abs(float(os.getenv("GUARDIAN_MAX_DRAWDOWN_EXIT_ROI", "15.0") or 15.0))
-        if roi <= -_max_dd_roi:
+        if (not _unconditional_30s_only) and roi <= -_max_dd_roi:
             return {
                 "zone": "MAX_DRAWDOWN_HARD_EXIT",
                 "route": "execute",
@@ -1436,7 +1446,7 @@ def create_guardian_graph(
                     getattr(_hc_cfg, "guardian_instant_exit_min_roi_pct", 0.01) or 0.01
                 ),
             )
-            if _hc.get("triggered"):
+            if (not _unconditional_30s_only) and _hc.get("triggered"):
                 _hc_rule = str(_hc.get("rule") or "")
                 if _hc_rule in {"max_hold_hard_close", "max_1h_positive"}:
                     _hc_action = ACTION_MAX_1H_POSITIVE_EXIT
@@ -1470,7 +1480,7 @@ def create_guardian_graph(
             _brain_snap = get_strategy_brain_db().get_brain_snapshot()
             _active_sid = str(_brain_snap.get("active_strategy_id") or "")
             _active_cfg = ((_brain_snap.get("active_strategy") or {}).get("config")) or {}
-            if _active_cfg.get("timed_positive_exit_enabled"):
+            if (not _unconditional_30s_only) and _active_cfg.get("timed_positive_exit_enabled"):
                 _pos_dict = state.get("position") if isinstance(state.get("position"), dict) else {}
                 _elapsed_min = max(0.0, _f(state.get("position_age_seconds"), 0.0) / 60.0)
                 _raw_pnl = _pos_dict.get("unrealized_pnl")
@@ -2012,7 +2022,7 @@ Respond with EXACT JSON only:
             if action in {ACTION_TIGHTEN_BREAKEVEN, ACTION_EXIT, ACTION_REGIME_FLIP_EXIT}
             else "ANTI_HUNT"
             if action in {ACTION_ATTACH_MISSING_SL, ACTION_WIDEN_SL}
-            else "ACTIVE_TRACKING",
+            else "TRACKING_30S_CAP",
             "badge": state.get("badge") or _badge_for(action, state),
         }
 

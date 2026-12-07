@@ -342,9 +342,53 @@ async def test_parallel_five_strategies_enqueue_and_drain_fifo(monkeypatch):
         and p["tp1"] == 0.0
         and p["backstop_only"] is True
         and p["reduce_only_exits"] is True
+        and float(p["breakout_candle_close_ts"]) > 0
+        and float(p["breakout_candle_close"]) > 0
         for p in dispatched
     )
     assert get_in_memory_execution_queue().depth() == 0
+
+
+def test_fast_1m_momentum_approves_all_five_parallel_strategies(monkeypatch):
+    from config.settings import Settings
+    from graph.parallel_scalp_graph import evaluate_entry
+
+    monkeypatch.setenv("FAST_MOMENTUM_ENTRY_ENABLED", "true")
+    monkeypatch.setenv("DISABLE_NATIVE_TP_ORDERS", "true")
+    assert Settings(_env_file=None).max_concurrent_positions == 6
+
+    up_candles = [[i * 60_000, 100.0 + i * 0.1, 100.2 + i * 0.1, 99.9 + i * 0.1, 100.1 + i * 0.1, 500.0] for i in range(12)]
+    down_candles = [[i * 60_000, 110.0 - i * 0.1, 110.1 - i * 0.1, 109.8 - i * 0.1, 109.9 - i * 0.1, 500.0] for i in range(12)]
+    for sid in ("strategy_a", "strategy_b", "strategy_c", "strategy_d", "strategy_e"):
+        res_l = evaluate_entry({"strategy_id": sid, "sl_roi": 0.05, "leverage": 5}, up_candles)
+        assert res_l and res_l["side"] == "LONG" and res_l["tp1"] == 0.0 and res_l["sl"] < res_l["entry"]
+        res_s = evaluate_entry({"strategy_id": sid, "sl_roi": 0.05, "leverage": 5}, down_candles)
+        assert res_s and res_s["side"] == "SHORT" and res_s["tp1"] == 0.0 and res_s["sl"] > res_s["entry"]
+
+
+@pytest.mark.asyncio
+async def test_market_service_warm_1m_candles_populates_cache():
+    from config.settings import Settings
+    from services.market_service import MarketService
+
+    svc = MarketService(Settings(_env_file=None))
+    calls: list[tuple[str, int]] = []
+
+    class _FakeEx:
+        markets = {"SOL/USDT:USDT": {"id": "SOLUSDT", "symbol": "SOL/USDT:USDT"}}
+
+        async def fetch_ohlcv(self, symbol, timeframe="1m", limit=35):
+            calls.append((symbol, limit))
+            return [[1_700_000_000_000, 100.0, 101.0, 99.5, 100.5, 1000.0]]
+
+    svc._exchanges = {"binance": _FakeEx()}
+    svc._exchange = svc._exchanges["binance"]
+    warmed = await svc.warm_1m_candles([("binance", "SOLUSDT")], limit=35)
+    assert warmed == 1
+    assert calls == [("SOL/USDT:USDT", 35)]
+    cached_rows = await svc.fetch_ohlcv("SOLUSDT", "1m", limit=35, exchange_id="binance")
+    assert len(cached_rows) == 1
+    assert len(calls) == 1  # served from cache without repeat REST call
 
 
 @pytest.mark.asyncio

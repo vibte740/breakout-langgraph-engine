@@ -7,8 +7,7 @@ import time
 import pytest
 
 from services.lifetime_exit import (
-    REASON_FIRST_20S_POSITIVE,
-    REASON_MAX_60S_MANUAL,
+    REASON_TIME_30S_UNCONDITIONAL,
     evaluate_lifetime_exit,
     position_net_pnl_usdt,
 )
@@ -27,57 +26,23 @@ def _pos(lifetime: float, net_pnl: float, **extra):
     }
 
 
-def test_first_20s_positive_net_pnl_closes_immediately():
-    for held in (5.0, 18.0):
-        pos = {
-            "broker": "binance",
-            "symbol": "BTCUSDT",
-            "side": "LONG",
-            "strategy": "strategy_a",
-            "qty": 1.0,
-            "entry_price": 100.0,
-            "mark_price": 100.5,  # gross +0.50, round-trip fee ~0.1103 -> net +0.3897
-            "opened_at": time.time() - held,
-        }
-        decision = evaluate_lifetime_exit(pos)
-        assert decision["should_close"] is True
-        assert decision["reason"] == REASON_FIRST_20S_POSITIVE
-        assert decision["exit_reason"] == "Manual"
+def test_under_30s_always_holds_regardless_of_pnl():
+    for held in (2.0, 15.0, 29.0):
+        for net_pnl in (-1.0, 0.0, 0.50, 2.0):
+            decision = evaluate_lifetime_exit(_pos(held, net_pnl))
+            assert decision["should_close"] is False
+            assert decision["reason"] == ""
 
 
-def test_first_10s_negative_or_fee_eroded_holds():
-    pos = {
-        "broker": "binance",
-        "symbol": "BTCUSDT",
-        "side": "LONG",
-        "strategy": "strategy_b",
-        "qty": 1.0,
-        "entry_price": 100.0,
-        "mark_price": 100.05,  # gross +0.05, round-trip fee ~0.11 -> net negative
-        "opened_at": time.time() - 5.0,
-    }
-    decision = evaluate_lifetime_exit(pos)
-    assert decision["should_close"] is False
-    assert decision["reason"] == ""
-
-
-def test_between_20s_and_60s_never_closes_early():
-    for t in (21.0, 35.0, 45.0, 59.0):
-        neg = evaluate_lifetime_exit(_pos(t, -0.50))
-        assert neg["should_close"] is False
-        pos = evaluate_lifetime_exit(_pos(t, 0.40))
-        assert pos["should_close"] is False
-
-
-def test_60s_and_above_unconditionally_closes_any_strategy_or_pnl():
+def test_30s_and_above_unconditionally_closes_any_strategy_or_pnl():
     for strat in ("strategy_a", "strategy_d", "strategy_e", "mtf_regime_momentum_15m", ""):
         for net_pnl in (-1.25, 0.0, 0.50):
-            row = _pos(60.0, net_pnl, strategy=strat)
+            row = _pos(30.0, net_pnl, strategy=strat)
             if strat == "":
                 row.pop("strategy", None)
             decision = evaluate_lifetime_exit(row)
             assert decision["should_close"] is True
-            assert decision["reason"] == REASON_MAX_60S_MANUAL
+            assert decision["reason"] == REASON_TIME_30S_UNCONDITIONAL
             assert decision["exit_reason"] == "Manual"
 
 
@@ -110,7 +75,7 @@ class _Gateway:
 
 
 @pytest.mark.asyncio
-async def test_position_checker_uses_two_stage_20s_60s_rule():
+async def test_position_checker_uses_unconditional_30s_close_rule():
     from config.settings import Settings
     from services.order_list_queue import OrderListQueue
     from services.position_checker import CheckerResult, PositionChecker
@@ -141,7 +106,7 @@ async def test_position_checker_uses_two_stage_20s_60s_rule():
             "qty": 1.0,
             "entry_price": 100.0,
             "mark_price": 100.6,
-            "opened_at": now - 15.0,  # <= 20s positive -> close
+            "opened_at": now - 15.0,  # < 30s -> hold
         },
         {
             "broker": "binance",
@@ -150,8 +115,8 @@ async def test_position_checker_uses_two_stage_20s_60s_rule():
             "strategy": "strategy_b",
             "qty": 1.0,
             "entry_price": 100.0,
-            "mark_price": 99.0,
-            "opened_at": now - 25.0,  # 20s..60s negative -> hold
+            "mark_price": 100.6,
+            "opened_at": now - 30.0,  # >= 30s positive -> unconditional close
         },
         {
             "broker": "binance",
@@ -161,17 +126,17 @@ async def test_position_checker_uses_two_stage_20s_60s_rule():
             "qty": 1.0,
             "entry_price": 100.0,
             "mark_price": 98.5,
-            "opened_at": now - 61.0,  # >= 60s negative -> unconditional close
+            "opened_at": now - 31.0,  # >= 30s negative -> unconditional close
         },
     ]
 
     result = CheckerResult()
     survivors = await checker._enforce_exits(positions, result)
 
-    assert [row["symbol"] for row in survivors] == ["T1USDT"]
+    assert [row["symbol"] for row in survivors] == ["T0USDT"]
     assert [row["reason"] for row in result.closed] == [
-        REASON_FIRST_20S_POSITIVE,
-        REASON_MAX_60S_MANUAL,
+        REASON_TIME_30S_UNCONDITIONAL,
+        REASON_TIME_30S_UNCONDITIONAL,
     ]
     assert [row["exit_reason"] for row in result.closed] == ["Manual", "Manual"]
     assert len(gateway.calls) == 2

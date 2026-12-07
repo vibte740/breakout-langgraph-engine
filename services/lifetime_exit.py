@@ -1,26 +1,15 @@
-"""Two-stage 1s lifetime + net-PnL exit rule shared by engine and receiver.
+"""Unconditional 30-second 1s lifetime exit rule shared by engine and receiver.
 
 The receiver's 1s reaper is the authoritative closer; the engine's
-``position_checker`` and ``live_position_guardian`` run the same pure rule as a
-belt-and-suspenders layer. Keeping the math here makes the thresholds and exit
-reasons identical everywhere.
+``position_checker``, ``live_position_guardian``, and ``strategy_d_session_manager``
+run the same pure rule as a belt-and-suspenders layer.
 
-Exact Two-Stage Rule (for EVERY open position):
-
-1. **First 20 seconds (``hold_seconds <= 20s``) — Instant Positive Manual Close:**
-   * Poll live ``net_pnl_usdt`` (gross unrealized PnL minus estimated round-trip
-     taker fees and funding) every ``1s`` immediately upon entry fill.
-   * If ``net_pnl_usdt > 0`` (strictly positive), immediately close manually at
-     market (``reduce_only=True``, ``Exit Reason=Manual``) and cancel all leftover
-     orders (``Reason=FIRST_20S_POSITIVE_MANUAL_EXIT``).
-
-2. **Hard 60-Second Cap (``hold_seconds >= 60s``) — Unconditional Manual Close:**
-   * If ``net_pnl_usdt <= 0`` past ``20s``, do **NOT** close early — hold and
-     wait until ``hold_seconds >= 60s``.
-   * At ``hold_seconds >= 60s``, immediately close manually at market
-     (``reduce_only=True``, ``Exit Reason=Manual``) regardless of whether
-     ``net_pnl_usdt`` is positive or negative, and cancel all remaining orders
-     (``Reason=MAX_60S_MANUAL_EXIT``).
+Exact Rule (for EVERY open position):
+* Poll every open position every ``1s`` (NO PnL, ROI, TP, or multi-stage exit conditions).
+* The exact moment ``hold_seconds >= 30``, unconditionally close manually at
+  market (``reduce_only=True``, ``Exit Reason=Manual``) and cancel all leftover
+  orders (``Reason=TIME_30S_UNCONDITIONAL_EXIT``).
+* Never hold ANY position longer than ``30 seconds``.
 """
 
 from __future__ import annotations
@@ -29,28 +18,29 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-FIRST_STAGE_POSITIVE_SECONDS = 20.0
-UNCONDITIONAL_CLOSE_SECONDS = 60.0
+FIRST_STAGE_POSITIVE_SECONDS = 30.0
+UNCONDITIONAL_CLOSE_SECONDS = 30.0
 
 # Legacy constants retained for backward-compatible imports.
-FAST_PROFIT_LOCK_SECONDS = 20.0
-HARD_MAX_HOLD_SECONDS = 60.0
+FAST_PROFIT_LOCK_SECONDS = 30.0
+HARD_MAX_HOLD_SECONDS = 30.0
 PROFIT_LOCK_MIN_NET_PNL_USDT = 0.0
 GIVEBACK_PEAK_USDT = 0.06
 GIVEBACK_FLOOR_USDT = 0.02
-TIME_STOP_SECONDS = 60.0
+TIME_STOP_SECONDS = 30.0
 TIME_STOP_MIN_NET_PNL_USDT = 0.03
 DEFAULT_TAKER_FEE_PCT = 0.055
 
-REASON_FIRST_20S_POSITIVE = "FIRST_20S_POSITIVE_MANUAL_EXIT"
-REASON_MAX_60S_MANUAL = "MAX_60S_MANUAL_EXIT"
-REASON_FIRST_10S_POSITIVE = REASON_FIRST_20S_POSITIVE
-REASON_POST_1M_UNCONDITIONAL = REASON_MAX_60S_MANUAL
-REASON_FAST_PROFIT = REASON_FIRST_20S_POSITIVE
-REASON_MAX_HOLD = REASON_MAX_60S_MANUAL
+REASON_TIME_30S_UNCONDITIONAL = "TIME_30S_UNCONDITIONAL_EXIT"
+REASON_FIRST_20S_POSITIVE = REASON_TIME_30S_UNCONDITIONAL
+REASON_MAX_60S_MANUAL = REASON_TIME_30S_UNCONDITIONAL
+REASON_FIRST_10S_POSITIVE = REASON_TIME_30S_UNCONDITIONAL
+REASON_POST_1M_UNCONDITIONAL = REASON_TIME_30S_UNCONDITIONAL
+REASON_FAST_PROFIT = REASON_TIME_30S_UNCONDITIONAL
+REASON_MAX_HOLD = REASON_TIME_30S_UNCONDITIONAL
 REASON_OUT_OF_SCOPE = "NOT_SCALP_SCOPE"
 REASON_GIVEBACK = "LIFETIME_GIVEBACK_GUARD"
-REASON_TIME_STOP = REASON_MAX_60S_MANUAL
+REASON_TIME_STOP = REASON_TIME_30S_UNCONDITIONAL
 
 SCALP_STRATEGY_MARKERS = (
     "parallel_scalp",
@@ -199,13 +189,12 @@ def evaluate_lifetime_exit(
     peak_net_pnl_usdt: float | None = None,
     scalp_only: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate the exact two-stage 1s manual-exit rule for an open position.
+    """Evaluate the unconditional 30-second manual close rule (no PnL/ROI gates).
 
-    * ``hold_seconds <= 20.0`` and ``net_pnl_usdt > 0`` -> ``FIRST_20S_POSITIVE_MANUAL_EXIT``
-    * ``20.0 < hold_seconds < 60.0`` -> hold (never close early)
-    * ``hold_seconds >= 60.0`` -> ``MAX_60S_MANUAL_EXIT`` (regardless of PnL)
+    * ``hold_seconds < 30.0`` -> hold
+    * ``hold_seconds >= 30.0`` -> ``TIME_30S_UNCONDITIONAL_EXIT`` (``exit_reason="Manual"``)
     """
-    del profit_lock_seconds, max_hold_seconds, min_net_pnl_usdt
+    del first_stage_seconds, profit_lock_seconds, max_hold_seconds, min_net_pnl_usdt
     lifetime = position_lifetime_seconds(pos, now=now)
     net_pnl = position_net_pnl_usdt(pos, fee_pct=fee_pct)
     peak = peak_net_pnl_usdt
@@ -228,20 +217,11 @@ def evaluate_lifetime_exit(
         decision["reason"] = "LIFETIME_UNKNOWN"
         return decision
 
-    first_stage = max(0.0, float(first_stage_seconds))
-    unconditional_sec = max(first_stage, float(unconditional_close_seconds))
-
-    if lifetime <= first_stage:
-        if net_pnl is not None and net_pnl > 0.0:
-            decision.update(
-                should_close=True,
-                reason=REASON_FIRST_20S_POSITIVE,
-                exit_reason="Manual",
-            )
-    elif lifetime >= unconditional_sec:
+    unconditional_sec = max(1.0, float(unconditional_close_seconds))
+    if lifetime >= unconditional_sec:
         decision.update(
             should_close=True,
-            reason=REASON_MAX_60S_MANUAL,
+            reason=REASON_TIME_30S_UNCONDITIONAL,
             exit_reason="Manual",
         )
     return decision

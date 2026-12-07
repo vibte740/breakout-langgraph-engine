@@ -204,11 +204,11 @@ class Settings(BaseSettings):
         description="Anti-consolidation stagnation timer: close any position held this long with positive ROI (25m)",
     )
     guardian_max_hold_seconds: float = Field(
-        default=60.0,
+        default=30.0,
         validation_alias=AliasChoices(
             "MAX_POSITION_HOLD_SECONDS", "GUARDIAN_MAX_HOLD_SECONDS"
         ),
-        description="Non-negotiable 60s hard position timeout (values above 60 are clamped)",
+        description="Non-negotiable 30s hard position timeout (values above 30 are clamped)",
     )
     guardian_instant_exit_min_roi_pct: float = Field(
         default=0.01,
@@ -391,7 +391,7 @@ class Settings(BaseSettings):
     min_24h_volume_usd: float = Field(default=50_000_000, description="Minimum 24h quote volume in USD ($50M)")
     min_market_cap_usd: float = Field(default=500_000_000.0, description="Market cap used for ranking; enforcement is controlled by universe_require_market_cap")
     universe_require_market_cap: bool = Field(default=False, description="Hard-reject coins below min_market_cap_usd (default: liquidity/spread only)")
-    max_concurrent_positions: int = Field(default=10, description="Max concurrent open positions across all broker/mode slots")
+    max_concurrent_positions: int = Field(default=6, description="Max concurrent open positions across all broker/mode slots")
     min_open_positions: int = Field(default=5, description="Always-on floor for concurrent open positions (zero-idle routing)")
     position_checker_loop_interval_seconds: float = Field(default=12.0, description="Monitor loop cadence while the book is at/above min_open_positions")
     position_checker_cycle_timeout_seconds: float = Field(default=90.0, description="Hard timeout for one position_checker cycle so the loop can never stall")
@@ -443,10 +443,11 @@ class Settings(BaseSettings):
     position_checker_require_market_cap: bool = Field(default=True, description="Require a verified >$500M market cap for direct live entries")
     position_checker_direct_reject_cooldown_seconds: float = Field(default=90.0, description="Seconds to skip a direct-scan symbol after a rejected dispatch")
     position_checker_llm_max_candidates: int = Field(default=8, description="Top live candidates sent to the LLM selector")
-    position_checker_profit_lock_seconds: float = Field(default=20.0, description="First-stage window (<=20s) for instant positive net-PnL manual exit")
-    position_checker_profit_lock_min_net_pnl_usdt: float = Field(default=0.0, description="Minimum net PnL (> 0 USDT) to take the first-20s positive manual exit")
-    position_checker_safety_max_seconds: float = Field(default=60.0, description="Unconditional 60s manual market close hold cap (seconds)")
-    disable_native_tp_orders: bool = Field(default=True, description="Attach protective SL only; skip native TP1/TP2 orders so 1s manual exits control TP")
+    position_checker_profit_lock_seconds: float = Field(default=30.0, description="Unconditional manual market close timeout (30s)")
+    position_checker_profit_lock_min_net_pnl_usdt: float = Field(default=0.0, description="Legacy field retained for settings compatibility (unused in 30s unconditional exit)")
+    position_checker_safety_max_seconds: float = Field(default=30.0, description="Unconditional 30s manual market close hold cap (seconds)")
+    disable_native_tp_orders: bool = Field(default=True, description="Attach protective SL only; skip native TP1/TP2 orders so 1s manual exits control closing")
+    fast_momentum_entry_enabled: bool = Field(default=True, description="Approve 1m directional momentum entries immediately across strategy_a..e")
     position_checker_fee_pct: float = Field(default=0.055, description="Taker fee percent per side for net-profit locking")
     position_checker_sync_execution: bool = Field(default=True, description="Dispatch direct orders with POST /webhook/{broker}?sync=true")
     position_checker_a2a_failure_threshold: int = Field(default=3, description="Consecutive dispatch failures before Tier-3 A2A escalation")
@@ -469,7 +470,7 @@ class Settings(BaseSettings):
     strategy_d_tp2_pct: float = Field(default=0.009, description="Strategy D TP2 price move (0.8%-1.0%)")
     strategy_d_sl_atr_mult: float = Field(default=1.5, description="Strategy D ATR14 stop-loss multiplier")
     strategy_d_max_sl_pct: float = Field(default=0.008, description="Strategy D maximum SL price risk cap (0.8%)")
-    strategy_d_max_spread_pct: float = Field(default=0.08, description="Strategy D hard spread cap (%)")
+    strategy_d_max_spread_pct: float = Field(default=0.15, description="Strategy D hard spread cap (%)")
     strategy_d_min_depth_usd: float = Field(default=500.0, description="Strategy D minimum L5 orderbook liquidity (USD)")
     strategy_d_stagnation_bars: int = Field(default=4, description="Strategy D closed 1m candles before stagnation exit (3-5)")
     strategy_d_max_hold_bars: int = Field(default=10, description="Strategy D max hold duration in 1m candles")

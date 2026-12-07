@@ -193,7 +193,7 @@ def test_hard_rejections_override_score() -> None:
     assert s_at_cap.signal_status in {SIGNAL_LONG, SIGNAL_STRONG_LONG}
 
     s_over_cap = evaluate_strategy_d_signal(
-        "SOLUSDT", rows, spread_pct=0.0010, spread_confirmed=True, orderbook_depth_usd=None, now_ts=now_ts
+        "SOLUSDT", rows, spread_pct=0.0020, spread_confirmed=True, orderbook_depth_usd=None, now_ts=now_ts
     )
     assert s_over_cap.signal_status == SIGNAL_NO_TRADE
     assert "excessive_spread" in s_over_cap.rejection_reason
@@ -270,12 +270,12 @@ def test_hard_safety_gates_reject_exhausted_rsi_and_wide_spread() -> None:
         assert sig.signal_status == SIGNAL_NO_TRADE
         assert fragment in sig.rejection_reason
 
-    # Hard gate 3: any spread above 0.08% must be rejected.
+    # Hard gate 3: any spread above 0.15% must be rejected.
     wide_rows, wide_now = _make_trend_candles(direction="LONG")
     wide_sig = evaluate_strategy_d_signal(
         "SOLUSDT",
         wide_rows,
-        spread_pct=0.0010,
+        spread_pct=0.0020,
         spread_confirmed=True,
         orderbook_depth_usd=None,
         quote_volume_24h_usd=20_000_000.0,

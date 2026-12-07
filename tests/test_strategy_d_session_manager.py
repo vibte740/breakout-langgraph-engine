@@ -136,21 +136,20 @@ async def test_extend_lane_tp1_partial_then_trailing_then_peak_drawdown_close(tm
 
     ex = _FakeExitExecutor()
 
-    # Flat tick at 10s: net < 0 -> HOLD.
-    ms = _FakeMarketService(lambda: entry)
+    # < 30s holds even if positive; >= 30s closes unconditionally via TIME_30S_UNCONDITIONAL_EXIT (Manual).
+    ms = _FakeMarketService(lambda: entry * 1.002)
     assert await mgr.tick_all(t0 + 10.0, market_service=ms, exit_executor=ex) == []
+    assert await mgr.tick_all(t0 + 29.0, market_service=ms, exit_executor=ex) == []
     assert sess.status == SessionStatus.ARMED_OPEN
 
-    # Positive net PnL within <= 20s window -> immediate FIRST_20S_POSITIVE_MANUAL_EXIT (Manual).
     with caplog.at_level(logging.INFO):
-        ms = _FakeMarketService(lambda: entry * 1.002)
-        acts = await mgr.tick_all(t0 + 20.0, market_service=ms, exit_executor=ex)
+        acts = await mgr.tick_all(t0 + 30.0, market_service=ms, exit_executor=ex)
     assert len(acts) == 1 and acts[0]["action"] == "CLOSE_MARKET"
-    assert acts[0]["reason"] == "FIRST_20S_POSITIVE_MANUAL_EXIT"
+    assert acts[0]["reason"] == "TIME_30S_UNCONDITIONAL_EXIT"
     assert acts[0]["exit_reason"] == "Manual"
     assert sess.status == SessionStatus.CLOSED
     assert not mgr.has_active_session("bybit", "BNBUSDT")
-    assert journal_csv.exists() and "FIRST_20S_POSITIVE_MANUAL_EXIT" in journal_csv.read_text(encoding="utf-8")
+    assert journal_csv.exists() and "TIME_30S_UNCONDITIONAL_EXIT" in journal_csv.read_text(encoding="utf-8")
     assert any("SESSION_TRANSITION" in rec.message and "ARMED_OPEN -> CLOSING_MARKET" in rec.message for rec in caplog.records)
     assert any("SESSION_TRANSITION" in rec.message and "CLOSING_MARKET -> CLOSED" in rec.message for rec in caplog.records)
 
@@ -183,13 +182,17 @@ async def test_grab_lane_positive_scalp_and_adverse_5s_cut(tmp_path):
     )
     ex1 = _FakeExitExecutor()
     acts = await mgr1.tick_all(
-        t0 + 1.0, market_service=_FakeMarketService(lambda: 100.2), exit_executor=ex1
+        t0 + 10.0, market_service=_FakeMarketService(lambda: 100.2), exit_executor=ex1
     )
-    assert len(acts) == 1 and acts[0]["reason"] == "FIRST_20S_POSITIVE_MANUAL_EXIT"
+    assert acts == []
+    acts = await mgr1.tick_all(
+        t0 + 30.0, market_service=_FakeMarketService(lambda: 100.2), exit_executor=ex1
+    )
+    assert len(acts) == 1 and acts[0]["reason"] == "TIME_30S_UNCONDITIONAL_EXIT"
     assert acts[0]["exit_reason"] == "Manual"
     assert s1.status == SessionStatus.CLOSED
 
-    # 2. Past 20s and < 60s -> NEVER closes early (holds until 60s cap).
+    # 2. < 30s always holds; at >= 30s closes unconditionally.
     mgr2 = StrategyDSessionManager(db_path=tmp_path / "g2.sqlite", config=cfg)
     s2 = mgr2.activate_session(
         broker="bybit",
@@ -209,8 +212,8 @@ async def test_grab_lane_positive_scalp_and_adverse_5s_cut(tmp_path):
     assert await mgr2.tick_all(t0 + 3.0, market_service=ms2, exit_executor=ex2) == []
     assert await mgr2.tick_all(t0 + 25.0, market_service=ms2, exit_executor=ex2) == []
     assert s2.status == SessionStatus.ARMED_OPEN
-    acts = await mgr2.tick_all(t0 + 60.0, market_service=ms2, exit_executor=ex2)
-    assert len(acts) == 1 and acts[0]["reason"] == "MAX_60S_MANUAL_EXIT"
+    acts = await mgr2.tick_all(t0 + 30.0, market_service=ms2, exit_executor=ex2)
+    assert len(acts) == 1 and acts[0]["reason"] == "TIME_30S_UNCONDITIONAL_EXIT"
     assert acts[0]["exit_reason"] == "Manual"
     assert s2.status == SessionStatus.CLOSED
 
@@ -228,7 +231,7 @@ async def test_stagnation_maker_then_filled_and_early_adverse_hard_stop_cap_300(
     ex = _FakeExitExecutor()
     t0 = 1_700_000_000.0
 
-    # 1. Negative past 20s (<60s) holds; at >= 60s closes unconditionally with MAX_60S_MANUAL_EXIT.
+    # 1. Negative < 30s holds; at >= 30s closes unconditionally with TIME_30S_UNCONDITIONAL_EXIT.
     mgr1 = StrategyDSessionManager(db_path=tmp_path / "s1.sqlite", config=cfg)
     s1 = mgr1.activate_session(
         broker="binance",
@@ -243,20 +246,20 @@ async def test_stagnation_maker_then_filled_and_early_adverse_hard_stop_cap_300(
         lane="extend",
         now=t0,
     )
-    ms1 = _FakeMarketService(lambda: 100.05)  # gross +0.05% minus fees => negative net
+    ms1 = _FakeMarketService(lambda: 100.05)
     assert await mgr1.tick_all(t0 + 15.0, market_service=ms1, exit_executor=ex) == []
-    assert await mgr1.tick_all(t0 + 45.0, market_service=ms1, exit_executor=ex) == []
+    assert await mgr1.tick_all(t0 + 29.0, market_service=ms1, exit_executor=ex) == []
     assert s1.status == SessionStatus.ARMED_OPEN
 
-    acts = await mgr1.tick_all(t0 + 60.0, market_service=ms1, exit_executor=ex)
+    acts = await mgr1.tick_all(t0 + 30.0, market_service=ms1, exit_executor=ex)
     assert len(acts) == 1 and acts[0]["action"] == "CLOSE_MARKET"
-    assert acts[0]["reason"] == "MAX_60S_MANUAL_EXIT"
+    assert acts[0]["reason"] == "TIME_30S_UNCONDITIONAL_EXIT"
     assert acts[0]["exit_reason"] == "Manual"
     assert s1.status == SessionStatus.CLOSED
     assert ex.market_calls[-1]["backstop_order_id"] == "bs1"
 
-    # 2. Negative position between 20s and 60s never closes early, even on drawdown,
-    #    then closes unconditionally at 60s (and SQLite cooldown works on reload).
+    # 2. Negative position < 30s never closes early, then closes unconditionally at 30s
+    #    (and SQLite cooldown works on reload).
     mgr3 = StrategyDSessionManager(db_path=tmp_path / "s3.sqlite", config=cfg)
     s3 = mgr3.activate_session(
         broker="okx",
@@ -273,17 +276,17 @@ async def test_stagnation_maker_then_filled_and_early_adverse_hard_stop_cap_300(
     )
     ms3 = _FakeMarketService(lambda: 2006.0)
     assert await mgr3.tick_all(t0 + 15.0, market_service=ms3, exit_executor=ex) == []
-    assert await mgr3.tick_all(t0 + 35.0, market_service=ms3, exit_executor=ex) == []
-    acts = await mgr3.tick_all(t0 + 60.0, market_service=ms3, exit_executor=ex)
-    assert len(acts) == 1 and acts[0]["reason"] == "MAX_60S_MANUAL_EXIT"
+    assert await mgr3.tick_all(t0 + 29.0, market_service=ms3, exit_executor=ex) == []
+    acts = await mgr3.tick_all(t0 + 30.0, market_service=ms3, exit_executor=ex)
+    assert len(acts) == 1 and acts[0]["reason"] == "TIME_30S_UNCONDITIONAL_EXIT"
     assert acts[0]["exit_reason"] == "Manual"
     assert s3.status == SessionStatus.CLOSED
-    assert mgr3.engine.symbol_cooldowns.get("ETHUSDT", 0.0) > t0 + 60.0
-    assert mgr3.is_symbol_cooling_down("ETHUSDT", t0 + 65.0) is True
+    assert mgr3.engine.symbol_cooldowns.get("ETHUSDT", 0.0) > t0 + 30.0
+    assert mgr3.is_symbol_cooling_down("ETHUSDT", t0 + 35.0) is True
     assert mgr3.is_symbol_cooling_down("ETHUSDT", t0 + 1200.0) is False
 
     mgr3_reload = StrategyDSessionManager(db_path=tmp_path / "s3.sqlite", config=cfg)
-    assert mgr3_reload.is_symbol_cooling_down("ETHUSDT", t0 + 65.0) is True
+    assert mgr3_reload.is_symbol_cooling_down("ETHUSDT", t0 + 35.0) is True
 
 
 def test_strategy_d_brackets_always_include_native_sl_and_tp():
@@ -439,7 +442,7 @@ async def test_legacy_live_guardian_and_receiver_validation_isolation(monkeypatc
 
     guardian = LivePositionGuardian(gateway=gw, state_path=tmp_path / "guardian.json", clock=lambda: 1200.0)
     res = await guardian.tick()
-    assert gw.actions == [("BNBUSDT", "EXIT_ON_BOUNCE", "MAX_60S_MANUAL_EXIT")]
+    assert gw.actions == [("BNBUSDT", "EXIT_ON_BOUNCE", "TIME_30S_UNCONDITIONAL_EXIT")]
     assert len(res["actions"]) == 1 and guardian._states == {}
 
     monkeypatch.setenv("TRADING_HOURS_GUARD_ENABLED", "false")
@@ -571,7 +574,9 @@ async def test_strategy_d_position_session_node_ticks_only_its_session(monkeypat
 
     monkeypatch.setenv("TINY_PROFIT_JOURNAL_CSV", str(tmp_path / "pos_journal.csv"))
     mgr = StrategyDSessionManager(db_path=tmp_path / "pos_sessions.sqlite")
+    import time as _t
     # Use wall-clock open time: the node ticks with time.time().
+    # Opened 31s ago -> closes only that session via TIME_30S_UNCONDITIONAL_EXIT (Manual).
     s1 = mgr.activate_session(
         broker="binance",
         symbol="UNIUSDT",
@@ -583,6 +588,7 @@ async def test_strategy_d_position_session_node_ticks_only_its_session(monkeypat
         notional_usdt=24.0,
         exchange_backstop_order_id="bs-pos-1",
         lane="grab",
+        now=_t.time() - 31.0,
     )
     s2 = mgr.activate_session(
         broker="bybit",
@@ -624,10 +630,9 @@ async def test_strategy_d_position_session_node_ticks_only_its_session(monkeypat
         gateway=_FakeReceiverGateway(),
         advisor=None,
     )
-    # Net positive within <= 20s closes only that session via FIRST_20S_POSITIVE_MANUAL_EXIT (Manual).
     assert any(
         a.get("session_id") == s1.session_id
-        and a.get("reason") == "FIRST_20S_POSITIVE_MANUAL_EXIT"
+        and a.get("reason") == "TIME_30S_UNCONDITIONAL_EXIT"
         and a.get("exit_reason") == "Manual"
         for a in out["strategy_d_session_actions"]
     )
