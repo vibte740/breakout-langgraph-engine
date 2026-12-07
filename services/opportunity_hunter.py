@@ -1280,6 +1280,11 @@ class OpportunityHunter:
             donchian_low=float(snap15.swing_low),
             confirmed=True,
             setup_type=f"hunter_{regime.lower()}",
+            strategy_id=(
+                "breakout_langgraph_5m"
+                if ("breakout" in str(regime).lower() or "5m" in str(regime).lower())
+                else "mtf_regime_momentum_15m"
+            ),
             bias_5m_trend=snap5.bias,
             bias_15m_trend=snap15.bias,
             bias_1h_trend=snap1h.bias,

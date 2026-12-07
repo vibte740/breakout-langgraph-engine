@@ -827,6 +827,10 @@ def build_parallel_scalp_graph() -> Any:
 # --------------------------------------------------------------------------- #
 def load_active_parallel_strategies(brain: Any) -> list[dict[str, Any]]:
     from services.micro_scalp_strategies import ALL_FIVE_STRATEGY_IDS
+    from services.strategy_d_scalper import is_strict_two_strategy_whitelist_enabled
+
+    if is_strict_two_strategy_whitelist_enabled():
+        return []
 
     snap = brain.get_brain_snapshot() if brain is not None else {}
     out: list[dict[str, Any]] = []
@@ -1135,21 +1139,28 @@ async def run_parallel_scalp_forever(
         except Exception:
             market_service = None
 
-    # Ensure all 5 canonical strategies + built-in parallel scalp nodes are ACTIVE.
+    # Enforce the two-strategy whitelist when active; otherwise register parallel scalp nodes.
     try:
-        if hasattr(brain, "activate_all_five_parallel_strategies"):
-            brain.activate_all_five_parallel_strategies()
-        from services.scalp_strategy_factory import (
-            built_in_strategies,
-            register_parallel_strategies,
-        )
+        from services.strategy_d_scalper import is_strict_two_strategy_whitelist_enabled
 
-        reg = register_parallel_strategies(brain, strategies=built_in_strategies())
-        logger.info(
-            "PARALLEL_SCALP_STRATEGIES_READY | registered=%d | ids=%s",
-            int(reg.get("count") or 0),
-            ",".join(r.get("strategy_id", "") for r in (reg.get("registered") or [])),
-        )
+        if is_strict_two_strategy_whitelist_enabled():
+            if hasattr(brain, "enforce_two_core_strategies"):
+                brain.enforce_two_core_strategies()
+            logger.info("PARALLEL_SCALP_DISABLED | reason=BLOCKED_DISALLOWED_STRATEGY")
+        else:
+            if hasattr(brain, "activate_all_five_parallel_strategies"):
+                brain.activate_all_five_parallel_strategies()
+            from services.scalp_strategy_factory import (
+                built_in_strategies,
+                register_parallel_strategies,
+            )
+
+            reg = register_parallel_strategies(brain, strategies=built_in_strategies())
+            logger.info(
+                "PARALLEL_SCALP_STRATEGIES_READY | registered=%d | ids=%s",
+                int(reg.get("count") or 0),
+                ",".join(r.get("strategy_id", "") for r in (reg.get("registered") or [])),
+            )
     except Exception as exc:
         logger.warning("PARALLEL_SCALP_REGISTER_FAILED | %s", exc)
 

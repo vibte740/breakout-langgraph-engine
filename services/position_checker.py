@@ -953,9 +953,22 @@ class PositionChecker:
         return {k: v for k, v in deficit.items() if v > 0}
 
     async def _dispatch_order(self, order: Mapping[str, Any]) -> dict[str, Any]:
-        from services.strategy_d_scalper import is_strategy_d_allowed, is_strategy_d_exclusive_enabled
+        from services.strategy_d_scalper import (
+            is_core_two_strategy_allowed,
+            is_strict_two_strategy_whitelist_enabled,
+            is_strategy_d_allowed,
+            is_strategy_d_exclusive_enabled,
+        )
 
-        if is_strategy_d_exclusive_enabled(self.settings):
+        if is_strict_two_strategy_whitelist_enabled(self.settings):
+            ok, reason = is_core_two_strategy_allowed(
+                order.get("strategy_id"),
+                strategy=order.get("strategy"),
+                source=order.get("source"),
+            )
+            if not ok:
+                return {"ok": False, "error": reason}
+        elif is_strategy_d_exclusive_enabled(self.settings):
             ok, reason = is_strategy_d_allowed(
                 order.get("strategy_id"),
                 strategy=order.get("strategy"),
@@ -1591,6 +1604,10 @@ class PositionChecker:
         self, now: float, *, open_positions: Sequence[Mapping[str, Any]] = ()
     ) -> list[dict[str, Any]]:
         """Scan the broad liquid universe directly from live 1m candles."""
+        from services.strategy_d_scalper import is_strict_two_strategy_whitelist_enabled
+
+        if is_strict_two_strategy_whitelist_enabled(self.settings):
+            return []
         if is_strategy_d_exclusive_enabled(self.settings) or bool(
             getattr(self.settings, "strategy_d_live_execution_enabled", False)
         ):
@@ -2013,9 +2030,31 @@ class PositionChecker:
         broker = str(setup.get("broker") or "").strip().lower()
         if not symbol or side not in {"LONG", "SHORT"} or broker not in BROKERS:
             return {"ok": False, "error": "invalid_direct_setup"}
-        from services.strategy_d_scalper import is_strategy_d_allowed, is_strategy_d_exclusive_enabled
+        from services.strategy_d_scalper import (
+            is_core_two_strategy_allowed,
+            is_strict_two_strategy_whitelist_enabled,
+            is_strategy_d_allowed,
+            is_strategy_d_exclusive_enabled,
+        )
 
-        if is_strategy_d_exclusive_enabled(self.settings):
+        if is_strict_two_strategy_whitelist_enabled(self.settings):
+            sd_ok, sd_reason = is_core_two_strategy_allowed(
+                setup.get("strategy_id") or "POSITION_CHECKER",
+                strategy=setup.get("strategy") or "POSITION_CHECKER",
+                source=setup.get("source"),
+            )
+            if not sd_ok:
+                logger.warning(
+                    "%s %s | broker=%s symbol=%s strategy_id=%s source=%s",
+                    CHECKER_LOG_TAG,
+                    sd_reason,
+                    broker,
+                    symbol,
+                    setup.get("strategy_id"),
+                    setup.get("source"),
+                )
+                return {"ok": False, "error": sd_reason}
+        elif is_strategy_d_exclusive_enabled(self.settings):
             sd_ok, sd_reason = is_strategy_d_allowed(
                 setup.get("strategy_id"),
                 strategy=setup.get("strategy"),

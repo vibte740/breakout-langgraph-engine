@@ -50,6 +50,7 @@ def test_init_seed_register_and_sub_agent_references(tmp_path: Path):
 
 
 def test_stop_and_switch_isolates_metrics_audits_and_handles_transient_error(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     db_file = tmp_path / "strategy_brain.sqlite"
     brain = StrategyBrainDB(db_path=db_file)
     brain.register_strategy("strategy_a", "Strategy A", {"timeframe": "15m"}, status="ACTIVE")

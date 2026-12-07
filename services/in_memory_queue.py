@@ -136,13 +136,25 @@ class InMemoryExecutionQueue:
     ) -> tuple[bool, str]:
         """Validate, claim ``(broker, symbol)``, and enqueue or instant-dispatch (<200ms)."""
         from services.strategy_d_scalper import (
+            is_core_two_strategy_allowed,
+            is_strict_two_strategy_whitelist_enabled,
             is_strategy_allowed,
             is_strategy_d_allowed,
             is_strategy_d_exclusive_enabled,
         )
 
         payload = dict(item)
-        if is_strategy_d_exclusive_enabled():
+        if is_strict_two_strategy_whitelist_enabled():
+            allowed, err = is_core_two_strategy_allowed(
+                payload.get("strategy_id"),
+                strategy=payload.get("strategy"),
+                source=payload.get("source"),
+            )
+            if not allowed:
+                self.discarded_total += 1
+                self.last_discard_reason = err
+                return False, err
+        elif is_strategy_d_exclusive_enabled():
             allowed, err = is_strategy_d_allowed(
                 payload.get("strategy_id"),
                 strategy=payload.get("strategy"),

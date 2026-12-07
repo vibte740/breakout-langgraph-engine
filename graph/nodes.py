@@ -361,7 +361,13 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             breakout_signals[symbol] = None
             continue
         
-        # --- Step 1: bidirectional 15m regime + 1h alignment momentum ---
+        # --- Step 1: bidirectional 15m regime + 1h alignment momentum + 5m breakout ---
+        from services.strategy_d_scalper import (
+            BREAKOUT_5M_STRATEGY_ID,
+            MTF_15M_STRATEGY_ID,
+            is_strict_two_strategy_whitelist_enabled,
+        )
+
         diagnostics: dict[str, Any] = {}
         signal = strategy_service.detect_mtf_regime_momentum(
             market_data,
@@ -369,12 +375,19 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
             min_adx=float(getattr(settings, "min_adx_15m", 22.0)),
             min_volume_ratio=float(getattr(settings, "min_regime_volume_ratio", 1.0)),
         )
-        # Legacy Donchian/MACD paths are intentionally disabled unless an
-        # operator explicitly rolls back the strategy name in .env.
-        if not signal and str(getattr(settings, "strategy_name", "")).strip() == "breakout_langgraph_5m":
+        if signal:
+            signal.strategy_id = MTF_15M_STRATEGY_ID
+            signal.setup_type = MTF_15M_STRATEGY_ID
+        elif (
+            is_strict_two_strategy_whitelist_enabled(settings)
+            or str(getattr(settings, "strategy_name", "")).strip() == BREAKOUT_5M_STRATEGY_ID
+        ):
             signal = strategy_service.detect_breakout(market_data, diagnostics=diagnostics)
             if not signal and getattr(settings, "enable_short_continuation", False):
                 signal = strategy_service.detect_short_continuation(market_data, diagnostics=diagnostics)
+            if signal:
+                signal.strategy_id = BREAKOUT_5M_STRATEGY_ID
+                signal.setup_type = BREAKOUT_5M_STRATEGY_ID
 
         if not signal:
             # Combine reasons for transparent logging
@@ -2002,6 +2015,28 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Immediately dispatch PERPETUAL signal to WEBHOOK_URL (the receiver
         # enforces the cross-broker single-symbol lock before fan-out).
         payload = trade_decision.to_webhook_payload()
+        from services.strategy_d_scalper import (
+            is_core_two_strategy_allowed,
+            is_strict_two_strategy_whitelist_enabled,
+        )
+
+        if is_strict_two_strategy_whitelist_enabled(settings):
+            core_ok, core_reason = is_core_two_strategy_allowed(
+                payload.get("strategy_id"),
+                strategy=payload.get("strategy"),
+                source=payload.get("source"),
+            )
+            if not core_ok:
+                gate_logger.bind(symbol=symbol, reason=core_reason).info(
+                    "execution skip | {sym} reason={reason} strategy={strat}",
+                    sym=symbol,
+                    reason=core_reason,
+                    strat=payload.get("strategy_id") or payload.get("strategy"),
+                )
+                trade_decision.status = "rejected"
+                trade_decision.error = core_reason
+                trade_decisions[symbol] = trade_decision
+                continue
         if brain_decision is not None:
             payload["brain_mode"] = brain_decision.mode
             payload["brain_size_multiplier"] = brain_decision.size_multiplier

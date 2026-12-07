@@ -250,7 +250,8 @@ async def test_queue_replaces_duplicate_and_expires_stale(tmp_path):
     assert (await queue.pop_top(now_ts=1046.0)) is None, "stale entries must expire"
 
 
-async def test_checker_pops_reprices_and_opens(tmp_path):
+async def test_checker_pops_reprices_and_opens(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     settings = _settings(tmp_path)
     hunter = _FakeHunter()
     queue = OrderListQueue(settings=settings, use_memory=True)
@@ -404,7 +405,8 @@ class _FakeWebhook:
         }
 
 
-async def test_zero_idle_direct_live_scan_fills_target(tmp_path):
+async def test_zero_idle_direct_live_scan_fills_target(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     settings = _settings(tmp_path)
     settings.position_checker_target_positions = 3
     settings.position_checker_live_universe = "SOLUSDT,ETHUSDT,XRPUSDT"
@@ -457,7 +459,8 @@ async def test_zero_idle_direct_live_scan_fills_target(tmp_path):
     assert top["breakout_candle_close_ts"] > 0
 
 
-async def test_llm_direct_selection_used_when_available(tmp_path):
+async def test_llm_direct_selection_used_when_available(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     settings = _settings(tmp_path)
     settings.position_checker_target_positions = 2
     settings.position_checker_live_universe = "SOLUSDT,ETHUSDT"

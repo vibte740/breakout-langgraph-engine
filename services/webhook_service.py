@@ -337,12 +337,30 @@ class WebhookService:
                 logger.warning("MICRO_SCALP_HTF_ENTRY_BLOCKED | symbol={}", payload.get("symbol"))
                 return {"success": False, "error": "htf_entries_blocked_by_micro_scalp"}
 
-            # Hard whitelist: when Strategy D exclusive mode is active, ONLY
-            # strategy_d automated entries may be dispatched (reduce_only closes bypass above).
-            from services.strategy_d_scalper import is_strategy_d_allowed, is_strategy_d_exclusive_enabled
+            # Hard whitelist: enforce strict 2-strategy whitelist or Strategy D exclusive mode
+            # on NEW automated entries (reduce_only closes bypass above).
+            from services.strategy_d_scalper import (
+                is_core_two_strategy_allowed,
+                is_strict_two_strategy_whitelist_enabled,
+                is_strategy_d_allowed,
+                is_strategy_d_exclusive_enabled,
+            )
 
             _exclusive_d = is_strategy_d_exclusive_enabled(self.settings)
-            if _exclusive_d:
+            _strict_two = is_strict_two_strategy_whitelist_enabled(self.settings)
+            if _strict_two:
+                _core_ok, _core_err = is_core_two_strategy_allowed(
+                    payload.get("strategy_id"),
+                    strategy=payload.get("strategy"),
+                    source=payload.get("source"),
+                )
+                if not _core_ok:
+                    logger.warning(
+                        f"WEBHOOK_STRATEGY_BLOCKED | reason={_core_err} | strategy_id={payload.get('strategy_id')} | "
+                        f"strategy={payload.get('strategy')} | source={payload.get('source')}"
+                    )
+                    return {"success": False, "error": _core_err}
+            elif _exclusive_d:
                 _sd_ok, _sd_err = is_strategy_d_allowed(
                     payload.get("strategy_id"),
                     strategy=payload.get("strategy"),
@@ -365,9 +383,9 @@ class WebhookService:
                 req_sid = str(payload.get("strategy_id") or "").strip()
                 req_sid_l = req_sid.lower()
                 allowed, reason = brain.is_strategy_allowed_for_entry(req_sid or None, side=side_req or None)
-                # In parallel mode (not exclusive Strategy D), allow POSITION_CHECKER and
-                # canonical strategy aliases (strategy_baseline, pulse15_scalp_guard, strategy_a..e).
-                if not allowed and not _exclusive_d and req_sid_l in {
+                # In legacy parallel mode (when strict 2-strategy whitelist and Strategy D
+                # exclusive mode are BOTH disabled), allow POSITION_CHECKER and A-E aliases.
+                if not allowed and not _exclusive_d and not _strict_two and req_sid_l in {
                     "position_checker",
                     "strategy_baseline",
                     "pulse15_scalp_guard",

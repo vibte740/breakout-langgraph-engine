@@ -1086,8 +1086,168 @@ class StrategyBrainDB:
             "stopped_count": stopped_count,
         }
 
+    def enforce_two_core_strategies(self) -> dict[str, Any]:
+        """Atomically lock SQLite so ONLY ``breakout_langgraph_5m`` and ``mtf_regime_momentum_15m`` are ACTIVE."""
+        from services.strategy_d_scalper import (
+            ALLOWED_CORE_STRATEGY_IDS,
+            BLOCKED_DISALLOWED_STRATEGY,
+            BREAKOUT_5M_STRATEGY_ID,
+            MTF_15M_STRATEGY_ID,
+        )
+
+        ts = now_utc3_iso()
+        core_rows = [
+            (
+                BREAKOUT_5M_STRATEGY_ID,
+                "Breakout LangGraph 5m",
+                {
+                    "strategy_id": BREAKOUT_5M_STRATEGY_ID,
+                    "timeframe": "5m",
+                    "regime_timeframe": "15m",
+                    "execution_mode": "PARALLEL_ISOLATED",
+                    "isolated": True,
+                },
+            ),
+            (
+                MTF_15M_STRATEGY_ID,
+                "MTF Regime Momentum 15m",
+                {
+                    "strategy_id": MTF_15M_STRATEGY_ID,
+                    "timeframe": "15m",
+                    "regime_timeframe": "1h",
+                    "execution_mode": "PARALLEL_ISOLATED",
+                    "isolated": True,
+                },
+            ),
+        ]
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                for sid, display_name, cfg in core_rows:
+                    cfg_json = json.dumps(cfg, sort_keys=True)
+                    exists = conn.execute(
+                        "SELECT 1 FROM strategies WHERE strategy_id = ?",
+                        (sid,),
+                    ).fetchone()
+                    if exists is None:
+                        conn.execute(
+                            """
+                            INSERT INTO strategies (
+                                strategy_id, display_name, status, config_json,
+                                is_ab_candidate, started_at_utc3, stopped_at_utc3,
+                                stop_reason, updated_at_utc3
+                            ) VALUES (?, ?, 'ACTIVE', ?, 1, ?, NULL, NULL, ?)
+                            """,
+                            (sid, display_name, cfg_json, ts, ts),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE strategies
+                            SET display_name = ?,
+                                status = 'ACTIVE',
+                                config_json = ?,
+                                is_ab_candidate = 1,
+                                started_at_utc3 = COALESCE(started_at_utc3, ?),
+                                stopped_at_utc3 = NULL,
+                                stop_reason = NULL,
+                                updated_at_utc3 = ?
+                            WHERE strategy_id = ?
+                            """,
+                            (display_name, cfg_json, ts, ts, sid),
+                        )
+
+                placeholders = ",".join("?" for _ in ALLOWED_CORE_STRATEGY_IDS)
+                stop_cur = conn.execute(
+                    f"""
+                    UPDATE strategies
+                    SET status = 'STOPPED',
+                        stop_reason = ?,
+                        stopped_at_utc3 = COALESCE(stopped_at_utc3, ?),
+                        updated_at_utc3 = ?
+                    WHERE LOWER(strategy_id) NOT IN ({placeholders})
+                    """,
+                    (
+                        BLOCKED_DISALLOWED_STRATEGY,
+                        ts,
+                        ts,
+                        *sorted(ALLOWED_CORE_STRATEGY_IDS),
+                    ),
+                )
+                stopped_count = int(stop_cur.rowcount or 0)
+                ctrl = conn.execute(
+                    "SELECT execution_mode, active_strategy_id FROM strategy_brain_control WHERE id = 1"
+                ).fetchone()
+                prev_mode = str(ctrl["execution_mode"]) if ctrl is not None else ""
+                prev_active = str(ctrl["active_strategy_id"] or "") if ctrl is not None else ""
+                if ctrl is None:
+                    conn.execute(
+                        """
+                        INSERT INTO strategy_brain_control (
+                            id, execution_mode, active_strategy_id, ab_window_hours,
+                            ab_started_at_utc3, ab_ends_at_utc3, updated_at_utc3
+                        ) VALUES (1, 'PARALLEL_ISOLATED', ?, NULL, NULL, NULL, ?)
+                        """,
+                        (MTF_15M_STRATEGY_ID, ts),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE strategy_brain_control
+                        SET execution_mode = 'PARALLEL_ISOLATED',
+                            active_strategy_id = ?,
+                            ab_window_hours = NULL,
+                            ab_started_at_utc3 = NULL,
+                            ab_ends_at_utc3 = NULL,
+                            updated_at_utc3 = ?
+                        WHERE id = 1
+                        """,
+                        (MTF_15M_STRATEGY_ID, ts),
+                    )
+                if prev_mode != "PARALLEL_ISOLATED" or prev_active not in ALLOWED_CORE_STRATEGY_IDS:
+                    conn.execute(
+                        """
+                        INSERT INTO strategy_switch_audit (
+                            switched_at_utc3, from_strategy_id, to_strategy_id,
+                            execution_mode, reason, snapshot_json
+                        ) VALUES (?, ?, ?, 'PARALLEL_ISOLATED', ?, '{}')
+                        """,
+                        (
+                            ts,
+                            prev_active or None,
+                            ",".join(sorted(ALLOWED_CORE_STRATEGY_IDS)),
+                            BLOCKED_DISALLOWED_STRATEGY,
+                        ),
+                    )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        self.get_brain_snapshot()
+        activated = sorted(ALLOWED_CORE_STRATEGY_IDS)
+        logger.info(
+            "TWO_CORE_STRATEGIES_LOCKED | mode=PARALLEL_ISOLATED | active={} | stopped={}",
+            ",".join(activated),
+            stopped_count,
+        )
+        return {
+            "execution_mode": "PARALLEL_ISOLATED",
+            "activated": activated,
+            "stopped_count": stopped_count,
+        }
+
     def activate_all_five_parallel_strategies(self) -> dict[str, Any]:
         """Register/activate all 5 strategies (A/B/C/D/E) in ``PARALLEL_ISOLATED`` mode."""
+        from services.strategy_d_scalper import is_strict_two_strategy_whitelist_enabled
+
+        if is_strict_two_strategy_whitelist_enabled():
+            return self.enforce_two_core_strategies()
         from services.micro_scalp_strategies import (
             ALL_FIVE_STRATEGY_IDS,
             default_strategy_a_config,
@@ -1358,8 +1518,11 @@ class StrategyBrainDB:
     ) -> tuple[bool, str]:
         """Return ``(allowed, reason)`` for opening a NEW entry under ``strategy_id`` and ``side``."""
         from services.strategy_d_scalper import (
+            ALLOWED_CORE_STRATEGY_IDS,
             ALLOWED_PARALLEL_STRATEGY_IDS,
+            BLOCKED_DISALLOWED_STRATEGY,
             BLOCKED_NON_STRATEGY_D,
+            is_strict_two_strategy_whitelist_enabled,
             is_strategy_d_exclusive_enabled,
         )
 
@@ -1371,6 +1534,9 @@ class StrategyBrainDB:
         strategies = snap.get("strategies") or {}
         req_id = str(strategy_id or "").strip() or active_id
         req_l = req_id.lower()
+        if is_strict_two_strategy_whitelist_enabled():
+            if req_l not in ALLOWED_CORE_STRATEGY_IDS:
+                return False, BLOCKED_DISALLOWED_STRATEGY
         if is_strategy_d_exclusive_enabled() and req_id != STRATEGY_D_ID:
             return False, BLOCKED_NON_STRATEGY_D
         if req_id:

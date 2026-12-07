@@ -26,6 +26,15 @@ STRATEGY_D_ID = "strategy_d"
 STRATEGY_D_DISPLAY_NAME = "Strategy D — 1m Pure Momentum Scalper"
 STRATEGY_D_TIMEFRAME = "1m"
 BLOCKED_NON_STRATEGY_D = "BLOCKED_NON_STRATEGY_D"
+BLOCKED_DISALLOWED_STRATEGY = "BLOCKED_DISALLOWED_STRATEGY"
+BREAKOUT_5M_STRATEGY_ID = "breakout_langgraph_5m"
+MTF_15M_STRATEGY_ID = "mtf_regime_momentum_15m"
+ALLOWED_CORE_STRATEGY_IDS = frozenset(
+    {
+        BREAKOUT_5M_STRATEGY_ID,
+        MTF_15M_STRATEGY_ID,
+    }
+)
 
 ALLOWED_PARALLEL_STRATEGY_IDS = frozenset(
     {
@@ -71,6 +80,40 @@ def is_strategy_d_exclusive_enabled(settings: Any | None = None) -> bool:
     return False
 
 
+def is_strict_two_strategy_whitelist_enabled(settings: Any | None = None) -> bool:
+    """Return True when only ``breakout_langgraph_5m`` and ``mtf_regime_momentum_15m`` may trade."""
+    if is_strategy_d_exclusive_enabled(settings):
+        return False
+    raw = os.getenv("STRICT_TWO_STRATEGY_WHITELIST")
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in {"1", "true", "yes", "on", "enabled"}
+    if settings is not None:
+        val = getattr(settings, "strict_two_strategy_whitelist", None)
+        if val is not None:
+            return bool(val)
+    return True
+
+
+def is_core_two_strategy_allowed(
+    strategy_id: Any = None,
+    *,
+    strategy: Any = None,
+    source: Any = None,
+    allow_manual: bool = True,
+) -> tuple[bool, str]:
+    """Return ``(True, 'OK')`` strictly for the two whitelisted core strategies (or manual panel)."""
+    sid = str(strategy_id or "").strip().lower()
+    strat = str(strategy or "").strip().lower()
+    src = str(source or "").strip().upper()
+    if allow_manual and src == "MANUAL" and strat in {"manual-panel", ""}:
+        return True, "OK"
+    if sid in ALLOWED_CORE_STRATEGY_IDS:
+        return True, "OK"
+    if not sid and strat in ALLOWED_CORE_STRATEGY_IDS:
+        return True, "OK"
+    return False, BLOCKED_DISALLOWED_STRATEGY
+
+
 def is_strategy_allowed(
     strategy_id: Any = None,
     *,
@@ -78,7 +121,14 @@ def is_strategy_allowed(
     source: Any = None,
     allow_manual: bool = True,
 ) -> tuple[bool, str]:
-    """Allow all 5 parallel strategies plus baseline/pulse/checker aliases."""
+    """Check entry strategy eligibility (enforcing strict 2-strategy whitelist when enabled)."""
+    if is_strict_two_strategy_whitelist_enabled():
+        return is_core_two_strategy_allowed(
+            strategy_id,
+            strategy=strategy,
+            source=source,
+            allow_manual=allow_manual,
+        )
     sid = str(strategy_id or "").strip().lower()
     strat = str(strategy or "").strip().lower()
     src = str(source or "").strip().upper()
@@ -105,7 +155,14 @@ def is_strategy_d_allowed(
     source: Any = None,
     allow_manual: bool = False,
 ) -> tuple[bool, str]:
-    """Check entry whitelist; when exclusive mode is off all 5 strategies are allowed."""
+    """Check entry whitelist; enforces strict 2-strategy whitelist or Strategy D exclusive when enabled."""
+    if is_strict_two_strategy_whitelist_enabled():
+        return is_core_two_strategy_allowed(
+            strategy_id,
+            strategy=strategy,
+            source=source,
+            allow_manual=True,
+        )
     if not is_strategy_d_exclusive_enabled():
         return is_strategy_allowed(
             strategy_id,

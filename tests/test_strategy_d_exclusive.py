@@ -120,6 +120,7 @@ async def test_legacy_scanners_and_switchers_disabled(tmp_path: Path, monkeypatc
 
 def test_strategy_d_whitelist_helper(monkeypatch):
     monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     for sid in (
         "strategy_a",
         "strategy_b",

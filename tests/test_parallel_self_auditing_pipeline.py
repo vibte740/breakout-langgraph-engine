@@ -331,6 +331,7 @@ async def test_halted_node_blocks_redis_enqueue_but_healthy_node_proceeds(
 # --------------------------------------------------------------------------- #
 @pytest.mark.asyncio
 async def test_producer_dedupes_same_broker_symbol_across_nodes(monkeypatch):
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     from services.in_memory_queue import reset_in_memory_execution_queue
 
     reset_in_memory_execution_queue()
@@ -402,7 +403,8 @@ def test_market_slice_dedupes_and_rotates_across_full_universe(tmp_path, monkeyp
 # --------------------------------------------------------------------------- #
 # 7. Legacy single-active slots are retired when parallel mode is enabled
 # --------------------------------------------------------------------------- #
-def test_parallel_registration_keeps_five_strategies_active(brain):
+def test_parallel_registration_keeps_five_strategies_active(brain, monkeypatch):
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     brain.activate_all_five_parallel_strategies()
     register_parallel_strategies(brain, strategies=built_in_strategies())
     snap = brain.get_brain_snapshot()

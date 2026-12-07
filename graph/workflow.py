@@ -748,10 +748,14 @@ class BreakoutEngine:
                 guardian = None
                 logger.warning(f"LIVE_GUARDIAN_START_FAILED: {guardian_err}")
 
-        from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
+        from services.strategy_d_scalper import (
+            is_strict_two_strategy_whitelist_enabled,
+            is_strategy_d_exclusive_enabled,
+        )
         from services.strategy_brain_db import get_strategy_brain_db
 
         exclusive_d = is_strategy_d_exclusive_enabled(settings)
+        strict_two = is_strict_two_strategy_whitelist_enabled(settings)
         if exclusive_d:
             try:
                 lock_summary = get_strategy_brain_db().enforce_strategy_d_exclusive()
@@ -761,6 +765,16 @@ class BreakoutEngine:
                 )
             except Exception as lock_err:
                 logger.warning(f"STRATEGY_D_EXCLUSIVE_LOCK_FAILED: {lock_err}")
+        elif strict_two:
+            try:
+                two_summary = get_strategy_brain_db().enforce_two_core_strategies()
+                logger.info(
+                    f"TWO_CORE_STRATEGIES_BOOT | mode={two_summary.get('execution_mode')} | "
+                    f"active={','.join(two_summary.get('activated') or [])} | "
+                    f"stopped={two_summary.get('stopped_count')}"
+                )
+            except Exception as two_err:
+                logger.warning(f"TWO_CORE_STRATEGIES_BOOT_FAILED: {two_err}")
         else:
             try:
                 five_summary = get_strategy_brain_db().activate_all_five_parallel_strategies()

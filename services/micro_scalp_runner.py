@@ -154,10 +154,17 @@ class MicroScalpRunner:
 
     # ------------------------------- tick -------------------------------- #
     async def tick(self) -> dict[str, Any]:
-        from services.strategy_d_scalper import BLOCKED_NON_STRATEGY_D, is_strategy_d_exclusive_enabled
+        from services.strategy_d_scalper import (
+            BLOCKED_DISALLOWED_STRATEGY,
+            BLOCKED_NON_STRATEGY_D,
+            is_strict_two_strategy_whitelist_enabled,
+            is_strategy_d_exclusive_enabled,
+        )
 
         if is_strategy_d_exclusive_enabled(self.settings):
             return {"active": "strategy_d", "skipped": True, "reason": BLOCKED_NON_STRATEGY_D, "entries": [], "exits": []}
+        if is_strict_two_strategy_whitelist_enabled(self.settings) and not self.positions and not self.pending:
+            return {"active": None, "skipped": True, "reason": BLOCKED_DISALLOWED_STRATEGY, "entries": [], "exits": []}
         now = self.clock()
         now_ms = int(now * 1000)
         self.tick_count += 1
@@ -248,6 +255,15 @@ class MicroScalpRunner:
 
     # ------------------------------ entries ------------------------------ #
     async def _maybe_enter(self, symbol: str, snap: dict[str, Any], sid: str, cfg: dict[str, Any], now: float) -> dict | None:
+        from services.strategy_d_scalper import (
+            is_core_two_strategy_allowed,
+            is_strict_two_strategy_whitelist_enabled,
+        )
+
+        if is_strict_two_strategy_whitelist_enabled(self.settings):
+            core_ok, _ = is_core_two_strategy_allowed(sid, strategy=sid)
+            if not core_ok:
+                return None
         if self.parallel_mode:
             # Parallel-isolated architecture: entries are produced exclusively
             # by the isolated parallel scalp nodes into the Redis queue.

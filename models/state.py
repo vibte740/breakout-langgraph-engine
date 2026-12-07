@@ -101,6 +101,7 @@ class BreakoutSignal(BaseModel):
     confirmed: bool = False
     confirmation_candle_close: bool = False
     setup_type: str = "breakout"  # breakout | short_continuation | macd_fallback
+    strategy_id: str | None = None
     # Fresh-pulse gate: epoch seconds when the breakout was detected and the
     # 1m candle bucket (ms) that was open at that moment. A signal is stale once
     # a newer 1m candle has opened (or age > STALE_PULSE_MAX_AGE_SECONDS).
@@ -209,6 +210,37 @@ class TradeDecision(BaseModel):
         tp2_price = float(tp_levels[1]["price"] or 0.0)
         tp1_roi_pct = (abs(tp1_price - entry) / entry) * lev * 100.0 if entry > 0 and tp1_price > 0 else 0.0
         tp2_roi_pct = (abs(tp2_price - entry) / entry) * lev * 100.0 if entry > 0 and tp2_price > 0 else 0.0
+        strat_hint = str(
+            getattr(self.signal, "strategy_id", None)
+            or getattr(self.signal, "setup_type", None)
+            or ""
+        ).strip()
+        strat_hint_l = strat_hint.lower()
+        if strat_hint_l in {"breakout_langgraph_5m", "mtf_regime_momentum_15m"}:
+            resolved_strategy = strat_hint_l
+        elif (
+            "15m" in strat_hint_l
+            or "mtf_regime" in strat_hint_l
+            or "pullback" in strat_hint_l
+            or "range" in strat_hint_l
+        ):
+            resolved_strategy = "mtf_regime_momentum_15m"
+        elif (
+            "breakout" in strat_hint_l
+            or "short_continuation" in strat_hint_l
+            or "_5m" in strat_hint_l
+            or "5m" == strat_hint_l
+        ):
+            resolved_strategy = "breakout_langgraph_5m"
+        else:
+            resolved_strategy = "mtf_regime_momentum_15m"
+        if resolved_strategy == "breakout_langgraph_5m":
+            signal_tf = "5m"
+            regime_tf = "15m"
+        else:
+            signal_tf = "15m"
+            regime_tf = "1h"
+
         return {
             "session_id": self.thread_id,
             "thread_id": self.thread_id,
@@ -238,15 +270,16 @@ class TradeDecision(BaseModel):
             "leverage": self.leverage,
             "margin_mode": self.margin_mode,
             "risk_reward": self.risk_reward,
-            "strategy": "mtf_regime_momentum_15m",
+            "strategy_id": resolved_strategy,
+            "strategy": resolved_strategy,
             "setup_type": getattr(self.signal, "setup_type", "breakout"),
             "origin": "lg",
             "mode": "LIVE",
             "size_mode": "balance_pct",
             "balance_pct": 0.25,
-            "timeframe": "15m",
-            "trigger_timeframe": "15m",
-            "regime_timeframe": "1h",
+            "timeframe": signal_tf,
+            "trigger_timeframe": signal_tf,
+            "regime_timeframe": regime_tf,
             "bias_5m": self.signal.bias_5m_trend,
             "bias_15m": self.signal.bias_15m_trend,
             "bias_1h": self.signal.bias_1h_trend,
@@ -297,6 +330,37 @@ class TradeDecision(BaseModel):
         )
         notional_val = round(float(self.entry_price) * float(self.quantity), 4)
 
+        strat_hint = str(
+            getattr(self.signal, "strategy_id", None)
+            or getattr(self.signal, "setup_type", None)
+            or ""
+        ).strip()
+        strat_hint_l = strat_hint.lower()
+        if strat_hint_l in {"breakout_langgraph_5m", "mtf_regime_momentum_15m"}:
+            resolved_strategy = strat_hint_l
+        elif (
+            "15m" in strat_hint_l
+            or "mtf_regime" in strat_hint_l
+            or "pullback" in strat_hint_l
+            or "range" in strat_hint_l
+        ):
+            resolved_strategy = "mtf_regime_momentum_15m"
+        elif (
+            "breakout" in strat_hint_l
+            or "short_continuation" in strat_hint_l
+            or "_5m" in strat_hint_l
+            or "5m" == strat_hint_l
+        ):
+            resolved_strategy = "breakout_langgraph_5m"
+        else:
+            resolved_strategy = "mtf_regime_momentum_15m"
+        if resolved_strategy == "breakout_langgraph_5m":
+            signal_tf = "5m"
+            regime_tf = "15m"
+        else:
+            signal_tf = "15m"
+            regime_tf = "1h"
+
         return {
             "event": "POSITION_OPENED",
             "timestamp_utc": ts_utc,
@@ -309,9 +373,10 @@ class TradeDecision(BaseModel):
             "ccxt_symbol": self.symbol,
             "thread_id": self.thread_id,
             "session_id": self.thread_id,
-            "strategy": "mtf_regime_momentum_15m",
-            "timeframe": "15m",
-            "regime_timeframe": "1h",
+            "strategy_id": resolved_strategy,
+            "strategy": resolved_strategy,
+            "timeframe": signal_tf,
+            "regime_timeframe": regime_tf,
             "origin": "lg",
             "side": "LONG" if self.direction == "long" else "SHORT",
             "leverage": self.leverage,

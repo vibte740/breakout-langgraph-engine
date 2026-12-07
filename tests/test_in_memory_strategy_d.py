@@ -73,6 +73,7 @@ def test_zero_redis_imports_or_compose_deps_across_both_repos():
 @pytest.mark.asyncio
 async def test_engine_in_memory_execution_queue_fifo_dedup_and_strategy_d_gate(monkeypatch):
     monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     from services.in_memory_queue import (
         InMemoryExecutionQueue,
         reset_in_memory_execution_queue,
@@ -298,6 +299,7 @@ async def test_relaxed_strategy_d_depth_none_approves_and_executes_in_memory(mon
 @pytest.mark.asyncio
 async def test_parallel_five_strategies_enqueue_and_drain_fifo(monkeypatch):
     monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     import graph.parallel_scalp_graph as psg
     from services.in_memory_queue import get_in_memory_execution_queue, reset_in_memory_execution_queue
     from services.redis_queue_producer import get_queue_producer
@@ -397,6 +399,7 @@ async def test_in_memory_queue_instant_dispatch_under_200ms(monkeypatch):
     from services.in_memory_queue import get_in_memory_execution_queue, reset_in_memory_execution_queue
 
     monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    monkeypatch.setenv("STRICT_TWO_STRATEGY_WHITELIST", "false")
     reset_in_memory_execution_queue()
     q = get_in_memory_execution_queue()
     seen: list[tuple[str, str, float]] = []
