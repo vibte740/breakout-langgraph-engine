@@ -5,6 +5,37 @@ Human- and AI-readable. Update this file in the same change as the code.
 
 ---
 
+## 2026-12-07 — v1.6.3 — Zero naked positions + stricter Strategy D entry quality
+
+### Why
+
+Live Strategy D shorts entered exhausted 1m extremes with dead volume and wide
+spreads, then sat naked without exchange-side TP legs. That produced immediate
+adverse moves and liquidation exposure.
+
+### Changed
+
+- **Mandatory native bracket**: every Strategy D entry now sends an explicit
+  reduce-only catastrophe SL (`protective_stop_price`, `~0.51%`) **and** a
+  native TP (`take_profit_price`, `+0.50%` price = `+2.5% ROI` at 5x).
+  `backstop_only` no longer means "no TP".
+- **Self-heal on every checker tick** (`3s` throttle): any Strategy D position
+  missing SL or TP is repaired through the receiver
+  `ATTACH_STRATEGY_D_PROTECTION` action; the receiver retries 3x and
+  emergency-closes with `EMERGENCY_NO_SL_ROLLBACK` if SL cannot be verified.
+- **5m + 1m trend alignment**: `5m close > EMA20` for LONG and `< EMA20` for
+  SHORT; a true 5m feed is fetched by `position_checker`, with a complete-5m
+  resample fallback for backtests.
+- **Sweet-spot gates**: LONG RSI 46-64, SHORT 36-54, RVOL >= 1.15, body >= 0.45,
+  spread <= 0.05%, 3-bar 1m breakout/breakdown.
+- **Risk caps**: `max_per_side = 1` (max 2 concurrent), global
+  `1 symbol = 1 position` queue claim, and a SQLite-backed `900s` post-SL
+  symbol cooldown that survives restarts.
+- Tests cover bracket pricing, naked-position healing, rollback, cooldown
+  persistence, 5m counter-trend rejection, and the in-memory global dedupe.
+
+---
+
 ## 2026-12-06 — v1.6.2 — 5-position floor routing, $0.50 lifetime profit exit, 12s loop
 
 ### Why
