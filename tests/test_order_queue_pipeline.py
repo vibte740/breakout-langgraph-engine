@@ -319,8 +319,6 @@ async def test_checker_closes_position_at_60s(tmp_path):
 
 async def test_checker_holds_unprofitable_until_safety_max(tmp_path):
     settings = _settings(tmp_path)
-    settings.position_checker_profit_lock_seconds = 60.0
-    settings.position_checker_safety_max_seconds = 300.0
     now = time.time()
     gateway = _FakeGateway()
     gateway.positions = [
@@ -333,7 +331,7 @@ async def test_checker_holds_unprofitable_until_safety_max(tmp_path):
             "entry_price": 3000.0,
             "mark_price": 2970.0,
             "leverage": 5,
-            "opened_at": now - 61.0,
+            "opened_at": now - 25.0,
         }
     ]
     checker = PositionChecker(
@@ -347,12 +345,12 @@ async def test_checker_holds_unprofitable_until_safety_max(tmp_path):
     )
     payload = await checker.check(trigger="test")
     assert payload["closed_60s"] == 0
-    assert not gateway.closes, "losing position must be held beyond 60s"
+    assert not gateway.closes, "negative position past 10s must be held until 60s"
 
-    gateway.positions[0]["opened_at"] = now - 301.0
+    gateway.positions[0]["opened_at"] = now - 61.0
     payload = await checker.check(trigger="test")
     assert payload["closed_60s"] == 1
-    assert payload["closed"][0]["reason"] == "LIFETIME_180S_TIME_STOP"
+    assert payload["closed"][0]["reason"] == "POST_1M_UNCONDITIONAL_EXIT"
 
 
 class _FakeLiveMarketService:
@@ -433,13 +431,12 @@ async def test_zero_idle_direct_live_scan_fills_target(tmp_path):
     )
     payload = await checker.check(trigger="test", force_llm=True)
     assert payload["llm_selection"] == "deterministic"
-    # Global per-direction cap: at most 1 LONG + 1 SHORT (2 concurrent).
-    assert len(webhook.sent) == 2
-    assert len(payload["opened"]) == 2
+    # Parallel mode fills up to target_positions across funded brokers.
+    assert len(webhook.sent) == 3
+    assert len(payload["opened"]) == 3
     assert {row["side"] for row in payload["opened"]} == {"LONG", "SHORT"}
     assert payload["opened"][0]["trigger"] == "direct_live_scan"
     assert len({row["broker"] for row in payload["opened"]}) >= 2
-    assert any("max_per_side_reached" in r for r in payload["rejections"])
     top = webhook.sent[0]
     assert top["strategy"] == "POSITION_CHECKER"
     assert top["strategy_id"] == "POSITION_CHECKER"

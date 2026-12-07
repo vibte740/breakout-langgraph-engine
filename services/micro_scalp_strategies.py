@@ -20,8 +20,16 @@ from services.strategy_d_scalper import (
 STRATEGY_A_ID = "strategy_a"
 STRATEGY_B_ID = "strategy_b"
 STRATEGY_C_ID = "strategy_c"
+STRATEGY_E_ID = "strategy_e"
 MICRO_STRATEGY_IDS = (STRATEGY_A_ID, STRATEGY_B_ID, STRATEGY_C_ID)
-ALL_STRATEGY_SLOT_IDS = (STRATEGY_A_ID, STRATEGY_B_ID, STRATEGY_C_ID, STRATEGY_D_ID)
+ALL_FIVE_STRATEGY_IDS = (
+    STRATEGY_A_ID,
+    STRATEGY_B_ID,
+    STRATEGY_C_ID,
+    STRATEGY_D_ID,
+    STRATEGY_E_ID,
+)
+ALL_STRATEGY_SLOT_IDS = ALL_FIVE_STRATEGY_IDS
 
 TIMED_POSITIVE_PNL_EXIT = "TIMED_POSITIVE_PNL_EXIT"
 MAX_HOLD_TIMEOUT_EXIT = "MAX_HOLD_TIMEOUT_EXIT"
@@ -137,10 +145,36 @@ def default_strategy_c_config() -> dict[str, Any]:
     )
 
 
+def default_strategy_e_config() -> dict[str, Any]:
+    return _common(
+        STRATEGY_E_ID,
+        "Strategy E — 1m EMA Ribbon Pullback & Volume Reclaim",
+        "Enter 1m EMA9/EMA21 trend pullbacks with volume reclaim, 5x isolated and reduce-only brackets.",
+        timeframe="1m",
+        structure_timeframe="5m",
+        max_spread_pct=0.0010,
+        margin_usdt=2.5,
+        margin_usdt_min=2.5,
+        margin_usdt_max=6.0,
+        sl_roi=0.045,
+        tp1_roi=0.055,
+        tp1_close_pct=1.0,
+        tp2_roi=0.0,
+        tp2_close_pct=0.0,
+        timed_positive_seconds=10,
+        timed_positive_min_pnl_usdt=0.0,
+        max_hold_seconds=60,
+        ema_fast=9,
+        ema_slow=21,
+        confirm_volume_ratio=1.05,
+    )
+
+
 DEFAULT_CONFIGS = {
     STRATEGY_A_ID: default_strategy_a_config,
     STRATEGY_B_ID: default_strategy_b_micro_config,
     STRATEGY_C_ID: default_strategy_c_config,
+    STRATEGY_E_ID: default_strategy_e_config,
 }
 
 

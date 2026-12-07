@@ -2495,6 +2495,13 @@ async def strategy_d_session_monitor_node(
     from services.strategy_d_session_manager import get_strategy_d_session_manager
 
     settings = get_settings()
+    if gateway is None and not bool(
+        getattr(settings, "adaptive_position_checker_enabled", False)
+    ):
+        new_state = state.copy()
+        new_state["strategy_d_active_sessions"] = []
+        new_state["strategy_d_session_actions"] = []
+        return new_state
     mgr = get_strategy_d_session_manager()
     owns_gateway = gateway is None
     gw = gateway if gateway is not None else ReceiverGateway(settings=settings)
@@ -2549,6 +2556,13 @@ async def strategy_d_position_session_node(
     from services.strategy_d_session_manager import get_strategy_d_session_manager
 
     settings = get_settings()
+    if gateway is None and not bool(
+        getattr(settings, "adaptive_position_checker_enabled", False)
+    ):
+        new_state = state.copy()
+        new_state["strategy_d_active_sessions"] = []
+        new_state["strategy_d_session_actions"] = []
+        return new_state
     mgr = get_strategy_d_session_manager()
     owns_gateway = gateway is None
     gw = gateway if gateway is not None else ReceiverGateway(settings=settings)

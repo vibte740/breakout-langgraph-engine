@@ -505,9 +505,15 @@ async def test_legacy_live_guardian_and_receiver_validation_isolation(monkeypatc
             return {"ok": True}
 
     gw = _FakeGateway()
+    # Inside 10s..60s (held=25s) guardian holds; >= 60s (held=200s) it closes unconditionally.
+    guardian_hold = LivePositionGuardian(gateway=gw, state_path=tmp_path / "guardian_hold.json", clock=lambda: 1025.0)
+    res_hold = await guardian_hold.tick()
+    assert gw.actions == [] and res_hold["actions"] == []
+
     guardian = LivePositionGuardian(gateway=gw, state_path=tmp_path / "guardian.json", clock=lambda: 1200.0)
     res = await guardian.tick()
-    assert gw.actions == [] and res["actions"] == [] and guardian._states == {}
+    assert gw.actions == [("BNBUSDT", "EXIT_ON_BOUNCE", "POST_1M_UNCONDITIONAL_EXIT")]
+    assert len(res["actions"]) == 1 and guardian._states == {}
 
     monkeypatch.setenv("TRADING_HOURS_GUARD_ENABLED", "false")
     monkeypatch.setenv("FUNDING_GUARD_ENABLED", "false")
@@ -574,6 +580,7 @@ async def test_strategy_d_session_monitor_node_uses_receiver_gateway(monkeypatch
     from models.state import create_initial_state
     from services.strategy_d_session_manager import StrategyDSessionManager
 
+    monkeypatch.setenv("ADAPTIVE_POSITION_CHECKER_ENABLED", "true")
     monkeypatch.setenv("STRATEGY_D_SESSIONS_DB", str(tmp_path / "node_sessions.sqlite"))
     monkeypatch.setenv("TINY_PROFIT_JOURNAL_CSV", str(tmp_path / "node_journal.csv"))
     mgr = StrategyDSessionManager(db_path=tmp_path / "node_sessions.sqlite")

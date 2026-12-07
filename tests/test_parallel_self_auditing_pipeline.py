@@ -402,10 +402,8 @@ def test_market_slice_dedupes_and_rotates_across_full_universe(tmp_path, monkeyp
 # --------------------------------------------------------------------------- #
 # 7. Legacy single-active slots are retired when parallel mode is enabled
 # --------------------------------------------------------------------------- #
-def test_parallel_registration_retires_legacy_active_slots(brain):
-    brain.register_strategy(
-        "strategy_c", "Legacy Slot C", {"timeframe": "5m"}, status="ACTIVE"
-    )
+def test_parallel_registration_keeps_five_strategies_active(brain):
+    brain.activate_all_five_parallel_strategies()
     register_parallel_strategies(brain, strategies=built_in_strategies())
     snap = brain.get_brain_snapshot()
     scalp_active = [
@@ -413,4 +411,9 @@ def test_parallel_registration_retires_legacy_active_slots(brain):
         if sid.startswith("scalp_") and row["status"] == "ACTIVE"
     ]
     assert len(scalp_active) >= 6
-    assert snap["strategies"]["strategy_c"]["status"] != "ACTIVE"
+    for sid in ("strategy_a", "strategy_b", "strategy_c", "strategy_d", "strategy_e"):
+        assert snap["strategies"][sid]["status"] == "ACTIVE"
+        assert snap["strategies"][sid]["stop_reason"] is None
+    assert snap["control"]["execution_mode"] == "PARALLEL_ISOLATED"
+    loaded_ids = {s["strategy_id"] for s in psg.load_active_parallel_strategies(brain)}
+    assert {"strategy_a", "strategy_b", "strategy_c", "strategy_d", "strategy_e"}.issubset(loaded_ids)

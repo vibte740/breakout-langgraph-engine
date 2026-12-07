@@ -250,6 +250,7 @@ async def test_guardian_manages_demo_positions_identically_to_live(tmp_path):
                     "current_sl": 2952.0,  # -8% ROI SL
                     "tp_count": 1,
                     "tick_size": 0.1,
+                    "opened_at": time.time() - 15.0,
                 }
             ]
 

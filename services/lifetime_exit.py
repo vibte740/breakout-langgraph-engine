@@ -1,21 +1,26 @@
-"""Unconditional lifetime + net-PnL exit rule shared by the engine paths.
+"""Two-stage 1s lifetime + net-PnL exit rule shared by engine and receiver.
 
 The receiver's 1s reaper is the authoritative closer; the engine's
 ``position_checker`` and ``live_position_guardian`` run the same pure rule as a
 belt-and-suspenders layer. Keeping the math here makes the thresholds and exit
 reasons identical everywhere.
 
-Rule (strictly greater-than):
+Exact Two-Stage Rule (for EVERY open position):
 
-* ``lifetime > 60s`` **and** ``net_pnl_usdt > +0.50`` ->
-  ``LIFETIME_60S_PROFIT_EXIT``
-* ``lifetime > 300s`` (regardless of PnL) ->
-  ``LIFETIME_300S_MAX_HOLD_EXIT``
+1. **First 10 seconds (``hold_seconds <= 10s``) — Instant Positive Close:**
+   * Poll live ``net_pnl_usdt`` (gross unrealized PnL minus estimated round-trip
+     taker fees and funding) every ``1s`` immediately upon entry fill.
+   * If ``net_pnl_usdt > 0`` (strictly positive), immediately close at market
+     (``reduce_only=True``) and cancel all leftover SL/TP orders
+     (``Reason=FIRST_10S_POSITIVE_EXIT``).
 
-Net PnL is gross unrealized PnL minus estimated round-trip taker fees and any
-funding fee exposed on the position row. When the position row does not carry a
-funding field the funding component is treated as zero rather than inventing a
-rate.
+2. **Negative at 10s -> Wait 1 Minute (``60s``), Then Unconditional Close:**
+   * If ``net_pnl_usdt <= 0`` past ``10s``, do **NOT** close early — hold and
+     wait until ``hold_seconds >= 60s``.
+   * At ``hold_seconds >= 60s``, immediately close at market
+     (``reduce_only=True``) regardless of whether ``net_pnl_usdt`` is positive
+     or negative, and cancel all remaining SL/TP orders
+     (``Reason=POST_1M_UNCONDITIONAL_EXIT``).
 """
 
 from __future__ import annotations
@@ -24,37 +29,44 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-FAST_PROFIT_LOCK_SECONDS = 60.0
-HARD_MAX_HOLD_SECONDS = 300.0
-PROFIT_LOCK_MIN_NET_PNL_USDT = 0.12
+FIRST_STAGE_POSITIVE_SECONDS = 10.0
+UNCONDITIONAL_CLOSE_SECONDS = 60.0
+
+# Legacy constants retained for backward-compatible imports.
+FAST_PROFIT_LOCK_SECONDS = 10.0
+HARD_MAX_HOLD_SECONDS = 60.0
+PROFIT_LOCK_MIN_NET_PNL_USDT = 0.0
 GIVEBACK_PEAK_USDT = 0.06
 GIVEBACK_FLOOR_USDT = 0.02
-TIME_STOP_SECONDS = 180.0
+TIME_STOP_SECONDS = 60.0
 TIME_STOP_MIN_NET_PNL_USDT = 0.03
 DEFAULT_TAKER_FEE_PCT = 0.055
 
-REASON_FAST_PROFIT = "LIFETIME_60S_PROFIT_EXIT"
-REASON_MAX_HOLD = "LIFETIME_300S_MAX_HOLD_EXIT"
+REASON_FIRST_10S_POSITIVE = "FIRST_10S_POSITIVE_EXIT"
+REASON_POST_1M_UNCONDITIONAL = "POST_1M_UNCONDITIONAL_EXIT"
+REASON_FAST_PROFIT = REASON_FIRST_10S_POSITIVE
+REASON_MAX_HOLD = REASON_POST_1M_UNCONDITIONAL
 REASON_OUT_OF_SCOPE = "NOT_SCALP_SCOPE"
 REASON_GIVEBACK = "LIFETIME_GIVEBACK_GUARD"
-REASON_TIME_STOP = "LIFETIME_180S_TIME_STOP"
+REASON_TIME_STOP = REASON_POST_1M_UNCONDITIONAL
 
-# Only the short-lived scalp lanes take the lifetime exit. Multi-timeframe
-# regime momentum keeps its own exchange-side TP/SL and must never be
-# force-closed by this rule.
 SCALP_STRATEGY_MARKERS = (
     "parallel_scalp",
     "scalp_momentum_burst",
     "micro_scalp",
     "position_checker",
+    "strategy_a",
     "strategy_b",
+    "strategy_c",
+    "strategy_d",
     "strategy_e",
+    "strategy_baseline",
+    "pulse15_scalp_guard",
     "scalp",
 )
 NON_SCALP_STRATEGY_MARKERS = (
     "mtf_regime_momentum",
     "regime_momentum_15m",
-    "strategy_d",
 )
 
 
@@ -115,7 +127,7 @@ def position_lifetime_seconds(
 def position_net_pnl_usdt(
     pos: Mapping[str, Any], *, fee_pct: float = DEFAULT_TAKER_FEE_PCT
 ) -> float | None:
-    """Net unrealized PnL in USDT after the estimated exit fee (and funding)."""
+    """Net unrealized PnL in USDT after estimated round-trip taker fees (and funding)."""
     qty = abs(_num(pos.get("qty") or pos.get("size") or pos.get("contracts")))
     if qty <= 0:
         return None
@@ -137,9 +149,11 @@ def position_net_pnl_usdt(
     if gross is None:
         return None
     exit_px = mark if mark > 0 else entry
-    # Entry fee is already paid; the decision rule only needs the estimated
-    # exit fee removed from the exchange-reported unrealized PnL.
-    fees = max(0.0, _num(fee_pct)) / 100.0 * (exit_px * qty)
+    fee_rate = max(0.0, _num(fee_pct)) / 100.0
+    if entry > 0 and mark > 0:
+        fees = fee_rate * ((entry + mark) * qty)
+    else:
+        fees = 2.0 * fee_rate * (exit_px * qty)
     funding = _num(
         pos.get("funding_fee")
         or pos.get("funding_fees")
@@ -175,22 +189,21 @@ def evaluate_lifetime_exit(
     *,
     now: float | None = None,
     fee_pct: float = DEFAULT_TAKER_FEE_PCT,
-    profit_lock_seconds: float = FAST_PROFIT_LOCK_SECONDS,
-    max_hold_seconds: float = HARD_MAX_HOLD_SECONDS,
-    min_net_pnl_usdt: float = PROFIT_LOCK_MIN_NET_PNL_USDT,
+    first_stage_seconds: float = FIRST_STAGE_POSITIVE_SECONDS,
+    unconditional_close_seconds: float = UNCONDITIONAL_CLOSE_SECONDS,
+    profit_lock_seconds: float | None = None,
+    max_hold_seconds: float | None = None,
+    min_net_pnl_usdt: float | None = None,
     peak_net_pnl_usdt: float | None = None,
-    scalp_only: bool = True,
+    scalp_only: bool = False,
 ) -> dict[str, Any]:
-    """Return the exit decision for one scalp position row.
+    """Evaluate the exact two-stage 1s exit rule for an open position.
 
-    Exact rule:
-        t = lifetime seconds, npnl = unrealized PnL - estimated exit fee
-        peak = highest npnl seen so far
-        if   t > 60  and npnl >= 0.12: close (take profit)
-        elif peak >= 0.06 and npnl <= 0.02: close (give-back guard)
-        elif t >= 180 and npnl < 0.03: close (time stop)
-        elif t >= 300: close (hard cap)
+    * ``hold_seconds <= 10.0`` and ``net_pnl_usdt > 0`` -> ``FIRST_10S_POSITIVE_EXIT``
+    * ``10.0 < hold_seconds < 60.0`` -> hold (never close early)
+    * ``hold_seconds >= 60.0`` -> ``POST_1M_UNCONDITIONAL_EXIT`` (regardless of PnL)
     """
+    del profit_lock_seconds, max_hold_seconds, min_net_pnl_usdt
     lifetime = position_lifetime_seconds(pos, now=now)
     net_pnl = position_net_pnl_usdt(pos, fee_pct=fee_pct)
     peak = peak_net_pnl_usdt
@@ -211,12 +224,13 @@ def evaluate_lifetime_exit(
     if lifetime is None:
         decision["reason"] = "LIFETIME_UNKNOWN"
         return decision
-    if lifetime > profit_lock_seconds and net_pnl is not None and net_pnl >= min_net_pnl_usdt:
-        decision.update(should_close=True, reason=REASON_FAST_PROFIT)
-    elif peak is not None and peak >= GIVEBACK_PEAK_USDT and net_pnl is not None and net_pnl <= GIVEBACK_FLOOR_USDT:
-        decision.update(should_close=True, reason=REASON_GIVEBACK)
-    elif lifetime >= TIME_STOP_SECONDS and net_pnl is not None and net_pnl < TIME_STOP_MIN_NET_PNL_USDT:
-        decision.update(should_close=True, reason=REASON_TIME_STOP)
-    elif lifetime >= max_hold_seconds:
-        decision.update(should_close=True, reason=REASON_MAX_HOLD)
+
+    first_stage = max(0.0, float(first_stage_seconds))
+    unconditional_sec = max(first_stage, float(unconditional_close_seconds))
+
+    if lifetime <= first_stage:
+        if net_pnl is not None and net_pnl > 0.0:
+            decision.update(should_close=True, reason=REASON_FIRST_10S_POSITIVE)
+    elif lifetime >= unconditional_sec:
+        decision.update(should_close=True, reason=REASON_POST_1M_UNCONDITIONAL)
     return decision

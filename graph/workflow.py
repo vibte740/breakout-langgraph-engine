@@ -651,12 +651,9 @@ class BreakoutEngine:
         fast_task = asyncio.create_task(_fast_profit_floor_loop(), name="profit-floor-1s")
 
         async def _strategy_d_session_loop() -> None:
-            """Every 1s: one dedicated LangGraph node per open Strategy D position.
-
-            Each position session (``{broker}:{symbol}:{order_id}``) is advanced
-            by its own node invocation so exits are isolated per symbol. Live
-            positions are fetched once per second and shared across the nodes.
-            """
+            """Every 1s: Strategy D adaptive session loop (only when adaptive checker enabled)."""
+            if not bool(getattr(settings, "adaptive_position_checker_enabled", False)):
+                return
             from services.live_position_guardian import ReceiverGateway
             from services.strategy_d_exit_advisor import StrategyDExitAdvisor
             from services.strategy_d_session_manager import get_strategy_d_session_manager
@@ -764,6 +761,15 @@ class BreakoutEngine:
                 )
             except Exception as lock_err:
                 logger.warning(f"STRATEGY_D_EXCLUSIVE_LOCK_FAILED: {lock_err}")
+        else:
+            try:
+                five_summary = get_strategy_brain_db().activate_all_five_parallel_strategies()
+                logger.info(
+                    f"PARALLEL_FIVE_STRATEGIES_BOOT | mode={five_summary.get('execution_mode')} | "
+                    f"active={','.join(five_summary.get('activated') or [])}"
+                )
+            except Exception as act_err:
+                logger.warning(f"PARALLEL_FIVE_STRATEGIES_BOOT_FAILED: {act_err}")
 
         # Always-on multi-regime opportunity hunter. It owns its own 15s loop
         # and 30s watchdog, so a stalled scan can never freeze entry discovery.

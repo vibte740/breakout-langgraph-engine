@@ -213,12 +213,12 @@ async def run_monitor_loop(args: argparse.Namespace) -> None:
             parallel_scalp_task = asyncio.create_task(
                 run_parallel_scalp_forever(
                     tick_seconds=float(
-                        getattr(settings, "parallel_scalp_tick_seconds", 30.0) or 30.0
+                        getattr(settings, "parallel_scalp_tick_seconds", 12.0) or 12.0
                     ),
                 ),
                 name="parallel-scalp-graph",
             )
-            logging.info("Parallel scalp graph scheduler started")
+            logging.info("Parallel scalp graph scheduler started (all 5 strategies + parallel nodes)")
     except Exception as exc:
         logging.warning("Parallel scalp graph failed to start: %s", exc)
 

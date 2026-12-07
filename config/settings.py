@@ -171,7 +171,7 @@ class Settings(BaseSettings):
         description="Run every ACTIVE scalp_* strategy as its own isolated parallel LangGraph node (zero switching)",
     )
     parallel_scalp_tick_seconds: float = Field(
-        default=30.0,
+        default=12.0,
         description="Parallel scalp graph tick cadence (each node scans its own slice per tick)",
     )
     redis_url: str = Field(
@@ -417,7 +417,7 @@ class Settings(BaseSettings):
 
     # Zero-idle position_checker node (LLM-assisted recovery).
     position_checker_enabled: bool = Field(default=True, description="Enable the zero-idle position_checker graph node")
-    position_checker_interval_seconds: float = Field(default=3.0, description="Background position_checker cadence (seconds)")
+    position_checker_interval_seconds: float = Field(default=1.0, description="Background position_checker cadence (seconds)")
     position_checker_audit_seconds: float = Field(default=60.0, description="LLM audit/recovery pass cadence (seconds)")
     position_checker_target_positions: int = Field(default=6, description="Zero-idle target concurrent live positions (5-6)")
     position_checker_max_scan: int = Field(default=12, description="Max scanner candidates evaluated per flat-book recovery")
@@ -443,9 +443,9 @@ class Settings(BaseSettings):
     position_checker_require_market_cap: bool = Field(default=True, description="Require a verified >$500M market cap for direct live entries")
     position_checker_direct_reject_cooldown_seconds: float = Field(default=90.0, description="Seconds to skip a direct-scan symbol after a rejected dispatch")
     position_checker_llm_max_candidates: int = Field(default=8, description="Top live candidates sent to the LLM selector")
-    position_checker_profit_lock_seconds: float = Field(default=60.0, description="Minimum hold before fee-aware profit lock")
-    position_checker_profit_lock_min_net_pnl_usdt: float = Field(default=0.12, description="Minimum net PnL (USDT) to take the 60s profit exit")
-    position_checker_safety_max_seconds: float = Field(default=300.0, description="Absolute safety cap for a held position")
+    position_checker_profit_lock_seconds: float = Field(default=10.0, description="First-stage window (<=10s) for instant positive net-PnL exit")
+    position_checker_profit_lock_min_net_pnl_usdt: float = Field(default=0.0, description="Minimum net PnL (> 0 USDT) to take the first-10s positive exit")
+    position_checker_safety_max_seconds: float = Field(default=60.0, description="Unconditional market close hold cap (seconds)")
     position_checker_fee_pct: float = Field(default=0.055, description="Taker fee percent per side for net-profit locking")
     position_checker_sync_execution: bool = Field(default=True, description="Dispatch direct orders with POST /webhook/{broker}?sync=true")
     position_checker_a2a_failure_threshold: int = Field(default=3, description="Consecutive dispatch failures before Tier-3 A2A escalation")

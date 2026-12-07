@@ -72,7 +72,7 @@ def test_zero_redis_imports_or_compose_deps_across_both_repos():
 
 @pytest.mark.asyncio
 async def test_engine_in_memory_execution_queue_fifo_dedup_and_strategy_d_gate(monkeypatch):
-    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "true")
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
     from services.in_memory_queue import (
         InMemoryExecutionQueue,
         reset_in_memory_execution_queue,
@@ -81,30 +81,28 @@ async def test_engine_in_memory_execution_queue_fifo_dedup_and_strategy_d_gate(m
     reset_in_memory_execution_queue()
     q = InMemoryExecutionQueue()
 
-    # Legacy strategy is hard-blocked before touching any broker callback
     called = 0
 
     async def _exec(payload: dict[str, Any]) -> dict[str, Any]:
         nonlocal called
         called += 1
-        return {"ok": True, "symbol": payload.get("symbol")}
+        return {"ok": True, "symbol": payload.get("symbol"), "strategy_id": payload.get("strategy_id")}
 
-    blocked = await q.execute_now(
-        {
-            "broker": "binance",
-            "symbol": "SOLUSDT",
-            "side": "LONG",
-            "strategy": "STRATEGY_A",
-            "strategy_id": "strategy_a",
-            "source": "strategy_a",
-        },
-        _exec,
-    )
-    assert blocked["ok"] is False
-    assert "BLOCKED_NON_STRATEGY_D" in str(blocked.get("error", ""))
-    assert called == 0
+    # All 5 strategies + aliases are allowed in parallel mode
+    for sid in ("strategy_a", "strategy_b", "strategy_c", "strategy_d", "strategy_e", "strategy_baseline", "pulse15_scalp_guard"):
+        res_ok = await q.execute_now(
+            {
+                "broker": "binance",
+                "symbol": f"T{sid[-1].upper()}USDT",
+                "side": "LONG",
+                "strategy_id": sid,
+                "source": sid,
+            },
+            _exec,
+        )
+        assert res_ok["ok"] is True
 
-    # Strategy D concurrent duplicate claims on same (broker, symbol) are deduplicated
+    # Concurrent duplicate claims on same (broker, symbol) are deduplicated
     gate = asyncio.Event()
     started = asyncio.Event()
 
@@ -133,38 +131,34 @@ async def test_engine_in_memory_execution_queue_fifo_dedup_and_strategy_d_gate(m
             "broker": "bybit",
             "symbol": "ETHUSDT",
             "side": "LONG",
-            "strategy": "STRATEGY_D",
-            "strategy_id": "strategy_d",
-            "source": "strategy_d_1m",
+            "strategy": "STRATEGY_E",
+            "strategy_id": "strategy_e",
+            "source": "strategy_e",
         },
         _exec,
     )
     assert dup["ok"] is False
     assert dup.get("error") == "duplicate_in_flight"
-    assert called == 0
 
-    # Global symbol dedupe: the same asset on a different broker must also be
-    # blocked while the first position/order is in flight.
-    cross_broker = await q.execute_now(
+    # Unique (broker, symbol) dedupe allows a different broker for the same symbol
+    other_broker = await q.execute_now(
         {
             "broker": "binance",
             "symbol": "ETH/USDT:USDT",
             "side": "LONG",
-            "strategy": "STRATEGY_D",
-            "strategy_id": "strategy_d",
-            "source": "strategy_d_1m",
+            "strategy": "STRATEGY_A",
+            "strategy_id": "strategy_a",
+            "source": "strategy_a",
         },
         _exec,
     )
-    assert cross_broker["ok"] is False
-    assert cross_broker.get("error") == "duplicate_in_flight"
-    assert called == 0
+    assert other_broker["ok"] is True
 
     gate.set()
     res1 = await t1
     assert res1["ok"] is True
 
-    # FIFO enqueue + drain works for Strategy D and releases in-flight lock
+    # FIFO enqueue + drain works across all 5 strategies and releases in-flight lock
     enq_ok, enq_err = await q.enqueue(
         {
             "broker": "okx",
@@ -179,7 +173,7 @@ async def test_engine_in_memory_execution_queue_fifo_dedup_and_strategy_d_gate(m
     assert enq_err == "OK"
     results = await q.drain(_exec)
     assert len(results) == 1
-    assert called == 1
+    assert called == 9
 
     st = q.status()
     assert st["queue_mode"] == "in-memory"
@@ -299,3 +293,48 @@ async def test_relaxed_strategy_d_depth_none_approves_and_executes_in_memory(mon
     )
     assert res["ok"] is True
     assert dispatched == ["IOTAUSDT"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_five_strategies_enqueue_and_drain_fifo(monkeypatch):
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    import graph.parallel_scalp_graph as psg
+    from services.in_memory_queue import get_in_memory_execution_queue, reset_in_memory_execution_queue
+    from services.redis_queue_producer import get_queue_producer
+
+    reset_in_memory_execution_queue()
+    producer = get_queue_producer()
+    for idx, sid in enumerate(("strategy_a", "strategy_b", "strategy_c", "strategy_d", "strategy_e")):
+        enq = await producer.enqueue_signal(
+            broker=("binance", "bybit", "okx")[idx % 3],
+            symbol=f"SYM{idx}USDT",
+            side="LONG" if idx % 2 == 0 else "SHORT",
+            strategy_id=sid,
+            entry_price=100.0,
+            sl_price=99.0 if idx % 2 == 0 else 101.0,
+            tp1_price=101.0 if idx % 2 == 0 else 99.0,
+            margin_usdt=2.5,
+            leverage=5,
+        )
+        assert enq["enqueued"] is True
+
+    dispatched: list[dict[str, Any]] = []
+
+    class _FakeWS:
+        async def send_signal(self, payload):
+            dispatched.append(dict(payload))
+            return {"success": True, "status_code": 200}
+
+    results = await psg.drain_parallel_execution_queue(webhook_service=_FakeWS())
+    assert len(results) == 5
+    assert all(r["ok"] is True for r in results)
+    assert {p["strategy_id"] for p in dispatched} == {
+        "strategy_a",
+        "strategy_b",
+        "strategy_c",
+        "strategy_d",
+        "strategy_e",
+    }
+    assert all(p["leverage"] == 5 and p["margin_mode"] == "isolated" for p in dispatched)
+    assert all(p["stop_loss"] > 0 and p["take_profit"] > 0 and p["reduce_only_exits"] is True for p in dispatched)
+    assert get_in_memory_execution_queue().depth() == 0

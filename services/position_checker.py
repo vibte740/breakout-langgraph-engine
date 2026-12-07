@@ -51,11 +51,16 @@ from loguru import logger
 from config.settings import get_settings
 from services.lifetime_exit import (
     DEFAULT_TAKER_FEE_PCT,
+    FIRST_STAGE_POSITIVE_SECONDS,
     PROFIT_LOCK_MIN_NET_PNL_USDT,
     REASON_FAST_PROFIT,
+    REASON_FIRST_10S_POSITIVE,
     REASON_MAX_HOLD,
+    REASON_POST_1M_UNCONDITIONAL,
+    UNCONDITIONAL_CLOSE_SECONDS,
     evaluate_lifetime_exit,
     position_net_pnl_usdt,
+    position_opened_at,
 )
 from services.order_list_queue import OrderListQueue
 from services.strategy_d_scalper import is_strategy_d_exclusive_enabled
@@ -390,6 +395,7 @@ class PositionChecker:
         self._live_scan_cache_ts = 0.0
         self._scan_cursor = 0
         self._hold_log_ts: dict[str, float] = {}
+        self._first_seen_ts: dict[str, float] = {}
         # Symbols whose direct dispatch was rejected/could not fill. Keeping
         # them out of the next selection lets the scanner rotate to the next
         # candidates instead of retrying the same blocked top-5 every 3s.
@@ -652,28 +658,10 @@ class PositionChecker:
                     broker, sym,
                 )
 
-    # -- Tier 1a: unconditional lifetime + net-PnL exit rule -------------
+    # -- Tier 1a: 1s two-stage lifetime + net-PnL exit rule -------------
     async def _enforce_exits(
         self, positions: list[dict[str, Any]], result: CheckerResult
     ) -> list[dict[str, Any]]:
-        profit_lock_sec = max(
-            1.0,
-            f(
-                getattr(
-                    self.settings,
-                    "position_checker_profit_lock_seconds",
-                    getattr(self.settings, "guardian_max_hold_seconds", 60.0),
-                ),
-                60.0,
-            ),
-        )
-        safety_max_sec = max(
-            profit_lock_sec,
-            f(
-                getattr(self.settings, "position_checker_safety_max_seconds", 300.0),
-                300.0,
-            ),
-        )
         fee_pct = max(
             0.0,
             f(
@@ -685,159 +673,54 @@ class PositionChecker:
                 DEFAULT_TAKER_FEE_PCT,
             ),
         )
-        min_net_pnl = max(
-            0.0,
-            f(
-                getattr(
-                    self.settings,
-                    "position_checker_profit_lock_min_net_pnl_usdt",
-                    PROFIT_LOCK_MIN_NET_PNL_USDT,
-                ),
-                PROFIT_LOCK_MIN_NET_PNL_USDT,
-            ),
-        )
         now = self.clock()
         survivors: list[dict[str, Any]] = []
         gateway = await self._ensure_gateway()
         await self._ensure_strategy_d_exchange_brackets(positions, gateway, now, result)
         for pos in positions:
-            held = _held_seconds(pos, now)
             sym = str(pos.get("symbol") or "").upper()
             broker = str(pos.get("broker") or "").strip().lower()
-            peak_key = f"{broker}:{sym}:{str(pos.get('side') or '').upper()}"
-            strat_blob = " ".join(
-                str(pos.get(k) or "").lower()
-                for k in ("strategy", "strategy_id", "strategy_detail", "source", "session_id")
-            )
-            try:
-                from services.strategy_d_session_manager import get_strategy_d_session_manager
-
-                _sd_mgr = get_strategy_d_session_manager()
-                _sd_owned = _sd_mgr.has_active_session(broker, sym)
-            except Exception:
-                _sd_owned = False
-            if _sd_owned or "strategy_d" in strat_blob:
-                # StrategyDSessionManager + tiny_profit own all Strategy D exits.
-                survivors.append(pos)
-                continue
-            elif bool(getattr(self.settings, "adaptive_position_checker_enabled", False)):
-                ad_decision, ad_state = await self._evaluate_adaptive_for_position(pos, now)
-                if not ad_decision.get("should_close"):
-                    survivors.append(pos)
-                    continue
-                reason = str(ad_decision.get("exit_reason") or "ADAPTIVE_EXIT")
-                net_pnl = ad_decision.get("npnl")
-                pos_id = ad_state.position_id
-                lock = self._exit_locks.setdefault(pos_id, asyncio.Lock())
-                async with lock:
-                    if gateway is None:
-                        result.rejections.append(f"close_unavailable_no_gateway:{sym}")
-                        survivors.append(pos)
-                        continue
-                    try:
-                        from services.live_position_guardian import LivePosition
-
-                        live = LivePosition.from_raw(pos)
-                    except Exception as exc:
-                        result.rejections.append(f"close_parse_error:{sym}:{exc}")
-                        survivors.append(pos)
-                        continue
-                    try:
-                        close_res = await gateway.apply_action(
-                            live, HARD_CLOSE_ACTION, sl_roi_pct=None, reason=reason
-                        )
-                    except Exception as exc:
-                        close_res = {"ok": False, "error": str(exc)}
-                    if close_res.get("ok"):
-                        # Reconcile actual exchange remaining exposure before marking CLOSED
-                        reconciled_rem = await self._reconcile_remaining_qty(broker, sym, str(pos.get("side") or ""))
-                        from services.scalping_db import mark_adaptive_position_closed, record_adaptive_exit_audit
-
-                        mark_adaptive_position_closed(pos_id, remaining_qty=reconciled_rem)
-                        record_adaptive_exit_audit(
-                            ad_decision,
-                            broker=broker,
-                            symbol=sym,
-                            side=str(pos.get("side") or ""),
-                            shadow_only=False,
-                            reconciled_flat=(reconciled_rem <= 0.0),
-                        )
-                        if reconciled_rem > 0.0:
-                            survivors.append({**pos, "qty": reconciled_rem})
-                            continue
-                        result.closed_60s += 1
-                        result.closed.append(
-                            {
-                                "symbol": sym,
-                                "broker": broker,
-                                "side": str(pos.get("side") or ""),
-                                "held_sec": round(held, 1),
-                                "reason": reason,
-                                "net_pnl_usdt": None if net_pnl is None else round(float(net_pnl), 4),
-                            }
-                        )
-                        self._adaptive_states.pop(pos_id, None)
-                    else:
-                        survivors.append(pos)
-                        result.rejections.append(f"adaptive_close_failed:{sym}:{close_res.get('error')}")
-                    continue
+            side_u = str(pos.get("side") or "").upper()
+            peak_key = f"{broker}:{sym}:{side_u}"
+            opened = position_opened_at(pos)
+            if opened <= 0:
+                opened = self._first_seen_ts.setdefault(peak_key, now)
+                pos_eval = {**pos, "opened_at": opened}
             else:
-                try:
-                    ad_decision, _ = await self._evaluate_adaptive_for_position(pos, now)
-                    if ad_decision.get("should_close"):
-                        s_key = (
-                            str(ad_decision.get("position_id") or ""),
-                            str(ad_decision.get("exit_reason") or ""),
-                        )
-                        if s_key not in self._adaptive_shadow_logged:
-                            self._adaptive_shadow_logged.add(s_key)
-                            from services.scalping_db import record_adaptive_exit_audit
-
-                            record_adaptive_exit_audit(
-                                ad_decision,
-                                broker=broker,
-                                symbol=sym,
-                                side=str(pos.get("side") or ""),
-                                shadow_only=True,
-                                reconciled_flat=False,
-                            )
-                except Exception:
-                    pass
-                peak = self._peak_net_pnl.get(peak_key)
-                decision = evaluate_lifetime_exit(
-                    pos,
-                    now=now,
-                    fee_pct=fee_pct,
-                    profit_lock_seconds=profit_lock_sec,
-                    max_hold_seconds=safety_max_sec,
-                    min_net_pnl_usdt=min_net_pnl,
-                    peak_net_pnl_usdt=peak,
-                )
-                lifetime = decision.get("lifetime_seconds")
-                if lifetime is not None:
-                    held = float(lifetime)
-                net_pnl = decision.get("net_pnl_usdt")
-                new_peak = decision.get("peak_net_pnl_usdt")
-                if new_peak is not None:
-                    self._peak_net_pnl[peak_key] = float(new_peak)
-                if not decision.get("should_close"):
-                    if held < profit_lock_sec:
-                        survivors.append(pos)
-                        continue
-                    # Still inside the recovery window: hold until the 300s cap.
-                    # Never log this every tick.
+                self._first_seen_ts[peak_key] = opened
+                pos_eval = pos
+            held = max(0.0, now - opened)
+            peak = self._peak_net_pnl.get(peak_key)
+            decision = evaluate_lifetime_exit(
+                pos_eval,
+                now=now,
+                fee_pct=fee_pct,
+                first_stage_seconds=FIRST_STAGE_POSITIVE_SECONDS,
+                unconditional_close_seconds=UNCONDITIONAL_CLOSE_SECONDS,
+                peak_net_pnl_usdt=peak,
+                scalp_only=False,
+            )
+            lifetime = decision.get("lifetime_seconds")
+            if lifetime is not None:
+                held = float(lifetime)
+            net_pnl = decision.get("net_pnl_usdt")
+            new_peak = decision.get("peak_net_pnl_usdt")
+            if new_peak is not None:
+                self._peak_net_pnl[peak_key] = float(new_peak)
+            if not decision.get("should_close"):
+                if held > FIRST_STAGE_POSITIVE_SECONDS and held < UNCONDITIONAL_CLOSE_SECONDS:
                     last_log = self._hold_log_ts.get(f"{broker}:{sym}", 0.0)
                     if now - last_log >= 30.0:
                         self._hold_log_ts[f"{broker}:{sym}"] = now
                         net_txt = "unknown" if net_pnl is None else f"{net_pnl:.4f}"
                         logger.info(
-                            f"{CHECKER_LOG_TAG} HOLD_FOR_RECOVERY | broker={broker} "
+                            f"{CHECKER_LOG_TAG} HOLD_UNTIL_60S | broker={broker} "
                             f"symbol={sym} side={pos.get('side')} held={held:.1f}s "
-                            f"net_pnl_usdt={net_txt} safety_max={safety_max_sec:.0f}s"
+                            f"net_pnl_usdt={net_txt} wait_until={UNCONDITIONAL_CLOSE_SECONDS:.0f}s"
                         )
-                    survivors.append(pos)
-                    continue
-                reason = str(decision.get("reason") or "")
+                survivors.append(pos)
+                continue
+            reason = str(decision.get("reason") or "")
 
             if gateway is None:
                 result.rejections.append(f"close_unavailable_no_gateway:{sym}")
@@ -877,6 +760,7 @@ class PositionChecker:
                 )
                 self._hold_log_ts.pop(f"{broker}:{sym}", None)
                 self._peak_net_pnl.pop(peak_key, None)
+                self._first_seen_ts.pop(peak_key, None)
                 try:
                     from services.position_locks import clear_position_thread_locks
 
@@ -889,7 +773,7 @@ class PositionChecker:
                     )
                 log_fn = (
                     logger.warning
-                    if reason == REASON_FAST_PROFIT
+                    if reason == REASON_FIRST_10S_POSITIVE
                     else logger.critical
                 )
                 net_txt = "unknown" if net_pnl is None else f"{net_pnl:+.4f}"
@@ -2532,16 +2416,15 @@ class PositionChecker:
             result.llm_selection = "deterministic_fast_tick"
 
         counts = self._broker_counts(positions)
-        # Global per-direction exposure cap (default 1 LONG + 1 SHORT = max 2
-        # concurrent) on top of the ``1 symbol = 1 open position`` dedupe below.
-        # A single market-wide bounce must never stop out several same-side
-        # positions at once.
-        try:
-            from services.tiny_profit import TinyProfitConfig
+        if is_strategy_d_exclusive_enabled(self.settings):
+            try:
+                from services.tiny_profit import TinyProfitConfig
 
-            max_per_side = max(1, int(TinyProfitConfig().max_per_side))
-        except Exception:
-            max_per_side = 1
+                max_per_side = max(1, int(TinyProfitConfig().max_per_side))
+            except Exception:
+                max_per_side = 1
+        else:
+            max_per_side = max(target, 5)
         side_counts: dict[str, int] = {}
         for pos in positions:
             sd = str(pos.get("side") or "").strip().upper()
@@ -3183,8 +3066,8 @@ class PositionChecker:
             float(
                 interval_seconds
                 if interval_seconds is not None
-                else getattr(self.settings, "position_checker_interval_seconds", 3.0)
-                or 3.0
+                else getattr(self.settings, "position_checker_interval_seconds", 1.0)
+                or 1.0
             ),
         )
         audit = max(

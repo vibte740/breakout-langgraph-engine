@@ -1,4 +1,4 @@
-"""Unconditional lifetime + net-PnL exit rule (engine-side parity)."""
+"""Two-stage 1s lifetime + net-PnL exit rule (engine-side parity)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,8 @@ import time
 import pytest
 
 from services.lifetime_exit import (
-    REASON_FAST_PROFIT,
-    REASON_GIVEBACK,
-    REASON_MAX_HOLD,
-    REASON_TIME_STOP,
+    REASON_FIRST_10S_POSITIVE,
+    REASON_POST_1M_UNCONDITIONAL,
     evaluate_lifetime_exit,
     position_net_pnl_usdt,
 )
@@ -29,66 +27,58 @@ def _pos(lifetime: float, net_pnl: float, **extra):
     }
 
 
-def test_under_60s_never_profit_exits():
-    decision = evaluate_lifetime_exit(_pos(55.0, 0.25))
+def test_first_10s_positive_net_pnl_closes_immediately():
+    pos = {
+        "broker": "binance",
+        "symbol": "BTCUSDT",
+        "side": "LONG",
+        "strategy": "strategy_a",
+        "qty": 1.0,
+        "entry_price": 100.0,
+        "mark_price": 100.5,  # gross +0.50, round-trip fee ~0.1103 -> net +0.3897
+        "opened_at": time.time() - 5.0,
+    }
+    decision = evaluate_lifetime_exit(pos)
+    assert decision["should_close"] is True
+    assert decision["reason"] == REASON_FIRST_10S_POSITIVE
+
+
+def test_first_10s_negative_or_fee_eroded_holds():
+    pos = {
+        "broker": "binance",
+        "symbol": "BTCUSDT",
+        "side": "LONG",
+        "strategy": "strategy_b",
+        "qty": 1.0,
+        "entry_price": 100.0,
+        "mark_price": 100.05,  # gross +0.05, round-trip fee ~0.11 -> net negative
+        "opened_at": time.time() - 5.0,
+    }
+    decision = evaluate_lifetime_exit(pos)
     assert decision["should_close"] is False
     assert decision["reason"] == ""
 
 
-def test_61s_below_twelve_cents_stays_open():
-    decision = evaluate_lifetime_exit(_pos(61.0, 0.08))
-    assert decision["should_close"] is False
-    assert decision["reason"] == ""
+def test_between_10s_and_60s_never_closes_early():
+    for t in (11.0, 25.0, 45.0, 59.0):
+        neg = evaluate_lifetime_exit(_pos(t, -0.50))
+        assert neg["should_close"] is False
+        pos = evaluate_lifetime_exit(_pos(t, 0.40))
+        assert pos["should_close"] is False
 
 
-def test_61s_at_twelve_cents_closes_on_fast_profit_lock():
-    decision = evaluate_lifetime_exit(_pos(61.0, 0.12))
-    assert decision["should_close"] is True
-    assert decision["reason"] == REASON_FAST_PROFIT
+def test_60s_and_above_unconditionally_closes_any_strategy_or_pnl():
+    for strat in ("strategy_a", "strategy_d", "strategy_e", "mtf_regime_momentum_15m", ""):
+        for net_pnl in (-1.25, 0.0, 0.50):
+            row = _pos(60.0, net_pnl, strategy=strat)
+            if strat == "":
+                row.pop("strategy", None)
+            decision = evaluate_lifetime_exit(row)
+            assert decision["should_close"] is True
+            assert decision["reason"] == REASON_POST_1M_UNCONDITIONAL
 
 
-def test_giveback_guard_closes_after_peak_fades():
-    decision = evaluate_lifetime_exit(
-        _pos(30.0, 0.01), peak_net_pnl_usdt=0.07
-    )
-    assert decision["should_close"] is True
-    assert decision["reason"] == REASON_GIVEBACK
-
-
-def test_180s_time_stop_closes_not_clearly_green():
-    decision = evaluate_lifetime_exit(_pos(181.0, 0.02))
-    assert decision["should_close"] is True
-    assert decision["reason"] == REASON_TIME_STOP
-
-
-def test_301s_negative_hits_time_stop_before_hard_cap():
-    decision = evaluate_lifetime_exit(_pos(301.0, -0.35))
-    assert decision["should_close"] is True
-    assert decision["reason"] == REASON_TIME_STOP
-
-
-def test_301s_clearly_green_still_hits_hard_cap():
-    decision = evaluate_lifetime_exit(_pos(301.0, 0.04))
-    assert decision["should_close"] is True
-    assert decision["reason"] == REASON_MAX_HOLD
-
-
-def test_mtf_regime_momentum_is_out_of_scope():
-    pos = _pos(400.0, 1.00, strategy="mtf_regime_momentum_15m")
-    decision = evaluate_lifetime_exit(pos)
-    assert decision["should_close"] is False
-    assert decision["reason"] == "NOT_SCALP_SCOPE"
-
-
-def test_unknown_strategy_is_not_force_closed():
-    pos = _pos(400.0, 1.00)
-    pos.pop("strategy", None)
-    decision = evaluate_lifetime_exit(pos)
-    assert decision["should_close"] is False
-    assert decision["reason"] == "NOT_SCALP_SCOPE"
-
-
-def test_net_pnl_subtracts_exit_fee_and_funding():
+def test_net_pnl_subtracts_round_trip_fees_and_funding():
     pos = {
         "side": "LONG",
         "strategy": "STRATEGY_B",
@@ -97,8 +87,8 @@ def test_net_pnl_subtracts_exit_fee_and_funding():
         "mark_price": 101.0,
         "funding_fee": 0.05,
     }
-    # gross +2.00, exit-only fee 0.055% * 202 = 0.1111, funding 0.05
-    assert position_net_pnl_usdt(pos, fee_pct=0.055) == pytest.approx(1.8389)
+    # gross +2.00, round-trip fee 0.055% * (200 + 202) = 0.2211, funding 0.05
+    assert position_net_pnl_usdt(pos, fee_pct=0.055) == pytest.approx(1.7289)
 
 
 class _Gateway:
@@ -117,7 +107,7 @@ class _Gateway:
 
 
 @pytest.mark.asyncio
-async def test_position_checker_uses_lifetime_rule():
+async def test_position_checker_uses_two_stage_10s_60s_rule():
     from config.settings import Settings
     from services.order_list_queue import OrderListQueue
     from services.position_checker import CheckerResult, PositionChecker
@@ -125,9 +115,6 @@ async def test_position_checker_uses_lifetime_rule():
     settings = Settings(
         _env_file=None,
         position_checker_enabled=True,
-        position_checker_profit_lock_seconds=60.0,
-        position_checker_safety_max_seconds=300.0,
-        position_checker_profit_lock_min_net_pnl_usdt=0.12,
         position_checker_fee_pct=0.055,
         position_checker_entry_cooldown_seconds=0.0,
     )
@@ -141,20 +128,46 @@ async def test_position_checker_uses_lifetime_rule():
         llm=None,
         state_path="/tmp/lifetime_exit_state.json",
     )
+    now = time.time()
     positions = [
-        _pos(61.0, 0.08),
-        _pos(61.0, 0.12),
-        _pos(301.0, -0.35),
+        {
+            "broker": "binance",
+            "symbol": "T0USDT",
+            "side": "LONG",
+            "strategy": "strategy_a",
+            "qty": 1.0,
+            "entry_price": 100.0,
+            "mark_price": 100.6,
+            "opened_at": now - 4.0,  # <= 10s positive -> close
+        },
+        {
+            "broker": "binance",
+            "symbol": "T1USDT",
+            "side": "LONG",
+            "strategy": "strategy_b",
+            "qty": 1.0,
+            "entry_price": 100.0,
+            "mark_price": 99.0,
+            "opened_at": now - 25.0,  # 10s..60s negative -> hold
+        },
+        {
+            "broker": "binance",
+            "symbol": "T2USDT",
+            "side": "LONG",
+            "strategy": "strategy_d",
+            "qty": 1.0,
+            "entry_price": 100.0,
+            "mark_price": 98.5,
+            "opened_at": now - 61.0,  # >= 60s negative -> unconditional close
+        },
     ]
-    for index, row in enumerate(positions):
-        row["symbol"] = f"T{index}USDT"
 
     result = CheckerResult()
     survivors = await checker._enforce_exits(positions, result)
 
-    assert [row["symbol"] for row in survivors] == ["T0USDT"]
+    assert [row["symbol"] for row in survivors] == ["T1USDT"]
     assert [row["reason"] for row in result.closed] == [
-        REASON_FAST_PROFIT,
-        REASON_TIME_STOP,
+        REASON_FIRST_10S_POSITIVE,
+        REASON_POST_1M_UNCONDITIONAL,
     ]
     assert len(gateway.calls) == 2

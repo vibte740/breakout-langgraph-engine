@@ -399,13 +399,14 @@ def register_parallel_strategies(
         brain.set_execution_mode(PARALLEL_ISOLATED)
     except Exception:
         pass
-    # Retire legacy single-active slots (strategy_a/b/c, pulse, baseline) so
-    # the panel/DB cannot look "locked" to three strategies while the six
-    # parallel scalp nodes are the only ones actually running.
+    # Keep all 5 canonical parallel strategies (strategy_a..e) and aliases ACTIVE.
     try:
+        from services.strategy_d_scalper import ALLOWED_PARALLEL_STRATEGY_IDS
+
         snap = brain.get_brain_snapshot()
         for sid, row in (snap.get("strategies") or {}).items():
-            if str(sid).startswith("scalp_"):
+            sid_s = str(sid).strip().lower()
+            if sid_s.startswith("scalp_") or sid_s in ALLOWED_PARALLEL_STRATEGY_IDS:
                 continue
             if str(row.get("status") or "") != "ACTIVE":
                 continue

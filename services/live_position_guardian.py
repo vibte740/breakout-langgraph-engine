@@ -58,8 +58,11 @@ import pandas as pd
 from config.settings import get_settings
 from services.lifetime_exit import (
     DEFAULT_TAKER_FEE_PCT,
+    FIRST_STAGE_POSITIVE_SECONDS,
     PROFIT_LOCK_MIN_NET_PNL_USDT,
+    UNCONDITIONAL_CLOSE_SECONDS,
     evaluate_lifetime_exit,
+    position_opened_at,
 )
 from services.llm_service import extract_json_object
 
@@ -1346,8 +1349,6 @@ class LivePositionGuardian:
                     pos = LivePosition.from_raw(raw)
                     if not pos.broker or not pos.symbol or pos.qty <= 0:
                         continue
-                    if _is_strategy_d_position(dict(raw), pos.broker, pos.symbol):
-                        continue
                     key = pos.key
                     seen.add(key)
                     state = self._states.get(key) or PositionGuardianState()
@@ -1355,12 +1356,15 @@ class LivePositionGuardian:
                         state.first_seen_ts = now
                     state.peak_roi_pct = max(state.peak_roi_pct, pos.roi_pct)
 
-                    # 1s unconditional lifetime + net-PnL exit rule. This runs
-                    # before the graph so a scalp can never sit past the
-                    # take-profit / give-back / 180s time-stop / 300s cap.
+                    # 1s two-stage lifetime + net-PnL exit rule for EVERY open position:
+                    # 1) hold_seconds <= 10s & net_pnl_usdt > 0 -> FIRST_10S_POSITIVE_EXIT
+                    # 2) negative at 10s -> hold until hold_seconds >= 60s -> POST_1M_UNCONDITIONAL_EXIT
+                    raw_with_open = {**dict(raw), "mode": pos.mode}
+                    if position_opened_at(raw_with_open) <= 0:
+                        raw_with_open["opened_at"] = state.first_seen_ts
                     exit_peak = self._peak_net_pnl.get(key)
                     lifetime_decision = evaluate_lifetime_exit(
-                        {**dict(raw), "mode": pos.mode},
+                        raw_with_open,
                         now=now,
                         fee_pct=float(
                             getattr(
@@ -1370,31 +1374,10 @@ class LivePositionGuardian:
                             )
                             or DEFAULT_TAKER_FEE_PCT
                         ),
-                        profit_lock_seconds=float(
-                            getattr(
-                                self.settings,
-                                "position_checker_profit_lock_seconds",
-                                getattr(self.settings, "guardian_max_hold_seconds", 60.0),
-                            )
-                            or 60.0
-                        ),
-                        max_hold_seconds=float(
-                            getattr(
-                                self.settings,
-                                "position_checker_safety_max_seconds",
-                                300.0,
-                            )
-                            or 300.0
-                        ),
-                        min_net_pnl_usdt=float(
-                            getattr(
-                                self.settings,
-                                "position_checker_profit_lock_min_net_pnl_usdt",
-                                PROFIT_LOCK_MIN_NET_PNL_USDT,
-                            )
-                            or PROFIT_LOCK_MIN_NET_PNL_USDT
-                        ),
+                        first_stage_seconds=FIRST_STAGE_POSITIVE_SECONDS,
+                        unconditional_close_seconds=UNCONDITIONAL_CLOSE_SECONDS,
                         peak_net_pnl_usdt=exit_peak,
+                        scalp_only=False,
                     )
                     new_peak = lifetime_decision.get("peak_net_pnl_usdt")
                     if new_peak is not None:
@@ -1456,6 +1439,14 @@ class LivePositionGuardian:
                             f"{pos.broker}:{pos.symbol}: lifetime_exit_failed:"
                             f"{close_result.get('error') or 'unknown'}"
                         )
+
+                    # Guard: never allow guardian-graph early closes before 60s;
+                    # SL management (WIDEN_SL / TIGHTEN_SL / PROTECT) still runs.
+                    held_for_graph = float(
+                        lifetime_decision.get("lifetime_seconds")
+                        if lifetime_decision.get("lifetime_seconds") is not None
+                        else max(0.0, now - state.first_seen_ts)
+                    )
 
                     # AI cooldown: deterministic fallback still runs inside the
                     # graph when the LLM budget is in cooldown, so the position

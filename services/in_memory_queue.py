@@ -108,12 +108,12 @@ class InMemoryExecutionQueue:
     async def enqueue(self, item: Mapping[str, Any]) -> tuple[bool, str]:
         """Validate, claim ``(broker, symbol)``, and push onto ``asyncio.Queue`` (non-blocking)."""
         from services.strategy_d_scalper import (
+            is_strategy_allowed,
             is_strategy_d_allowed,
             is_strategy_d_exclusive_enabled,
         )
 
         payload = dict(item)
-        is_sd = False
         if is_strategy_d_exclusive_enabled():
             allowed, err = is_strategy_d_allowed(
                 payload.get("strategy_id"),
@@ -124,16 +124,22 @@ class InMemoryExecutionQueue:
                 self.discarded_total += 1
                 self.last_discard_reason = err
                 return False, err
-            is_sd = True
         else:
-            is_sd = str(payload.get("strategy_id") or "").strip().lower() == "strategy_d"
+            allowed, err = is_strategy_allowed(
+                payload.get("strategy_id"),
+                strategy=payload.get("strategy"),
+                source=payload.get("source"),
+            )
+            if not allowed:
+                self.discarded_total += 1
+                self.last_discard_reason = err
+                return False, err
 
         broker = str(payload.get("broker") or payload.get("exchange") or "").strip().lower()
         symbol = normalize_symbol(payload.get("symbol") or payload.get("perp_ticker") or "")
         idem = str(payload.get("idempotency_key") or payload.get("signal_id") or "").strip()
-        # Strategy D: one symbol = one open/in-flight position globally, even
-        # when different brokers list the same base asset.
-        claim_broker = "*" if is_sd else broker
+        # Unique (broker, symbol) deduplication across all parallel strategies.
+        claim_broker = broker
 
         claimed, reason = await self.try_claim(claim_broker, symbol, idempotency_key=idem)
         if not claimed:

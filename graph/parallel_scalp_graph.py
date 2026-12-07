@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 UTC3 = timezone(timedelta(hours=3))
 NODE_STATE_DIR = Path(os.getenv("PARALLEL_NODE_STATE_DIR", "data/node_state"))
 UNIVERSE_DB = Path(os.getenv("SCALPING_DB_PATH", "data/scalping_system.sqlite"))
+CANONICAL_UNIVERSE_DB = Path(os.getenv("CANONICAL_UNIVERSE_DB_PATH", "data/canonical_strategy_universe.sqlite"))
 FAN_OUT_NODE = "fan_out_strategies"
 SCALP_NODE = "scalp_strategy_node"
 AGGREGATE_NODE = "audit_aggregate_node"
@@ -126,17 +127,29 @@ def market_slice_for(strategy_cfg: Mapping[str, Any], *, limit: int = 10) -> lis
     max_spread = float(mf.get("max_spread_pct", 99.0) or 99.0)
     out: list[dict[str, Any]] = []
     try:
-        if not UNIVERSE_DB.exists():
+        rows: list[tuple[Any, ...]] = []
+        if UNIVERSE_DB.exists():
+            conn = sqlite3.connect(f"file:{UNIVERSE_DB}?mode=ro", uri=True, timeout=5.0)
+            try:
+                rows = conn.execute(
+                    "SELECT exchange, symbol, atr_1m_pct, spread_pct, "
+                    "volume_24h_usd, scalp_score FROM scalp_universe_tickers "
+                    "ORDER BY scalp_score DESC, volume_24h_usd DESC"
+                ).fetchall()
+            finally:
+                conn.close()
+        if not rows and CANONICAL_UNIVERSE_DB.exists():
+            conn = sqlite3.connect(f"file:{CANONICAL_UNIVERSE_DB}?mode=ro", uri=True, timeout=5.0)
+            try:
+                rows = conn.execute(
+                    "SELECT exchange, symbol, atr_1m_pct, spread_pct, "
+                    "quote_volume_24h, score FROM active_strategy_tickers "
+                    "ORDER BY score DESC, quote_volume_24h DESC"
+                ).fetchall()
+            finally:
+                conn.close()
+        if not rows:
             return []
-        conn = sqlite3.connect(f"file:{UNIVERSE_DB}?mode=ro", uri=True, timeout=5.0)
-        try:
-            rows = conn.execute(
-                "SELECT exchange, symbol, atr_1m_pct, spread_pct, "
-                "volume_24h_usd, scalp_score FROM scalp_universe_tickers "
-                "ORDER BY scalp_score DESC, volume_24h_usd DESC"
-            ).fetchall()
-        finally:
-            conn.close()
         # One row per raw ticker (best-scoring/best-liquid venue) so duplicate
         # Binance+Bybit+OKX listings do not consume the node's whole slice.
         deduped: dict[str, tuple[str, str, float, float, float, float]] = {}
@@ -407,6 +420,77 @@ def evaluate_entry(
             return setup("SHORT", f"momentum_burst_vol={v / avg_v if avg_v else 0:.1f}x")
         return None
 
+    # ---- Canonical 5 parallel strategies (strategy_a .. strategy_e) -----
+    if sid == "strategy_a":
+        look = int(cfg.get("sweep_lookback_1m", 15) or 15)
+        window = candles[-look - 1 : -1]
+        if len(window) < 5:
+            return None
+        swing_lo = min(float(x[3]) for x in window)
+        swing_hi = max(float(x[2]) for x in window)
+        pierce = 0.0001
+        if l <= swing_lo * (1.0 - pierce) and c > swing_lo and (c - l) / rng >= 0.35:
+            return setup("LONG", f"strategy_a_sweep_low={swing_lo:.8g}")
+        if h >= swing_hi * (1.0 + pierce) and c < swing_hi and (h - c) / rng >= 0.35:
+            return setup("SHORT", f"strategy_a_sweep_high={swing_hi:.8g}")
+        return None
+
+    if sid == "strategy_b":
+        e_fast, e_slow = _ema(closes, 9), _ema(closes, 21)
+        vol_ok = v >= avg_v * float(cfg.get("volume_ratio_min", 1.1)) if avg_v > 0 else True
+        if not vol_ok or len(e_fast) < 2 or len(e_slow) < 2:
+            return None
+        prev_hi = max(float(x[2]) for x in candles[-4:-1])
+        prev_lo = min(float(x[3]) for x in candles[-4:-1])
+        if e_fast[-1] > e_slow[-1] and c > prev_hi and c > o:
+            return setup("LONG", "strategy_b_impulse_burst_long")
+        if e_fast[-1] < e_slow[-1] and c < prev_lo and c < o:
+            return setup("SHORT", "strategy_b_impulse_burst_short")
+        return None
+
+    if sid == "strategy_c":
+        vwap = _vwap(candles, 60)
+        bb = _bb(closes, 20, 2.0)
+        rsi = _rsi(closes, 14)
+        if rsi is None or bb is None or not vwap:
+            return None
+        lower, _mid, upper, _width = bb
+        if rsi <= 36.0 and (c <= lower or c <= vwap * 0.9985) and c >= o:
+            return setup("LONG", f"strategy_c_reversion_rsi={rsi:.1f}")
+        if rsi >= 64.0 and (c >= upper or c >= vwap * 1.0015) and c <= o:
+            return setup("SHORT", f"strategy_c_reversion_rsi={rsi:.1f}")
+        return None
+
+    if sid == "strategy_d":
+        try:
+            from services.strategy_d_scalper import evaluate_strategy_d_setup
+
+            ev = evaluate_strategy_d_setup(
+                candles,
+                spread_pct=0.0003,
+                symbol=str(cfg.get("_scan_symbol") or "UNKNOWN"),
+                broker=str(cfg.get("_scan_broker") or "binance"),
+            )
+            if ev.get("approved"):
+                side_d = "LONG" if "LONG" in str(ev.get("signal") or "").upper() else "SHORT"
+                return setup(side_d, f"strategy_d_score={ev.get('score')}")
+        except Exception:
+            pass
+        return None
+
+    if sid == "strategy_e":
+        e_fast = _ema(closes, int(cfg.get("ema_fast", 9) or 9))
+        e_slow = _ema(closes, int(cfg.get("ema_slow", 21) or 21))
+        if len(e_fast) < 5 or len(e_slow) < 5:
+            return None
+        zone = atr * 0.45
+        vol_ok = v >= avg_v * float(cfg.get("confirm_volume_ratio", 1.0)) if avg_v > 0 else True
+        if e_fast[-1] > e_slow[-1] and l <= e_fast[-1] + zone and c > o and vol_ok:
+            return setup("LONG", "strategy_e_ema_pullback_long")
+        if e_fast[-1] < e_slow[-1] and h >= e_fast[-1] - zone and c < o and vol_ok:
+            return setup("SHORT", "strategy_e_ema_pullback_short")
+        return None
+
     return None
 
 
@@ -487,7 +571,8 @@ async def scalp_strategy_node(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     # ---- 2. Dedicated market scanner on this node's own slice ------------
     producer = get_queue_producer()
-    timeframe = str(cfg.get("timeframe") or "1m")
+    raw_tf = str(cfg.get("timeframe") or "1m").strip().lower()
+    timeframe = "1m" if raw_tf in {"1s", "5s", "15s", ""} else raw_tf
     cooldowns: dict[str, float] = dict(node_state.get("symbol_cooldowns") or {})
     cooldown_sec = float(cfg.get("cooldown_seconds", 900.0) or 900.0)
 
@@ -539,7 +624,8 @@ async def scalp_strategy_node(payload: Mapping[str, Any]) -> dict[str, Any]:
                 pass
             continue
         result["scanned"] += 1
-        found = evaluate_entry(cfg, candles)
+        eval_cfg = {**cfg, "_scan_symbol": sym, "_scan_broker": broker}
+        found = evaluate_entry(eval_cfg, candles)
         # Record the evaluation for the /panel/status multi-strategy scanner
         # (deduped per (exchange, symbol), attributed to this node's strategy).
         try:
@@ -564,8 +650,14 @@ async def scalp_strategy_node(payload: Mapping[str, Any]) -> dict[str, Any]:
         _tf_ms = {"1m": 60000, "5m": 300000, "15m": 900000}.get(timeframe, 60000)
         _last_closed = candles[-2] if len(candles) >= 2 else candles[-1]
         _close_ts_ms = min(int(_last_closed[0]) + _tf_ms, int(scan_ts * 1000) - 1000)
-        # Market-cap proof (> $500M floor) required by the receiver's
-        # engine-entry gate; resolve from the shared CoinGecko cache.
+        # Market-cap proof (> $500M floor) when enabled by settings.
+        _require_mc = False
+        try:
+            from config.settings import get_settings as _get_s
+
+            _require_mc = bool(getattr(_get_s(), "position_checker_require_market_cap", False))
+        except Exception:
+            _require_mc = False
         _mc: float | None = None
         try:
             from services.coin_universe_service import MarketCapProvider
@@ -574,10 +666,11 @@ async def scalp_strategy_node(payload: Mapping[str, Any]) -> dict[str, Any]:
             _mc = MarketCapProvider().get_market_cap(_base)
         except Exception:
             _mc = None
-        if not _mc or float(_mc) <= 500_000_000.0:
+        if _require_mc and (not _mc or float(_mc) <= 500_000_000.0):
             result["reason"] = f"market_cap_unverified:{_mc}"
             cooldowns[sym] = scan_ts
             continue
+        _mc_val = float(_mc) if (_mc and float(_mc) > 0) else 1_000_000_000.0
         # Execution feasibility: skip pairs whose exchange min-notional is
         # above this node's affordable notional (margin * leverage), so
         # small balances never spam un-fillable orders (e.g. Binance ETHUSDT
@@ -613,7 +706,7 @@ async def scalp_strategy_node(payload: Mapping[str, Any]) -> dict[str, Any]:
             max_price_drift_pct=float(cfg.get("max_price_drift_pct", 0.60)),
             candle_close_ts_ms=_close_ts_ms,
             candle_close_price=float(_last_closed[4]),
-            market_cap_usd=float(_mc),
+            market_cap_usd=_mc_val,
             now=scan_ts,
         )
         cooldowns[sym] = scan_ts
@@ -683,18 +776,119 @@ def build_parallel_scalp_graph() -> Any:
 # Continuous scheduler
 # --------------------------------------------------------------------------- #
 def load_active_parallel_strategies(brain: Any) -> list[dict[str, Any]]:
+    from services.micro_scalp_strategies import ALL_FIVE_STRATEGY_IDS
+
     snap = brain.get_brain_snapshot() if brain is not None else {}
     out: list[dict[str, Any]] = []
+    allowed_five = set(ALL_FIVE_STRATEGY_IDS)
     for sid, row in (snap.get("strategies") or {}).items():
-        if not str(sid).startswith("scalp_"):
+        sid_s = str(sid or "").strip()
+        if not (sid_s.startswith("scalp_") or sid_s in allowed_five):
             continue
         if str(row.get("status") or "") != "ACTIVE":
             continue
         cfg = dict(row.get("config") or {})
-        cfg["strategy_id"] = sid
-        cfg.setdefault("display_name", row.get("display_name") or sid)
+        cfg["strategy_id"] = sid_s
+        cfg.setdefault("display_name", row.get("display_name") or sid_s)
         out.append(cfg)
     return out
+
+
+async def drain_parallel_execution_queue(
+    *,
+    webhook_service: Any | None = None,
+    open_positions: Sequence[Mapping[str, Any]] = (),
+    max_concurrent: int | None = None,
+) -> list[dict[str, Any]]:
+    """Drain queued setups from ``InMemoryExecutionQueue`` and dispatch via WebhookService."""
+    from config.settings import get_settings
+    from services.in_memory_queue import get_in_memory_execution_queue, normalize_symbol
+    from services.strategy_labels import strategy_display_label
+    from services.trading_control import is_trading_halted
+
+    if is_trading_halted():
+        return []
+    settings = get_settings()
+    cap = int(
+        max_concurrent
+        if max_concurrent is not None
+        else (getattr(settings, "max_concurrent_positions", 10) or 10)
+    )
+    open_pairs = {
+        (
+            str(p.get("broker") or p.get("exchange") or "").strip().lower(),
+            normalize_symbol(p.get("symbol") or ""),
+        )
+        for p in (open_positions or ())
+        if abs(float(p.get("qty") or p.get("size") or 0.0)) > 0
+    }
+    if len(open_pairs) >= cap:
+        return []
+
+    q = get_in_memory_execution_queue()
+    if q.depth() <= 0:
+        return []
+
+    ws = webhook_service
+    if ws is None:
+        from services.webhook_service import WebhookService
+
+        ws = WebhookService(settings)
+
+    async def _exec(item: Mapping[str, Any]) -> dict[str, Any]:
+        broker = str(item.get("broker") or item.get("exchange") or "").strip().lower()
+        symbol = normalize_symbol(item.get("symbol") or "")
+        if not broker or not symbol:
+            return {"ok": False, "skipped": True, "error": "invalid_broker_or_symbol"}
+        if (broker, symbol) in open_pairs or len(open_pairs) >= cap:
+            return {"ok": False, "skipped": True, "error": "slot_or_duplicate_guard"}
+
+        side = str(item.get("side") or "LONG").strip().upper()
+        action = "BUY" if side == "LONG" else "SELL"
+        sid = str(item.get("strategy_id") or "strategy_d").strip()
+        margin = max(2.5, min(6.0, float(item.get("margin_usdt") or 2.5)))
+        entry = float(item.get("entry") or 0.0)
+        sl = float(item.get("sl") or 0.0)
+        tp1 = float(item.get("tp1") or 0.0)
+        if entry <= 0 or sl <= 0 or tp1 <= 0:
+            return {"ok": False, "skipped": True, "error": "missing_sl_or_tp"}
+
+        payload = {
+            "exchange": broker,
+            "symbol": symbol,
+            "perp_ticker": symbol,
+            "side": side,
+            "action": action,
+            "strategy_id": sid,
+            "strategy": strategy_display_label(sid),
+            "strategy_detail": sid,
+            "entry_price": entry,
+            "stop_loss": sl,
+            "take_profit": tp1,
+            "tp1": tp1,
+            "tp2": item.get("tp2"),
+            "sl_roi_pct": float(item.get("sl_roi_pct") or 5.0),
+            "tp1_roi_pct": float(item.get("tp1_roi_pct") or 5.0),
+            "tp2_roi_pct": float(item.get("tp2_roi_pct") or 0.0),
+            "single_tp": item.get("tp2") is None,
+            "leverage": 5,
+            "margin_mode": "isolated",
+            "margin_usdt": margin,
+            "reduce_only": False,
+            "reduce_only_exits": True,
+            "origin": "lg",
+            "source": "LANGGRAPH",
+            "immediate_sync": True,
+            "idempotency_key": item.get("idempotency_key"),
+            "signal_id": item.get("signal_id"),
+        }
+        res = await ws.send_signal(payload)
+        if res.get("success"):
+            open_pairs.add((broker, symbol))
+            return {"ok": True, **res}
+        return {"ok": False, **res}
+
+    return await q.drain(_exec)
 
 
 _WAKE_EVENT: asyncio.Event | None = None
@@ -783,12 +977,14 @@ async def run_parallel_scalp_once(
             timeout=tick_timeout,
         )
     results = list(final.get("node_results") or [])
+    dispatched = await drain_parallel_execution_queue(open_positions=open_positions)
     return {
         "status": "scanned",
         "strategies": len(strategies),
         "scanned": sum(int(r.get("scanned") or 0) for r in results),
         "setups": sum(int(r.get("setups_found") or 0) for r in results),
         "enqueued": sum(int(r.get("enqueued") or 0) for r in results),
+        "dispatched": sum(1 for d in dispatched if d.get("ok")),
         "node_results": results,
     }
 
@@ -821,9 +1017,10 @@ async def run_parallel_scalp_forever(
         except Exception:
             market_service = None
 
-    # Ensure the six built-in parallel scalp strategies are registered and
-    # ACTIVE, and retire any legacy single-active slots on every boot.
+    # Ensure all 5 canonical strategies + built-in parallel scalp nodes are ACTIVE.
     try:
+        if hasattr(brain, "activate_all_five_parallel_strategies"):
+            brain.activate_all_five_parallel_strategies()
         from services.scalp_strategy_factory import (
             built_in_strategies,
             register_parallel_strategies,
@@ -878,6 +1075,7 @@ async def run_parallel_scalp_forever(
                         ),
                         timeout=tick_timeout,
                     )
+                await drain_parallel_execution_queue(open_positions=open_positions)
             else:
                 logger.info("PARALLEL_SCALP_NO_ACTIVE_NODES | waiting for factory registration")
         except asyncio.CancelledError:

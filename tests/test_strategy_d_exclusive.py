@@ -118,14 +118,20 @@ async def test_legacy_scanners_and_switchers_disabled(tmp_path: Path, monkeypatc
     assert ol_res["status"] == "DISABLED"
 
 
-def test_strategy_d_whitelist_helper():
-    assert is_strategy_d_allowed("strategy_d") == (True, "OK")
+def test_strategy_d_whitelist_helper(monkeypatch):
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    for sid in (
+        "strategy_a",
+        "strategy_b",
+        "strategy_c",
+        "strategy_d",
+        "strategy_e",
+        "strategy_baseline",
+        "pulse15_scalp_guard",
+        "POSITION_CHECKER",
+    ):
+        assert is_strategy_d_allowed(sid) == (True, "OK")
     assert is_strategy_d_allowed("", strategy="strategy_d") == (True, "OK")
-    assert is_strategy_d_allowed("strategy_a") == (False, BLOCKED_NON_STRATEGY_D)
-    assert is_strategy_d_allowed("strategy_b") == (False, BLOCKED_NON_STRATEGY_D)
-    assert is_strategy_d_allowed("strategy_c") == (False, BLOCKED_NON_STRATEGY_D)
-    assert is_strategy_d_allowed("POSITION_CHECKER") == (False, BLOCKED_NON_STRATEGY_D)
-    assert is_strategy_d_allowed("strategy_d", source="SCANNER") == (False, BLOCKED_NON_STRATEGY_D)
     assert is_strategy_d_allowed("", strategy="MANUAL-PANEL", source="MANUAL", allow_manual=True) == (True, "OK")
 
 
@@ -310,9 +316,6 @@ def test_receiver_live_guards_strategy_d_exclusive(monkeypatch):
         {"source": "MANUAL", "strategy": "MANUAL-PANEL", "alert": "manual_panel_binance"}
     ) == (True, "OK")
     for bad in (
-        {"strategy_id": "strategy_a"},
-        {"strategy_id": "strategy_b"},
-        {"strategy_id": "strategy_c"},
         {"source": "SCANNER"},
         {"source": "SCANNER", "strategy_id": "strategy_d"},
         {"strategy": "SCANNER-PANEL", "source": "MANUAL"},
@@ -321,6 +324,19 @@ def test_receiver_live_guards_strategy_d_exclusive(monkeypatch):
         ok, err = mod.check_strategy_d_exclusive(bad)
         assert ok is False
         assert err == mod.BLOCKED_NON_STRATEGY_D
+
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    for allowed_sid in (
+        "strategy_a",
+        "strategy_b",
+        "strategy_c",
+        "strategy_d",
+        "strategy_e",
+        "strategy_baseline",
+        "pulse15_scalp_guard",
+        "position_checker",
+    ):
+        assert mod.check_strategy_d_exclusive({"strategy_id": allowed_sid}) == (True, "OK")
 
 
 @pytest.mark.asyncio

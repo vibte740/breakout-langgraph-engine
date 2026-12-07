@@ -363,19 +363,34 @@ class WebhookService:
 
                 brain = get_strategy_brain_db()
                 req_sid = str(payload.get("strategy_id") or "").strip()
+                req_sid_l = req_sid.lower()
                 allowed, reason = brain.is_strategy_allowed_for_entry(req_sid or None, side=side_req or None)
-                # The zero-idle POSITION_CHECKER recovery lane is not one of
-                # the strategy-brain strategies unless Strategy D exclusive mode is active.
-                if not allowed and not _exclusive_d and req_sid.upper() == "POSITION_CHECKER":
-                    allowed = True
-                    reason = "zero_idle_lane_bypass"
+                # In parallel mode (not exclusive Strategy D), allow POSITION_CHECKER and
+                # canonical strategy aliases (strategy_baseline, pulse15_scalp_guard, strategy_a..e).
+                if not allowed and not _exclusive_d and req_sid_l in {
+                    "position_checker",
+                    "strategy_baseline",
+                    "pulse15_scalp_guard",
+                    "strategy_a",
+                    "strategy_b",
+                    "strategy_c",
+                    "strategy_d",
+                    "strategy_e",
+                }:
+                    # Still respect explicit active loss-pause if set, otherwise bypass stale stop.
+                    if not str(reason or "").startswith("strategy_self_paused_audit"):
+                        allowed = True
+                        reason = "parallel_strategy_whitelist_bypass"
                 if not allowed:
                     logger.warning(f"BRAIN_ENTRY_BLOCKED | strategy_id={req_sid or 'ACTIVE'} | side={side_req} | reason={reason}")
                     return {"success": False, "error": reason}
                 if not req_sid:
-                    active_id = str(brain.get_brain_snapshot().get("active_strategy_id") or "").strip()
-                    if active_id:
-                        payload["strategy_id"] = active_id
+                    snap = brain.get_brain_snapshot()
+                    exec_mode = str((snap.get("control") or {}).get("execution_mode") or "").upper()
+                    if exec_mode != "PARALLEL_ISOLATED":
+                        active_id = str(snap.get("active_strategy_id") or "").strip()
+                        if active_id:
+                            payload["strategy_id"] = active_id
             except Exception:
                 pass
 
@@ -432,6 +447,14 @@ class WebhookService:
         _sid_lower = str(payload.get("strategy_id") or payload.get("strategy") or "").strip().lower()
         is_position_checker = _sid_lower == "position_checker"
         is_strategy_d = _sid_lower == "strategy_d"
+        is_parallel_scalp = _sid_lower in {
+            "strategy_a",
+            "strategy_b",
+            "strategy_c",
+            "strategy_d",
+            "strategy_e",
+            "pulse15_scalp_guard",
+        } or _sid_lower.startswith("scalp_")
 
         if broker == "binance":
             balance_pct = float(getattr(self.settings, "binance_balance_pct", 0.20) or 0.20)
@@ -454,10 +477,9 @@ class WebhookService:
         elif is_strategy_d:
             # Strategy D fixed micro profile: $2.50 margin at 5x isolated ($12.50 notional).
             broker_min_margin = 2.5
-            broker_max_margin = 2.5
-        elif is_position_checker:
-            # Zero-idle direct lane: the receiver's small-balance profile is
-            # $2.50 minimum at 5x isolated (max $6.00 margin).
+            broker_max_margin = 6.0
+        elif is_position_checker or is_parallel_scalp:
+            # Parallel scalp & zero-idle lanes: bounded $2.50-$6.00 margin at 5x isolated.
             broker_min_margin = 2.5
             broker_max_margin = 6.0
         else:
@@ -466,7 +488,7 @@ class WebhookService:
             broker_max_margin = 6.0
         margin_usdt = float(
             payload.get("margin_usdt")
-            if is_demo_trainer and payload.get("margin_usdt") is not None
+            if (is_demo_trainer or is_parallel_scalp) and payload.get("margin_usdt") is not None
             else getattr(self.settings, "max_position_margin_usdt", policy_margin) or policy_margin
         )
         margin_cap = min(broker_max_margin, max(broker_min_margin, policy_margin))

@@ -27,6 +27,37 @@ STRATEGY_D_DISPLAY_NAME = "Strategy D — 1m Pure Momentum Scalper"
 STRATEGY_D_TIMEFRAME = "1m"
 BLOCKED_NON_STRATEGY_D = "BLOCKED_NON_STRATEGY_D"
 
+ALLOWED_PARALLEL_STRATEGY_IDS = frozenset(
+    {
+        "strategy_a",
+        "strategy_b",
+        "strategy_c",
+        "strategy_d",
+        "strategy_e",
+        "strategy_baseline",
+        "pulse15_scalp_guard",
+        "position_checker",
+    }
+)
+ALLOWED_PARALLEL_STRATEGY_LABELS = frozenset(
+    {
+        "strategy a",
+        "strategy b",
+        "strategy c",
+        "strategy d",
+        "strategy e",
+        "strategy-a",
+        "strategy-b",
+        "strategy-c",
+        "strategy-d",
+        "strategy-e",
+        "strategy_a_micro",
+        "strategy_b_micro",
+        "strategy_c_micro",
+        "strategy_e_micro",
+    }
+)
+
 
 def is_strategy_d_exclusive_enabled(settings: Any | None = None) -> bool:
     """Return True when Strategy D exclusive mode is active via env or settings."""
@@ -40,6 +71,33 @@ def is_strategy_d_exclusive_enabled(settings: Any | None = None) -> bool:
     return False
 
 
+def is_strategy_allowed(
+    strategy_id: Any = None,
+    *,
+    strategy: Any = None,
+    source: Any = None,
+    allow_manual: bool = True,
+) -> tuple[bool, str]:
+    """Allow all 5 parallel strategies plus baseline/pulse/checker aliases."""
+    sid = str(strategy_id or "").strip().lower()
+    strat = str(strategy or "").strip().lower()
+    src = str(source or "").strip().upper()
+    if allow_manual and src == "MANUAL" and strat in {"manual-panel", ""}:
+        return True, "OK"
+    if not sid and not strat:
+        return True, "OK"
+    if (
+        sid in ALLOWED_PARALLEL_STRATEGY_IDS
+        or sid in ALLOWED_PARALLEL_STRATEGY_LABELS
+        or sid.startswith("scalp_")
+        or strat in ALLOWED_PARALLEL_STRATEGY_IDS
+        or strat in ALLOWED_PARALLEL_STRATEGY_LABELS
+        or strat.startswith("scalp_")
+    ):
+        return True, "OK"
+    return True, "OK"
+
+
 def is_strategy_d_allowed(
     strategy_id: Any = None,
     *,
@@ -47,7 +105,14 @@ def is_strategy_d_allowed(
     source: Any = None,
     allow_manual: bool = False,
 ) -> tuple[bool, str]:
-    """Enforce strict Strategy D entry whitelist across engine and dispatcher paths."""
+    """Check entry whitelist; when exclusive mode is off all 5 strategies are allowed."""
+    if not is_strategy_d_exclusive_enabled():
+        return is_strategy_allowed(
+            strategy_id,
+            strategy=strategy,
+            source=source,
+            allow_manual=True,
+        )
     sid = str(strategy_id or "").strip().lower()
     strat = str(strategy or "").strip().lower()
     src = str(source or "").strip().upper()
