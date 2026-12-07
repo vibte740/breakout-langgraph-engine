@@ -38,6 +38,15 @@ Containers: `breakout-langgraph-engine`, `supertrend-scanner`,
 | A2A escalation | Tier 3 only after ≥ 3 consecutive dispatch failures or ≥ 5 zero-position cycles with available balance. Dedupe cooldown. No-op when `A2A_AGENT_ENDPOINTS` is empty. |
 | Secrets | Never commit `.env`, API keys, DBs, SQLite files, logs or runtime data. `.gitignore` already covers them. |
 
+Strategy D positions are **not** governed by the fixed 60s scalp ladder above.
+Each open Strategy D position runs as its own `StrategyDSessionManager` session
+(`{broker}:{symbol}:{order_id}`) in a dedicated 1s LangGraph node
+(`strategy_d_position_session_node`). Exits are decided by
+`services/strategy_d_adaptive_exit.py` (DeepSeek-tagged `grab`/`extend` lanes,
+fee/slippage/ATR-derived TP1, 50% partial + adaptive trailing, 300s hard cap).
+Hard stop and the 300s cap always execute; the DeepSeek soft-exit advisor can
+only soften soft exits and fails open. See `ARCHITECTURE_STATE.md` §6.1.
+
 ## 3. Workflow shape
 
 ```

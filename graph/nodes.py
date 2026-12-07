@@ -2524,3 +2524,86 @@ async def strategy_d_session_monitor_node(
     new_state["strategy_d_active_sessions"] = mgr.list_active_sessions()
     new_state["strategy_d_session_actions"] = actions
     return new_state
+
+
+async def strategy_d_position_session_node(
+    state: CoinMonitorState,
+    *,
+    session_id: str,
+    gateway: Any | None = None,
+    advisor: Any | None = None,
+    live_positions: list[dict[str, Any]] | None = None,
+) -> CoinMonitorState:
+    """Tick exactly one Strategy D position session (dedicated 1s LangGraph node).
+
+    Each open position owns a ``session_id`` of the form
+    ``{broker}:{symbol}:{order_id}`` and is advanced by its own node invocation.
+    The node is deliberately isolated: a slow exchange call for one symbol can
+    never delay the exit of another, and the DeepSeek advisor is only used to
+    soften a *soft* exit (hard stops always execute).
+    """
+    import time as _t
+
+    from services.live_position_guardian import ReceiverGateway
+    from services.market_service import get_market_service
+    from services.strategy_d_session_manager import get_strategy_d_session_manager
+
+    settings = get_settings()
+    mgr = get_strategy_d_session_manager()
+    owns_gateway = gateway is None
+    gw = gateway if gateway is not None else ReceiverGateway(settings=settings)
+    if live_positions is None:
+        try:
+            try:
+                live_positions = list(await gw.list_live_positions())
+            except Exception as exc:
+                logger.warning(
+                    "STRATEGY_D_POSITION_LIVE_FETCH_ERROR | session=%s | %s", session_id, exc
+                )
+                live_positions = None
+        finally:
+            if owns_gateway:
+                await gw.close()
+    elif owns_gateway:
+        await gw.close()
+
+    if advisor is None:
+        try:
+            from services.strategy_d_exit_advisor import StrategyDExitAdvisor
+
+            advisor = StrategyDExitAdvisor(settings=settings)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("STRATEGY_D_EXIT_ADVISOR_INIT_FAILED: %s", exc)
+            advisor = None
+
+    actions: list[dict[str, Any]] = []
+    try:
+        ms = await get_market_service()
+        actions = await mgr.tick_one(
+            session_id,
+            _t.time(),
+            market_service=ms,
+            live_positions=live_positions,
+            advisor=advisor,
+        )
+    except Exception as exc:
+        logger.warning(
+            "STRATEGY_D_POSITION_SESSION_NODE_ERROR | session=%s | %s", session_id, exc
+        )
+
+    for action in actions:
+        try:
+            logger.info(
+                "STRATEGY_D_POSITION_ACTION | session=%s action=%s status=%s reason=%s",
+                action.get("session_id"),
+                action.get("action"),
+                action.get("status"),
+                action.get("reason"),
+            )
+        except Exception:
+            pass
+
+    new_state = state.copy()
+    new_state["strategy_d_active_sessions"] = mgr.list_active_sessions()
+    new_state["strategy_d_session_actions"] = actions
+    return new_state

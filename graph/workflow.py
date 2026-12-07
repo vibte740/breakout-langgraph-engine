@@ -34,6 +34,7 @@ from graph.nodes import (
     order_list_node,
     manage_positions_node,
     strategy_d_session_monitor_node,
+    strategy_d_position_session_node,
 )
 from models.state import CoinMonitorState, create_initial_state
 from graph.nodes_micro_scalp import (
@@ -650,33 +651,54 @@ class BreakoutEngine:
         fast_task = asyncio.create_task(_fast_profit_floor_loop(), name="profit-floor-1s")
 
         async def _strategy_d_session_loop() -> None:
-            """Every 1s: reconcile/monitor StrategyDSessionManager positions."""
+            """Every 1s: one dedicated LangGraph node per open Strategy D position.
+
+            Each position session (``{broker}:{symbol}:{order_id}``) is advanced
+            by its own node invocation so exits are isolated per symbol. Live
+            positions are fetched once per second and shared across the nodes.
+            """
             from services.live_position_guardian import ReceiverGateway
+            from services.strategy_d_exit_advisor import StrategyDExitAdvisor
             from services.strategy_d_session_manager import get_strategy_d_session_manager
 
             mgr = get_strategy_d_session_manager()
             gw = ReceiverGateway(settings=settings)
+            advisor = StrategyDExitAdvisor(settings=settings)
             reconciled = False
             try:
                 while not stop_event.is_set():
                     try:
-                        if not reconciled:
-                            try:
-                                live_pos = list(await gw.list_live_positions())
-                            except Exception as rec_exc:
-                                logger.warning("STRATEGY_D_STARTUP_RECONCILE_RETRY | %s", rec_exc)
-                            else:
-                                summary = mgr.reconcile_on_startup(live_pos)
-                                reconciled = True
-                                logger.info(
-                                    "STRATEGY_D_STARTUP_RECONCILED | active=%d adopted=%d closed=%d",
-                                    summary["active"],
-                                    summary["adopted"],
-                                    summary["closed"],
+                        live_pos: list[dict[str, Any]] | None = None
+                        try:
+                            live_pos = list(await gw.list_live_positions())
+                        except Exception as fetch_exc:
+                            if not reconciled:
+                                logger.warning(
+                                    "STRATEGY_D_STARTUP_RECONCILE_RETRY | %s", fetch_exc
                                 )
-                        await strategy_d_session_monitor_node(
-                            create_initial_state([]), gateway=gw
-                        )
+
+                        if not reconciled and live_pos is not None:
+                            summary = mgr.reconcile_on_startup(live_pos)
+                            reconciled = True
+                            logger.info(
+                                "STRATEGY_D_STARTUP_RECONCILED | active=%d adopted=%d closed=%d",
+                                summary["active"],
+                                summary["adopted"],
+                                summary["closed"],
+                            )
+
+                        active = [
+                            s for s in mgr.list_active_sessions() if s.get("session_id")
+                        ]
+                        base_state = create_initial_state([])
+                        for sess in active:
+                            await strategy_d_position_session_node(
+                                base_state,
+                                session_id=str(sess["session_id"]),
+                                gateway=gw,
+                                advisor=advisor,
+                                live_positions=live_pos,
+                            )
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:

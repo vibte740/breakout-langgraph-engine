@@ -22,12 +22,23 @@ The wide exchange catastrophe backstop is ``1.6x`` the hard stop plus fees
 from __future__ import annotations
 
 import csv
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import os
 from pathlib import Path
 import time
 from typing import Any
+
+from services.strategy_d_adaptive_exit import (
+    AdaptiveExitConfig,
+    EXTEND_LANE,
+    TradeSnapshot,
+    evaluate_adaptive_exit,
+    momentum_score,
+    normalize_lane,
+    resolve_lane,
+)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -99,6 +110,11 @@ class TinyProfitConfig:
     direction_breaker_sec: float = field(default_factory=lambda: _env_float("TINY_PROFIT_DIRECTION_BREAKER_SEC", 300.0))
     health_gate_max_consec_losses: int = field(default_factory=lambda: _env_int("TINY_PROFIT_HEALTH_GATE_MAX_LOSSES", 5))
     journal_path: Path | None = None
+
+    # Adaptive fee/slippage/ATR exit policy (hybrid TP1 partial + momentum
+    # extension + adaptive trailing). Kept as a nested config so every knob is
+    # env-overridable and tests can swap it wholesale.
+    adaptive: AdaptiveExitConfig = field(default_factory=AdaptiveExitConfig)
 
 
 def protective_stop_price(
@@ -254,6 +270,16 @@ class _TradeState:
     trailing_active: bool = False
     maker_pending: bool = False
     maker_since: float = 0.0
+    # -- adaptive lane state -------------------------------------------
+    lane: str = EXTEND_LANE
+    atr_frac: float = 0.0
+    initial_qty: float = 0.0
+    tp1_done: bool = False
+    realized_gross_usdt: float = 0.0
+    realized_fees_usdt: float = 0.0
+    realized_net_usdt: float = 0.0
+    pending_close_fraction: float = 0.0
+    price_history: deque = field(default_factory=lambda: deque(maxlen=180))
 
 
 class Engine:
@@ -290,6 +316,11 @@ class Engine:
         trailing_active: bool = False,
         maker_pending: bool = False,
         maker_since: float = 0.0,
+        lane: str = EXTEND_LANE,
+        atr_frac: float = 0.0,
+        initial_qty: float | None = None,
+        tp1_done: bool = False,
+        realized_net_usdt: float = 0.0,
     ) -> None:
         entry = float(entry_price or 0.0)
         q = max(0.0, float(qty or 0.0))
@@ -323,6 +354,12 @@ class Engine:
             trailing_active=trail_on,
             maker_pending=bool(maker_pending),
             maker_since=float(maker_since or 0.0),
+            lane=normalize_lane(lane),
+            atr_frac=max(0.0, float(atr_frac or 0.0)),
+            initial_qty=max(q, float(initial_qty or q)),
+            tp1_done=bool(tp1_done),
+            realized_net_usdt=float(realized_net_usdt or 0.0),
+            price_history=deque([(float(opened_at or time.time()), entry)], maxlen=180),
         )
 
     def mark_maker_pending(self, session_id: str, maker_since: float | None = None) -> None:
@@ -332,10 +369,12 @@ class Engine:
             tr.trailing_active = False
             tr.maker_since = float(maker_since if maker_since is not None else time.time())
 
-    def get_metrics(self, session_id: str) -> dict[str, float] | None:
+    def get_metrics(self, session_id: str) -> dict[str, Any] | None:
         tr = self._trades.get(str(session_id))
         if tr is None:
             return None
+        notional = max(0.0, tr.entry_price * tr.qty)
+        initial_notional = max(notional, tr.entry_price * max(tr.initial_qty, tr.qty))
         return {
             "hold_seconds": tr.hold_seconds,
             "current_price": tr.current_price,
@@ -347,10 +386,21 @@ class Engine:
             "npnl_pct": tr.net_npnl * 100.0,
             "peak_npnl": tr.peak_npnl,
             "peak_net_pnl_pct": tr.peak_npnl * 100.0,
+            "peak_pnl_usdt": tr.peak_npnl * notional,
             "trough_npnl": tr.trough_npnl,
             "trough_net_pnl_pct": tr.trough_npnl * 100.0,
+            "trough_pnl_usdt": tr.trough_npnl * notional,
             "trail_floor_net": tr.trail_floor_net,
             "trail_floor_pct": tr.trail_floor_net * 100.0,
+            "lane": tr.lane,
+            "atr_frac": tr.atr_frac,
+            "qty": tr.qty,
+            "initial_qty": tr.initial_qty,
+            "notional_usdt": notional,
+            "initial_notional_usdt": initial_notional,
+            "tp1_done": tr.tp1_done,
+            "realized_net_usdt": tr.realized_net_usdt,
+            "pending_close_fraction": tr.pending_close_fraction,
         }
 
     def on_tick(
@@ -367,6 +417,7 @@ class Engine:
             return "HOLD", None
 
         cfg = self.config
+        adaptive_cfg = cfg.adaptive
         hold_seconds = max(0.0, float(now) - tr.opened_at)
         bd = compute_pnl_breakdown(
             tr.side,
@@ -385,6 +436,7 @@ class Engine:
         tr.net_npnl = npnl
         tr.peak_npnl = max(tr.peak_npnl, npnl)
         tr.trough_npnl = min(tr.trough_npnl, npnl)
+        tr.price_history.append((float(now), px))
 
         # SCRATCH_MAKER: poll is handled by the session manager; here we only
         # enforce the 15s maker deadline and catastrophic protection.
@@ -395,29 +447,109 @@ class Engine:
                 return "CLOSE_MARKET", "TIME_45_MARKET"
             return "SCRATCH_MAKER", None
 
-        # TRAILING_PROFIT: extended runway up to 300s for proven winners.
-        if tr.trailing_active:
-            tr.trail_floor_net = compute_trail_floor_pct(tr.peak_npnl, cfg)
-            if npnl <= tr.trail_floor_net:
-                return "CLOSE_MARKET", "TRAIL"
-            if hold_seconds >= cfg.cap_sec:
-                return "CLOSE_MARKET", "CAP_300"
-            return "TRAILING_PROFIT", None
+        notional = max(0.0, tr.entry_price * tr.qty)
+        initial_notional = max(notional, tr.entry_price * max(tr.initial_qty, tr.qty))
+        ref_price = self._reference_price(tr, float(now), adaptive_cfg.momentum_lookback_sec)
+        momentum = momentum_score(tr.side, tr.entry_price, px, ref_price, tr.atr_frac)
+        snap = TradeSnapshot(
+            side=tr.side,
+            entry_price=tr.entry_price,
+            qty=tr.qty,
+            initial_qty=max(tr.initial_qty, tr.qty),
+            notional_usdt=notional,
+            initial_notional_usdt=initial_notional,
+            hold_seconds=hold_seconds,
+            net_pnl_usdt=bd["net_pnl_usdt"],
+            net_pnl_pct=bd["net_pnl_pct"],
+            gross_pnl_usdt=bd["gross_pnl_usdt"],
+            fees_usdt=bd["fees_usdt"],
+            peak_pnl_usdt=tr.peak_npnl * notional,
+            trough_pnl_usdt=tr.trough_npnl * notional,
+            peak_pct=tr.peak_npnl * 100.0,
+            trough_pct=tr.trough_npnl * 100.0,
+            lane=tr.lane,
+            atr_frac=tr.atr_frac,
+            momentum=momentum,
+            tp1_done=tr.tp1_done,
+            realized_net_usdt=tr.realized_net_usdt,
+        )
+        decision = evaluate_adaptive_exit(snap, adaptive_cfg)
+        tr.pending_close_fraction = (
+            float(decision.close_fraction) if decision.action == "PARTIAL_CLOSE" else 0.0
+        )
 
-        # ARMED_OPEN 0-45s Prove-It window (exact priority order).
-        if npnl <= -cfg.hard_stop_net:
-            return "CLOSE_MARKET", "HARD_STOP"
-        if hold_seconds >= cfg.early_adverse_sec and npnl <= -cfg.early_adverse_net:
-            return "CLOSE_MARKET", "EARLY_ADVERSE_30S"
-        if tr.peak_npnl >= cfg.prove_it_peak_net:
+        if decision.action == "TRAIL_ARMED":
             tr.trailing_active = True
             tr.trail_floor_net = compute_trail_floor_pct(tr.peak_npnl, cfg)
-            return "TRAILING_PROFIT", "PEAK_022_ARMED"
-        if hold_seconds >= cfg.stall_sec and tr.peak_npnl < cfg.stall_peak_below_net:
-            return "CLOSE_MAKER", "NO_FOLLOWTHROUGH_45S"
-        if hold_seconds >= cfg.cap_sec:
-            return "CLOSE_MARKET", "CAP_300"
+            return "TRAILING_PROFIT", decision.reason or "TRAILING_PROFIT"
+        if decision.action == "PARTIAL_CLOSE":
+            return "PARTIAL_CLOSE", decision.reason
+        if decision.action == "CLOSE_MAKER":
+            return "CLOSE_MAKER", decision.reason
+        if decision.action == "CLOSE_MARKET":
+            return "CLOSE_MARKET", decision.reason
         return "HOLD", None
+
+    @staticmethod
+    def _reference_price(tr: _TradeState, now: float, lookback_s: float) -> float | None:
+        if not tr.price_history:
+            return None
+        target = float(now) - max(1.0, float(lookback_s or 10.0))
+        ref: float | None = None
+        for ts, px in tr.price_history:
+            if ts <= target:
+                ref = float(px)
+            else:
+                break
+        if ref is None:
+            # Not enough history yet: use the oldest sample (never the current
+            # price, which would make momentum always zero).
+            ref = float(tr.price_history[0][1])
+        return ref
+
+    def partial_close(
+        self,
+        session_id: str,
+        fraction: float,
+        exit_price: float,
+        now: float,
+        *,
+        exit_is_maker: bool = False,
+    ) -> dict[str, Any] | None:
+        """Realize a fraction of an open trade and keep the remainder running."""
+        tr = self._trades.get(str(session_id))
+        if tr is None:
+            return None
+        frac = max(0.0, min(1.0, float(fraction or 0.0)))
+        close_qty = tr.qty * frac
+        if close_qty <= 0:
+            return None
+        cfg = self.config
+        bd = compute_pnl_breakdown(
+            tr.side,
+            tr.entry_price,
+            float(exit_price or tr.current_price or tr.entry_price),
+            close_qty,
+            taker_fee_pct=cfg.taker_fee_pct,
+            exit_is_maker=bool(exit_is_maker),
+            maker_fee_pct=cfg.maker_fee_pct,
+        )
+        tr.realized_gross_usdt += float(bd["gross_pnl_usdt"])
+        tr.realized_fees_usdt += float(bd["fees_usdt"])
+        tr.realized_net_usdt += float(bd["net_pnl_usdt"])
+        tr.qty = max(0.0, tr.qty - close_qty)
+        tr.tp1_done = True
+        return {
+            "session_id": tr.session_id,
+            "closed_qty": close_qty,
+            "remaining_qty": tr.qty,
+            "exit_price": float(exit_price or tr.current_price or tr.entry_price),
+            "gross_pnl_usdt": float(bd["gross_pnl_usdt"]),
+            "fees_usdt": float(bd["fees_usdt"]),
+            "net_pnl_usdt": float(bd["net_pnl_usdt"]),
+            "realized_net_usdt": tr.realized_net_usdt,
+            "closed_at": float(now),
+        }
 
     def _append_journal(self, row: dict[str, Any]) -> None:
         jpath = self.config.journal_path or _default_journal_path()
@@ -490,8 +622,15 @@ class Engine:
         eff_broker = broker or tr.broker
         eff_symbol = symbol or tr.symbol
 
+        gross_total = float(bd["gross_pnl_usdt"]) + float(tr.realized_gross_usdt)
+        fees_total = float(bd["fees_usdt"]) + float(tr.realized_fees_usdt)
+        net_usdt = float(bd["net_pnl_usdt"]) + float(tr.realized_net_usdt)
+        initial_notional = max(
+            tr.entry_price * max(tr.initial_qty, tr.qty), 1e-9
+        )
+        net_pct_total = (net_usdt / initial_notional) * 100.0
+
         # Update Health Gate, Direction Breaker, Symbol Cooldown
-        net_usdt = bd["net_pnl_usdt"]
         self.health_gate["total_trades"] = int(self.health_gate["total_trades"]) + 1
         self.health_gate["total_net_pnl_usdt"] = round(
             float(self.health_gate["total_net_pnl_usdt"]) + net_usdt, 6
@@ -536,21 +675,25 @@ class Engine:
             "side": tr.side,
             "entry_price": tr.entry_price,
             "exit_price": px,
-            "qty": tr.qty,
+            "qty": tr.initial_qty,
+            "remaining_qty": tr.qty,
             "hold_seconds": hold_s,
             "hold_s": hold_s,
-            "gross_pnl": bd["gross_pnl_usdt"],
-            "fees": bd["fees_usdt"],
+            "gross_pnl": gross_total,
+            "fees": fees_total,
             "net_pnl": net_usdt,
-            "gross_pnl_usdt": bd["gross_pnl_usdt"],
-            "fees_usdt": bd["fees_usdt"],
+            "gross_pnl_usdt": gross_total,
+            "fees_usdt": fees_total,
             "net_pnl_usdt": net_usdt,
-            "net_pnl_pct": bd["net_pnl_pct"],
-            "npnl": bd["npnl"],
+            "net_pnl_pct": net_pct_total,
+            "npnl": net_pct_total / 100.0,
             "peak_net_pnl_pct": peak_pct,
             "peak_npnl_pct": peak_pct,
             "trough_net_pnl_pct": trough_pct,
             "reason": reason,
+            "lane": tr.lane,
+            "tp1_done": tr.tp1_done,
+            "realized_net_usdt": tr.realized_net_usdt,
             "health_gate": dict(self.health_gate),
             "direction_breaker": {k: dict(v) for k, v in self.direction_breaker.items()},
             "symbol_cooldown_until": self.symbol_cooldowns.get(eff_symbol, 0.0),

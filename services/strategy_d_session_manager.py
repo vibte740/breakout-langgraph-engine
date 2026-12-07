@@ -20,6 +20,7 @@ from services.tiny_profit import (
     compute_trail_floor_pct,
     protective_stop_price,
 )
+from services.strategy_d_adaptive_exit import EXTEND_LANE, normalize_lane
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,14 @@ class PositionSession:
     fees_usdt: float = 0.0
     status: SessionStatus = SessionStatus.ARMED_OPEN
     exit_reason: str = ""
+    # -- adaptive exit lane --------------------------------------------
+    exit_lane: str = EXTEND_LANE
+    atr_frac: float = 0.0
+    initial_qty: float = 0.0
+    tp1_done: bool = False
+    realized_net_usdt: float = 0.0
+    llm_hold_until: float = 0.0
+    last_llm_advice_ts: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -117,6 +126,9 @@ class PositionSession:
         d["peak_npnl"] = round(float(self.peak_net_pnl_pct) / 100.0, 6)
         d["peak_npnl_pct"] = round(float(self.peak_net_pnl_pct), 4)
         d["trough_npnl_pct"] = round(float(self.trough_net_pnl_pct), 4)
+        d["lane"] = self.exit_lane
+        d["tp1_done"] = bool(self.tp1_done)
+        d["initial_qty"] = round(float(self.initial_qty or self.qty), 8)
         return d
 
 
@@ -135,6 +147,10 @@ class StrategyDExitExecutor(Protocol):
 
     async def close_market(
         self, session: PositionSession, *, reason: str
+    ) -> dict[str, Any]: ...
+
+    async def close_partial(
+        self, session: PositionSession, *, fraction: float, reason: str
     ) -> dict[str, Any]: ...
 
 
@@ -241,6 +257,23 @@ class ReceiverStrategyDExitExecutor:
             }
         )
 
+    async def close_partial(
+        self, session: PositionSession, *, fraction: float, reason: str
+    ) -> dict[str, Any]:
+        return await self._post(
+            {
+                "action": "CLOSE_PARTIAL",
+                "broker": session.broker,
+                "symbol": session.symbol,
+                "side": session.side,
+                "qty": session.qty,
+                "fraction": max(0.0, min(1.0, float(fraction or 0.0))),
+                "reason": reason,
+                "session_id": session.session_id,
+                "mode": "live",
+            }
+        )
+
 
 def _row_to_session(row: sqlite3.Row) -> PositionSession:
     keys = set(row.keys())
@@ -272,6 +305,13 @@ def _row_to_session(row: sqlite3.Row) -> PositionSession:
         fees_usdt=float(row["fees_usdt"] or 0.0) if "fees_usdt" in keys else 0.0,
         status=_coerce_status(row["status"]),
         exit_reason=str(row["exit_reason"] or ""),
+        exit_lane=normalize_lane(row["exit_lane"] if "exit_lane" in keys else EXTEND_LANE),
+        atr_frac=float(row["atr_frac"] or 0.0) if "atr_frac" in keys else 0.0,
+        initial_qty=float(row["initial_qty"] or 0.0) if "initial_qty" in keys else 0.0,
+        tp1_done=bool(row["tp1_done"]) if "tp1_done" in keys else False,
+        realized_net_usdt=float(row["realized_net_usdt"] or 0.0) if "realized_net_usdt" in keys else 0.0,
+        llm_hold_until=float(row["llm_hold_until"] or 0.0) if "llm_hold_until" in keys else 0.0,
+        last_llm_advice_ts=float(row["last_llm_advice_ts"] or 0.0) if "last_llm_advice_ts" in keys else 0.0,
     )
 
 
@@ -340,7 +380,14 @@ class StrategyDSessionManager:
                     gross_pnl_usdt REAL DEFAULT 0.0,
                     fees_usdt REAL DEFAULT 0.0,
                     status TEXT NOT NULL,
-                    exit_reason TEXT DEFAULT ''
+                    exit_reason TEXT DEFAULT '',
+                    exit_lane TEXT DEFAULT 'extend',
+                    atr_frac REAL DEFAULT 0.0,
+                    initial_qty REAL DEFAULT 0.0,
+                    tp1_done INTEGER DEFAULT 0,
+                    realized_net_usdt REAL DEFAULT 0.0,
+                    llm_hold_until REAL DEFAULT 0.0,
+                    last_llm_advice_ts REAL DEFAULT 0.0
                 )
                 """
             )
@@ -352,6 +399,13 @@ class StrategyDSessionManager:
                 ("trail_floor_pct", "REAL DEFAULT 0.0"),
                 ("gross_pnl_usdt", "REAL DEFAULT 0.0"),
                 ("fees_usdt", "REAL DEFAULT 0.0"),
+                ("exit_lane", "TEXT DEFAULT 'extend'"),
+                ("atr_frac", "REAL DEFAULT 0.0"),
+                ("initial_qty", "REAL DEFAULT 0.0"),
+                ("tp1_done", "INTEGER DEFAULT 0"),
+                ("realized_net_usdt", "REAL DEFAULT 0.0"),
+                ("llm_hold_until", "REAL DEFAULT 0.0"),
+                ("last_llm_advice_ts", "REAL DEFAULT 0.0"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE strategy_d_sessions ADD COLUMN {col_name} {col_def}")
@@ -426,8 +480,9 @@ class StrategyDSessionManager:
                     net_pnl_usdt, net_pnl_pct, peak_net_pnl_pct, trough_net_pnl_pct,
                     exchange_backstop_order_id, maker_exit_order_id, maker_since,
                     backstop_price, trail_floor_pct, gross_pnl_usdt, fees_usdt,
-                    status, exit_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, exit_reason, exit_lane, atr_frac, initial_qty,
+                    tp1_done, realized_net_usdt, llm_hold_until, last_llm_advice_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     entry_price = excluded.entry_price,
                     qty = excluded.qty,
@@ -450,7 +505,14 @@ class StrategyDSessionManager:
                     gross_pnl_usdt = excluded.gross_pnl_usdt,
                     fees_usdt = excluded.fees_usdt,
                     status = excluded.status,
-                    exit_reason = excluded.exit_reason
+                    exit_reason = excluded.exit_reason,
+                    exit_lane = excluded.exit_lane,
+                    atr_frac = excluded.atr_frac,
+                    initial_qty = excluded.initial_qty,
+                    tp1_done = excluded.tp1_done,
+                    realized_net_usdt = excluded.realized_net_usdt,
+                    llm_hold_until = excluded.llm_hold_until,
+                    last_llm_advice_ts = excluded.last_llm_advice_ts
                 """,
                 (
                     sess.session_id,
@@ -480,6 +542,13 @@ class StrategyDSessionManager:
                     sess.fees_usdt,
                     st_val,
                     sess.exit_reason,
+                    normalize_lane(sess.exit_lane),
+                    float(sess.atr_frac or 0.0),
+                    float(sess.initial_qty or sess.qty or 0.0),
+                    1 if sess.tp1_done else 0,
+                    float(sess.realized_net_usdt or 0.0),
+                    float(sess.llm_hold_until or 0.0),
+                    float(sess.last_llm_advice_ts or 0.0),
                 ),
             )
             conn.commit()
@@ -524,6 +593,11 @@ class StrategyDSessionManager:
                 trailing_active=(sess.status == SessionStatus.TRAILING_PROFIT),
                 maker_pending=(sess.status == SessionStatus.SCRATCH_MAKER),
                 maker_since=sess.maker_since,
+                lane=sess.exit_lane,
+                atr_frac=sess.atr_frac,
+                initial_qty=sess.initial_qty or sess.qty,
+                tp1_done=sess.tp1_done,
+                realized_net_usdt=sess.realized_net_usdt,
             )
 
     def _load_open_sessions_from_db(self) -> None:
@@ -551,6 +625,8 @@ class StrategyDSessionManager:
         leverage: int = 5,
         backstop_price: float = 0.0,
         temp_id: str = "",
+        lane: str = EXTEND_LANE,
+        atr_frac: float = 0.0,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(now if now is not None else time.time())
@@ -568,6 +644,8 @@ class StrategyDSessionManager:
             "leverage": int(leverage or 5),
             "backstop_price": float(backstop_price or 0.0) or protective_stop_price(entry_price, side, self.config),
             "opened_at": ts,
+            "lane": normalize_lane(lane),
+            "atr_frac": max(0.0, float(atr_frac or 0.0)),
         }
         self._pending_entries[sid] = entry
         return entry
@@ -590,6 +668,8 @@ class StrategyDSessionManager:
         leverage: int = 5,
         exchange_backstop_order_id: str = "",
         backstop_price: float = 0.0,
+        lane: str = "",
+        atr_frac: float | None = None,
         now: float | None = None,
     ) -> PositionSession:
         ts = float(now if now is not None else time.time())
@@ -609,6 +689,8 @@ class StrategyDSessionManager:
         bd = compute_pnl_breakdown(
             eff_side, entry, entry, eff_qty, taker_fee_pct=self.config.taker_fee_pct
         )
+        eff_lane = normalize_lane(lane or prev.get("lane") or EXTEND_LANE)
+        eff_atr = float(atr_frac if atr_frac is not None else prev.get("atr_frac") or 0.0)
         sess = PositionSession(
             session_id=final_sid,
             strategy="strategy_d",
@@ -633,6 +715,9 @@ class StrategyDSessionManager:
             gross_pnl_usdt=bd["gross_pnl_usdt"],
             fees_usdt=bd["fees_usdt"],
             status=SessionStatus.ARMED_OPEN,
+            exit_lane=eff_lane,
+            atr_frac=max(0.0, eff_atr),
+            initial_qty=eff_qty,
         )
         self.sessions[final_sid] = sess
         self._persist(sess)
@@ -764,6 +849,9 @@ class StrategyDSessionManager:
                 gross_pnl_usdt=bd["gross_pnl_usdt"],
                 fees_usdt=bd["fees_usdt"],
                 status=SessionStatus.ARMED_OPEN,
+                exit_lane=EXTEND_LANE,
+                atr_frac=0.0,
+                initial_qty=qty,
             )
             self.sessions[sid] = sess
             self._persist(sess)
@@ -868,228 +956,446 @@ class StrategyDSessionManager:
         market_service: Any | None = None,
         exit_executor: StrategyDExitExecutor | None = None,
         live_positions: Sequence[Mapping[str, Any]] | None = None,
+        advisor: Any | None = None,
     ) -> list[dict[str, Any]]:
-        actions: list[dict[str, Any]] = []
+        """Tick every active session (orchestrator fallback)."""
         executor = exit_executor or ReceiverStrategyDExitExecutor()
-
-        live_by_key: dict[tuple[str, str], Mapping[str, Any]] | None = None
-        if live_positions is not None:
-            live_by_key = {}
-            for pos in live_positions:
-                qty = float(pos.get("qty") or pos.get("size") or 0.0)
-                if qty <= 0:
-                    continue
-                b = str(pos.get("broker") or "").strip().lower()
-                s = normalize_symbol(pos.get("symbol"))
-                if b and s:
-                    live_by_key[(b, s)] = pos
-
+        live_by_key = self._index_live_positions(live_positions)
+        actions: list[dict[str, Any]] = []
         for sid, sess in list(self.sessions.items()):
-            if sess.status not in {
-                SessionStatus.ARMED_OPEN,
-                SessionStatus.TRAILING_PROFIT,
-                SessionStatus.SCRATCH_MAKER,
-                SessionStatus.CLOSING_MARKET,
-            }:
-                continue
-
-            # SCRATCH_MAKER: poll maker_exit_order_id fill status on the broker
-            if sess.status == SessionStatus.SCRATCH_MAKER and sess.maker_exit_order_id:
-                try:
-                    ord_info = await executor.get_order_status(sess, sess.maker_exit_order_id)
-                except Exception:
-                    ord_info = {}
-                ord_status = str(ord_info.get("order_status") or "").upper()
-                is_flat = (
-                    live_by_key is not None
-                    and live_by_key.get((sess.broker, sess.symbol)) is None
-                    and (now - sess.opened_at) > 5.0
-                )
-                if ord_status == "FILLED" or bool(ord_info.get("filled")) or is_flat:
-                    if sess.exchange_backstop_order_id:
-                        try:
-                            await executor.cancel_orders(sess, [sess.exchange_backstop_order_id])
-                        except Exception:
-                            pass
-                    fill_px = float(
-                        ord_info.get("avg_price")
-                        or breakeven_maker_price(sess.entry_price, sess.side, self.config)
-                    )
-                    realized = await self._finalize_closed(
-                        sess,
-                        prev_status=SessionStatus.SCRATCH_MAKER,
-                        exit_price=fill_px,
-                        reason="TIME_45_MAKER",
-                        now=now,
-                        exit_is_maker=True,
-                    )
-                    actions.append(
-                        {
-                            "session_id": sid,
-                            "action": "MAKER_FILLED",
-                            "status": SessionStatus.CLOSED.value,
-                            "reason": "TIME_45_MAKER",
-                            "net_pnl": round(float(realized.get("net_pnl") or 0.0), 4),
-                        }
-                    )
-                    continue
-
-            live_row = live_by_key.get((sess.broker, sess.symbol)) if live_by_key is not None else None
-            if live_by_key is not None and live_row is None and (now - sess.opened_at) > 5.0:
-                prev_status = sess.status
-                reason = "TIME_45_MAKER" if prev_status == SessionStatus.SCRATCH_MAKER else "EXCHANGE_CLOSED"
-                if sess.exchange_backstop_order_id or sess.maker_exit_order_id:
-                    try:
-                        await executor.cancel_orders(
-                            sess, [sess.exchange_backstop_order_id, sess.maker_exit_order_id]
-                        )
-                    except Exception:
-                        pass
-                await self._finalize_closed(
-                    sess,
-                    prev_status=prev_status,
-                    exit_price=sess.current_price or sess.entry_price,
-                    reason=reason,
-                    now=now,
-                    exit_is_maker=(prev_status == SessionStatus.SCRATCH_MAKER),
-                )
-                actions.append(
-                    {
-                        "session_id": sid,
-                        "action": "CLOSED_ON_EXCHANGE",
-                        "status": SessionStatus.CLOSED.value,
-                        "reason": reason,
-                    }
-                )
-                continue
-
-            # CLOSING_MARKET retry: a failed close must never abandon a naked
-            # position, so retry cancel + reduce-only market close every tick.
-            if sess.status == SessionStatus.CLOSING_MARKET:
-                retry_price = 0.0
-                if live_row is not None:
-                    retry_price = float(live_row.get("mark_price") or 0.0)
-                retry_reason = str(sess.exit_reason or "CLOSE_RETRY")
-                await self._attempt_market_close(
-                    sess,
-                    executor=executor,
-                    reason=retry_reason,
-                    now=now,
-                    current_price=retry_price or sess.current_price or sess.entry_price,
-                    actions=actions,
-                )
-                continue
-
-            current_price = 0.0
-            if live_row is not None:
-                current_price = float(live_row.get("mark_price") or 0.0)
-            if current_price <= 0 and market_service is not None:
-                try:
-                    tob = await market_service.fetch_top_of_book(sess.symbol, exchange_id=sess.broker)
-                    if isinstance(tob, dict) and float(tob.get("mid") or 0.0) > 0:
-                        current_price = float(tob["mid"])
-                except Exception:
-                    current_price = 0.0
-            if current_price <= 0 and market_service is not None and hasattr(market_service, "fetch_last_price"):
-                try:
-                    current_price = float(
-                        await market_service.fetch_last_price(sess.symbol, exchange_id=sess.broker) or 0.0
-                    )
-                except Exception:
-                    current_price = 0.0
-            if current_price <= 0:
-                current_price = sess.current_price or sess.entry_price
-            if current_price <= 0:
-                continue
-
-            decision, reason = self.engine.on_tick(now, sid, current_price)
-            metrics = self.engine.get_metrics(sid)
-            if metrics:
-                sess.last_tick_at = now
-                sess.hold_seconds = metrics["hold_seconds"]
-                sess.current_price = metrics["current_price"]
-                sess.gross_pnl_usdt = metrics["gross_pnl_usdt"]
-                sess.fees_usdt = metrics["fees_usdt"]
-                sess.net_pnl_usdt = metrics["net_pnl_usdt"]
-                sess.net_pnl_pct = metrics["net_pnl_pct"]
-                sess.peak_net_pnl_pct = metrics["peak_net_pnl_pct"]
-                sess.trough_net_pnl_pct = metrics["trough_net_pnl_pct"]
-                sess.trail_floor_pct = metrics["trail_floor_pct"]
-
-            if decision == "TRAILING_PROFIT" and sess.status == SessionStatus.ARMED_OPEN:
-                prev_status = sess.status
-                sess.status = SessionStatus.TRAILING_PROFIT
-                sess.trail_floor_pct = (
-                    compute_trail_floor_pct(sess.peak_net_pnl_pct / 100.0, self.config) * 100.0
-                )
-                self._persist(sess)
-                self._log_transition(sess, prev_status, SessionStatus.TRAILING_PROFIT, "PEAK_022_ARMED")
-                actions.append(
-                    {
-                        "session_id": sid,
-                        "action": "STATE_TRANSITION",
-                        "status": SessionStatus.TRAILING_PROFIT.value,
-                        "peak_net_pnl_pct": round(sess.peak_net_pnl_pct, 4),
-                        "trail_floor_pct": round(sess.trail_floor_pct, 4),
-                    }
-                )
-                continue
-
-            if decision == "CLOSE_MAKER" and sess.status == SessionStatus.ARMED_OPEN and reason:
-                maker_px = breakeven_maker_price(sess.entry_price, sess.side, self.config)
-                try:
-                    res = await executor.place_maker_exit(sess, limit_price=maker_px, reason=reason)
-                except Exception as exc:
-                    res = {"ok": False, "error": str(exc)}
-                if res.get("ok"):
-                    prev_status = sess.status
-                    sess.maker_exit_order_id = str(res.get("order_id") or "")
-                    sess.maker_since = float(now)
-                    sess.exit_reason = reason
-                    sess.status = SessionStatus.SCRATCH_MAKER
-                    self.engine.mark_maker_pending(sid, now)
-                    self._persist(sess)
-                    self._log_transition(sess, prev_status, SessionStatus.SCRATCH_MAKER, reason)
-                    actions.append(
-                        {
-                            "session_id": sid,
-                            "action": "CLOSE_MAKER",
-                            "status": SessionStatus.SCRATCH_MAKER.value,
-                            "reason": reason,
-                            "limit_price": maker_px,
-                            "order_id": sess.maker_exit_order_id,
-                        }
-                    )
-                else:
-                    self._persist(sess)
-                continue
-
-            if decision == "CLOSE_MARKET" and reason:
-                prev_status = sess.status
-                # SCRATCH_MAKER -> CLOSING_MARKET must cancel the resting maker
-                # leg before the reduce-only market order is sent.
-                if prev_status == SessionStatus.SCRATCH_MAKER and sess.maker_exit_order_id:
-                    try:
-                        await executor.cancel_orders(sess, [sess.maker_exit_order_id])
-                    except Exception:
-                        pass
-                sess.status = SessionStatus.CLOSING_MARKET
-                sess.exit_reason = reason
-                self._persist(sess)
-                self._log_transition(sess, prev_status, SessionStatus.CLOSING_MARKET, reason)
-                await self._attempt_market_close(
-                    sess,
-                    executor=executor,
-                    reason=reason,
-                    now=now,
-                    current_price=current_price,
-                    actions=actions,
-                )
-                continue
-
-            self._persist(sess)
-
+            await self._tick_session(
+                sess,
+                sid,
+                now,
+                live_by_key=live_by_key,
+                executor=executor,
+                market_service=market_service,
+                actions=actions,
+                advisor=advisor,
+            )
         return actions
+
+    async def tick_one(
+        self,
+        session_id: str,
+        now: float,
+        *,
+        market_service: Any | None = None,
+        exit_executor: StrategyDExitExecutor | None = None,
+        live_positions: Sequence[Mapping[str, Any]] | None = None,
+        advisor: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """Tick exactly one per-position session (the 1s LangGraph session node).
+
+        Each open position owns a dedicated ``session_id`` and its own tick
+        invocation, so a slow exchange call for one symbol can never delay the
+        exit of another.
+        """
+        sid = str(session_id)
+        sess = self.sessions.get(sid)
+        if sess is None:
+            return []
+        executor = exit_executor or ReceiverStrategyDExitExecutor()
+        live_by_key = self._index_live_positions(live_positions)
+        actions: list[dict[str, Any]] = []
+        await self._tick_session(
+            sess,
+            sid,
+            now,
+            live_by_key=live_by_key,
+            executor=executor,
+            market_service=market_service,
+            actions=actions,
+            advisor=advisor,
+        )
+        return actions
+
+    @staticmethod
+    def _index_live_positions(
+        live_positions: Sequence[Mapping[str, Any]] | None,
+    ) -> dict[tuple[str, str], Mapping[str, Any]] | None:
+        if live_positions is None:
+            return None
+        out: dict[tuple[str, str], Mapping[str, Any]] = {}
+        for pos in live_positions:
+            qty = float(pos.get("qty") or pos.get("size") or 0.0)
+            if qty <= 0:
+                continue
+            b = str(pos.get("broker") or "").strip().lower()
+            s = normalize_symbol(pos.get("symbol"))
+            if b and s:
+                out[(b, s)] = pos
+        return out
+
+    async def _tick_session(
+        self,
+        sess: PositionSession,
+        sid: str,
+        now: float,
+        *,
+        live_by_key: dict[tuple[str, str], Mapping[str, Any]] | None,
+        executor: StrategyDExitExecutor,
+        market_service: Any | None,
+        actions: list[dict[str, Any]],
+        advisor: Any | None = None,
+    ) -> None:
+        if sess.status not in {
+            SessionStatus.ARMED_OPEN,
+            SessionStatus.TRAILING_PROFIT,
+            SessionStatus.SCRATCH_MAKER,
+            SessionStatus.CLOSING_MARKET,
+        }:
+            return
+
+        # SCRATCH_MAKER: poll maker_exit_order_id fill status on the broker
+        if sess.status == SessionStatus.SCRATCH_MAKER and sess.maker_exit_order_id:
+            try:
+                ord_info = await executor.get_order_status(sess, sess.maker_exit_order_id)
+            except Exception:
+                ord_info = {}
+            ord_status = str(ord_info.get("order_status") or "").upper()
+            is_flat = (
+                live_by_key is not None
+                and live_by_key.get((sess.broker, sess.symbol)) is None
+                and (now - sess.opened_at) > 5.0
+            )
+            if ord_status == "FILLED" or bool(ord_info.get("filled")) or is_flat:
+                if sess.exchange_backstop_order_id:
+                    try:
+                        await executor.cancel_orders(sess, [sess.exchange_backstop_order_id])
+                    except Exception:
+                        pass
+                fill_px = float(
+                    ord_info.get("avg_price")
+                    or breakeven_maker_price(sess.entry_price, sess.side, self.config)
+                )
+                fill_reason = (
+                    "STAGNATION_MAKER"
+                    if str(sess.exit_reason) == "STAGNATION_90S"
+                    else "TIME_45_MAKER"
+                )
+                realized = await self._finalize_closed(
+                    sess,
+                    prev_status=SessionStatus.SCRATCH_MAKER,
+                    exit_price=fill_px,
+                    reason=fill_reason,
+                    now=now,
+                    exit_is_maker=True,
+                )
+                actions.append(
+                    {
+                        "session_id": sid,
+                        "action": "MAKER_FILLED",
+                        "status": SessionStatus.CLOSED.value,
+                        "reason": fill_reason,
+                        "net_pnl": round(float(realized.get("net_pnl") or 0.0), 4),
+                    }
+                )
+                return
+
+        live_row = live_by_key.get((sess.broker, sess.symbol)) if live_by_key is not None else None
+        if live_by_key is not None and live_row is None and (now - sess.opened_at) > 5.0:
+            prev_status = sess.status
+            reason = (
+                "STAGNATION_MAKER"
+                if prev_status == SessionStatus.SCRATCH_MAKER and str(sess.exit_reason) == "STAGNATION_90S"
+                else ("TIME_45_MAKER" if prev_status == SessionStatus.SCRATCH_MAKER else "EXCHANGE_CLOSED")
+            )
+            if sess.exchange_backstop_order_id or sess.maker_exit_order_id:
+                try:
+                    await executor.cancel_orders(
+                        sess, [sess.exchange_backstop_order_id, sess.maker_exit_order_id]
+                    )
+                except Exception:
+                    pass
+            await self._finalize_closed(
+                sess,
+                prev_status=prev_status,
+                exit_price=sess.current_price or sess.entry_price,
+                reason=reason,
+                now=now,
+                exit_is_maker=(prev_status == SessionStatus.SCRATCH_MAKER),
+            )
+            actions.append(
+                {
+                    "session_id": sid,
+                    "action": "CLOSED_ON_EXCHANGE",
+                    "status": SessionStatus.CLOSED.value,
+                    "reason": reason,
+                }
+            )
+            return
+
+        # CLOSING_MARKET retry: a failed close must never abandon a naked
+        # position, so retry cancel + reduce-only market close every tick.
+        if sess.status == SessionStatus.CLOSING_MARKET:
+            retry_price = 0.0
+            if live_row is not None:
+                retry_price = float(live_row.get("mark_price") or 0.0)
+            retry_reason = str(sess.exit_reason or "CLOSE_RETRY")
+            await self._attempt_market_close(
+                sess,
+                executor=executor,
+                reason=retry_reason,
+                now=now,
+                current_price=retry_price or sess.current_price or sess.entry_price,
+                actions=actions,
+            )
+            return
+
+        current_price = 0.0
+        if live_row is not None:
+            current_price = float(live_row.get("mark_price") or 0.0)
+        if current_price <= 0 and market_service is not None:
+            try:
+                tob = await market_service.fetch_top_of_book(sess.symbol, exchange_id=sess.broker)
+                if isinstance(tob, dict) and float(tob.get("mid") or 0.0) > 0:
+                    current_price = float(tob["mid"])
+            except Exception:
+                current_price = 0.0
+        if current_price <= 0 and market_service is not None and hasattr(market_service, "fetch_last_price"):
+            try:
+                current_price = float(
+                    await market_service.fetch_last_price(sess.symbol, exchange_id=sess.broker) or 0.0
+                )
+            except Exception:
+                current_price = 0.0
+        if current_price <= 0:
+            current_price = sess.current_price or sess.entry_price
+        if current_price <= 0:
+            return
+
+        decision, reason = self.engine.on_tick(now, sid, current_price)
+        metrics = self.engine.get_metrics(sid)
+        if metrics:
+            sess.last_tick_at = now
+            sess.hold_seconds = float(metrics["hold_seconds"])
+            sess.current_price = float(metrics["current_price"])
+            sess.gross_pnl_usdt = float(metrics["gross_pnl_usdt"])
+            sess.fees_usdt = float(metrics["fees_usdt"])
+            sess.net_pnl_usdt = float(metrics["net_pnl_usdt"])
+            sess.net_pnl_pct = float(metrics["net_pnl_pct"])
+            sess.peak_net_pnl_pct = float(metrics["peak_net_pnl_pct"])
+            sess.trough_net_pnl_pct = float(metrics["trough_net_pnl_pct"])
+            sess.trail_floor_pct = float(metrics["trail_floor_pct"])
+            sess.exit_lane = normalize_lane(metrics.get("lane") or sess.exit_lane)
+            sess.atr_frac = float(metrics.get("atr_frac") or sess.atr_frac or 0.0)
+            sess.initial_qty = float(metrics.get("initial_qty") or sess.initial_qty or sess.qty)
+            sess.tp1_done = bool(metrics.get("tp1_done", sess.tp1_done))
+            sess.realized_net_usdt = float(
+                metrics.get("realized_net_usdt") or sess.realized_net_usdt or 0.0
+            )
+
+        # The DeepSeek advisor may only soften a *soft* exit; hard stops and the
+        # 300s cap always execute. It is throttled per session and bounded by a
+        # short grace window so it can never hold a losing position forever.
+        if advisor is not None and reason:
+            decision, reason = await self._apply_llm_advice(
+                sess, decision, reason, now, advisor
+            )
+
+        if decision == "TRAILING_PROFIT" and sess.status == SessionStatus.ARMED_OPEN:
+            prev_status = sess.status
+            sess.status = SessionStatus.TRAILING_PROFIT
+            sess.trail_floor_pct = (
+                compute_trail_floor_pct(sess.peak_net_pnl_pct / 100.0, self.config) * 100.0
+            )
+            self._persist(sess)
+            self._log_transition(
+                sess, prev_status, SessionStatus.TRAILING_PROFIT, reason or "TRAIL_ARMED"
+            )
+            actions.append(
+                {
+                    "session_id": sid,
+                    "action": "STATE_TRANSITION",
+                    "status": SessionStatus.TRAILING_PROFIT.value,
+                    "reason": reason or "TRAIL_ARMED",
+                    "peak_net_pnl_pct": round(sess.peak_net_pnl_pct, 4),
+                    "trail_floor_pct": round(sess.trail_floor_pct, 4),
+                }
+            )
+            return
+
+        if decision == "PARTIAL_CLOSE" and reason:
+            fraction = float(
+                (metrics or {}).get("pending_close_fraction")
+                or self.config.adaptive.tp1_close_fraction
+            )
+            await self._attempt_partial_close(
+                sess,
+                executor=executor,
+                fraction=fraction,
+                reason=reason,
+                now=now,
+                current_price=current_price,
+                actions=actions,
+            )
+            return
+
+        if decision == "CLOSE_MAKER" and sess.status in {
+            SessionStatus.ARMED_OPEN,
+            SessionStatus.TRAILING_PROFIT,
+        } and reason:
+            maker_px = breakeven_maker_price(sess.entry_price, sess.side, self.config)
+            try:
+                res = await executor.place_maker_exit(sess, limit_price=maker_px, reason=reason)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            if res.get("ok"):
+                prev_status = sess.status
+                sess.maker_exit_order_id = str(res.get("order_id") or "")
+                sess.maker_since = float(now)
+                sess.exit_reason = reason
+                sess.status = SessionStatus.SCRATCH_MAKER
+                self.engine.mark_maker_pending(sid, now)
+                self._persist(sess)
+                self._log_transition(sess, prev_status, SessionStatus.SCRATCH_MAKER, reason)
+                actions.append(
+                    {
+                        "session_id": sid,
+                        "action": "CLOSE_MAKER",
+                        "status": SessionStatus.SCRATCH_MAKER.value,
+                        "reason": reason,
+                        "limit_price": maker_px,
+                        "order_id": sess.maker_exit_order_id,
+                    }
+                )
+            else:
+                self._persist(sess)
+            return
+
+        if decision == "CLOSE_MARKET" and reason:
+            prev_status = sess.status
+            # SCRATCH_MAKER -> CLOSING_MARKET must cancel the resting maker
+            # leg before the reduce-only market order is sent.
+            if prev_status == SessionStatus.SCRATCH_MAKER and sess.maker_exit_order_id:
+                try:
+                    await executor.cancel_orders(sess, [sess.maker_exit_order_id])
+                except Exception:
+                    pass
+            sess.status = SessionStatus.CLOSING_MARKET
+            sess.exit_reason = reason
+            self._persist(sess)
+            self._log_transition(sess, prev_status, SessionStatus.CLOSING_MARKET, reason)
+            await self._attempt_market_close(
+                sess,
+                executor=executor,
+                reason=reason,
+                now=now,
+                current_price=current_price,
+                actions=actions,
+            )
+            return
+
+        self._persist(sess)
+
+    async def _apply_llm_advice(
+        self,
+        sess: PositionSession,
+        decision: str,
+        reason: str,
+        now: float,
+        advisor: Any,
+    ) -> tuple[str, str]:
+        from services.strategy_d_adaptive_exit import HARD_EXIT_REASONS, SOFT_EXIT_REASONS
+
+        if reason not in SOFT_EXIT_REASONS:
+            return decision, reason
+        if now < float(sess.llm_hold_until or 0.0):
+            return "HOLD", reason
+        if now - float(sess.last_llm_advice_ts or 0.0) < 15.0:
+            return decision, reason
+        sess.last_llm_advice_ts = now
+        try:
+            advice = await advisor.advise(sess, reason=reason, now=now)
+        except Exception:
+            advice = None
+        if not isinstance(advice, dict):
+            return decision, reason
+        action = str(advice.get("action") or "").strip().upper()
+        confidence = float(advice.get("confidence") or 0.0)
+        if action == "HOLD" and confidence >= 0.6:
+            sess.llm_hold_until = now + 30.0
+            self._persist(sess)
+            logger.info(
+                "STRATEGY_D_LLM_HOLD | %s | reason=%s confidence=%.2f hold_until=+30s",
+                sess.session_id,
+                reason,
+                confidence,
+            )
+            return "HOLD", reason
+        if action == "PARTIAL":
+            return "PARTIAL_CLOSE", f"{reason}_LLM_PARTIAL"
+        if action == "CLOSE":
+            return "CLOSE_MARKET", f"{reason}_LLM_CLOSE"
+        return decision, reason
+
+    async def _attempt_partial_close(
+        self,
+        sess: PositionSession,
+        *,
+        executor: StrategyDExitExecutor,
+        fraction: float,
+        reason: str,
+        now: float,
+        current_price: float,
+        actions: list[dict[str, Any]],
+    ) -> None:
+        frac = max(0.05, min(0.95, float(fraction or 0.0)))
+        try:
+            res = await executor.close_partial(sess, fraction=frac, reason=reason)
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        closed_qty = float(res.get("closed_qty") or 0.0)
+        if res.get("ok") and closed_qty > 0:
+            actual_fraction = closed_qty / max(float(sess.qty or 0.0), 1e-9)
+            exit_px = float(res.get("avg_price") or current_price or sess.current_price)
+            realized = self.engine.partial_close(
+                sess.session_id, actual_fraction, exit_px, now
+            )
+            metrics = self.engine.get_metrics(sess.session_id) or {}
+            sess.qty = float(metrics.get("qty") or max(0.0, sess.qty - closed_qty))
+            sess.notional_usdt = max(0.0, sess.entry_price * sess.qty)
+            sess.tp1_done = True
+            sess.realized_net_usdt = float(
+                (realized or {}).get("realized_net_usdt") or sess.realized_net_usdt
+            )
+            sess.net_pnl_usdt = float(metrics.get("net_pnl_usdt") or sess.net_pnl_usdt)
+            sess.net_pnl_pct = float(metrics.get("net_pnl_pct") or sess.net_pnl_pct)
+            sess.last_tick_at = now
+            self._persist(sess)
+            actions.append(
+                {
+                    "session_id": sess.session_id,
+                    "action": "PARTIAL_CLOSE",
+                    "status": sess.status.value,
+                    "reason": reason,
+                    "closed_qty": round(closed_qty, 10),
+                    "remaining_qty": round(sess.qty, 10),
+                    "realized_net_usdt": round(sess.realized_net_usdt, 4),
+                }
+            )
+            logger.info(
+                "STRATEGY_D_PARTIAL_CLOSE | %s | reason=%s closed_qty=%.8f remaining=%.8f realized_net=%+.4f",
+                sess.session_id,
+                reason,
+                closed_qty,
+                sess.qty,
+                sess.realized_net_usdt,
+            )
+            return
+
+        sess.last_tick_at = now
+        self._persist(sess)
+        actions.append(
+            {
+                "session_id": sess.session_id,
+                "action": "PARTIAL_CLOSE_RETRY",
+                "status": sess.status.value,
+                "reason": reason,
+                "error": str(res.get("error") or "partial_not_filled"),
+            }
+        )
 
 
 _DEFAULT_MANAGER: StrategyDSessionManager | None = None

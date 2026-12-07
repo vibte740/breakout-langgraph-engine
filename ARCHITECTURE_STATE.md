@@ -214,6 +214,49 @@ a2a_escalation_cooldown_seconds                default 600.0
 a2a_escalation_timeout_seconds                 default 3.0
 ```
 
+## 6.1 Strategy D adaptive exit sessions (LLM-gated)
+
+Strategy D entries are tagged by the DeepSeek selection pass with an exit
+**lane** (`grab` or `extend`) plus `atr_frac`. When DeepSeek is unavailable or
+over budget, `services.strategy_d_adaptive_exit.resolve_lane()` derives the
+lane deterministically from ATR and setup score, so the lane is never missing.
+
+Each open position is one `StrategyDSessionManager` session
+(`session_id = {broker}:{symbol}:{order_id}`) advanced by its own LangGraph
+node, `strategy_d_position_session_node`, every **1s** (`graph/workflow.py`
+`_strategy_d_session_loop`). A slow exchange call for one symbol cannot delay
+another symbol's exit. The one-shot `strategy_d_session_monitor_node` (`tick_all`)
+remains as an orchestrator fallback.
+
+Exit decisions come from `services/strategy_d_adaptive_exit.py`
+(`evaluate_adaptive_exit`), which is pure and testable:
+
+- **grab**: close on `net_pnl_usdt >= $0.01` **or** `net_pnl_pct >= 0.01%`
+  (`POSITIVE_SCALP_GRAB`); cut if still negative at `hold >= 5s`
+  (`ADVERSE_5S_CUT`).
+- **extend**: TP1 at `hold >= 30s`, where the target is derived from notional,
+  round-trip taker fees, an explicit slippage allowance, and the ATR-implied
+  move over the hold window — never a fixed per-trade dollar number. Strong
+  momentum closes 50% and keeps the rest (`TP1_PARTIAL_EXTEND`); otherwise the
+  whole position is taken (`TP1_FULL`). The remainder trails an adaptive floor
+  (`max(initial_floor, 0.5 * peak)`), with a peak-to-current drawdown guard
+  (`TRAIL_PROTECT` / `PEAK_DRAWDOWN`). Stagnation `90s`, weak momentum `120s`
+  and the unconditional `300s` cap guarantee an exit.
+- Hard stop (`fees + slippage` floor) and the `300s` cap always execute and
+  are never overridden by the LLM.
+
+`services/strategy_d_exit_advisor.py` is the DeepSeek soft-exit advisor. It is
+consulted only on soft exits (`TP1_*`, `TRAIL_PROTECT`, `PEAK_DRAWDOWN`,
+`STAGNATION_90S`, `WEAK_MOMENTUM_120S`), is bounded to 3s, may return
+`HOLD | PARTIAL | CLOSE`, and fails open to the deterministic decision. A HOLD
+answer grants at most a 30s grace window and is throttled to one call per 15s
+per session.
+
+The receiver side (`app/main.py` `_strategy_d_exit_sync`) implements
+`CLOSE_PARTIAL`: a reduce-only market close of a fraction of the live position
+that deliberately leaves the resting reduce-only SL/TP legs in place to protect
+the remainder.
+
 ## 7. Telemetry / UI
 
 `services/live_telemetry.py` exposes:

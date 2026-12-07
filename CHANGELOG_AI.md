@@ -5,6 +5,57 @@ Human- and AI-readable. Update this file in the same change as the code.
 
 ---
 
+## 2026-12-07 — v1.6.6 — Strategy D adaptive LLM-gated scalping exit engine
+
+### Why
+
+Strategy D used fixed dollar/percent thresholds for every position, which
+under-earns on clean momentum and gives back profit on fading moves. The exit
+must combine net PnL in USDT, PnL relative to notional, fees + slippage,
+ATR-implied movement and peak-to-current drawdown, and DeepSeek must be able
+to tag each entry as a fast `grab` or a runner `extend`.
+
+### Changed
+
+- New `services/strategy_d_adaptive_exit.py` (pure, no I/O):
+  `AdaptiveExitConfig` (all env-overridable), `TradeSnapshot`,
+  `adaptive_targets()`, `evaluate_adaptive_exit()`, `momentum_score()`,
+  `resolve_lane()` / `normalize_lane()`. Deterministic lanes:
+  `grab` (close at `>= $0.01` or `>= 0.01%` net; cut if negative at 5s) and
+  `extend` (adaptive TP1 at 30s, 50% partial on strong momentum, adaptive
+  trailing, 90s stagnation, 120s weak momentum, 300s cap, fee+slippage hard
+  stop).
+- `services/tiny_profit.py`: `TinyProfitConfig.adaptive`, lane /
+  ATR / initial-qty / TP1 / realized-PnL state, per-tick price history and
+  momentum, `partial_close()`, and an adaptive `on_tick` that returns
+  `HOLD | TRAILING_PROFIT | PARTIAL_CLOSE | CLOSE_MAKER | CLOSE_MARKET`.
+- `services/strategy_d_session_manager.py`: persists lane/ATR/TP1/realized
+  fields (with SQLite migration), adds `tick_one()` for the per-position node,
+  `_tick_session()` (shared with `tick_all`), `_attempt_partial_close()`, an
+  `advisor` hook for soft exits, and a `close_partial()` executor method.
+- `services/strategy_d_exit_advisor.py` (new): timeout-bounded DeepSeek
+  `HOLD | PARTIAL | CLOSE` soft-exit advisor, fail-open to deterministic.
+- `graph/nodes.py`: new `strategy_d_position_session_node` (one session per
+  invocation). `graph/workflow.py`: the 1s loop now fetches live positions
+  once and runs one node per active session instead of `tick_all`.
+- `services/position_checker.py`: DeepSeek selection prompt returns
+  `lane` + `confidence`; deterministic fast ticks derive the lane from ATR and
+  score; lane/ATR flow through `strategy_detail`, `begin_pending_entry` and
+  `activate_session`.
+- Receiver `app/main.py`: `CLOSE_PARTIAL` action performs a reduce-only market
+  close of a fraction while keeping the resting SL/TP for the remainder.
+
+### Tests
+
+- New `tests/test_strategy_d_adaptive_exit.py` (lane/target/precedence
+  branches) and a rewritten `tests/test_strategy_d_session_manager.py`
+  (grab, extend TP1 partial + trailing + drawdown, stagnation maker, early
+  adverse, hard stop, 300s cap, per-position node isolation).
+- Full engine suite: `443 passed`, same 3 pre-existing unrelated failures
+  (`test_cross_broker_guards`, two `test_hourly_policy_guards`).
+
+---
+
 ## 2026-12-07 — v1.6.4 — Strategy D 2-gate + weighted setup score (no 100% rejection)
 
 ### Why

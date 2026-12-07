@@ -100,19 +100,25 @@ empty, so you receive a live 1m/5m candidate list that already passed:
 close vs EMA9/EMA21 alignment, RSI, spread <= 0.15% and RVOL >= 0.70.
 
 Choose the best 3-5 directional setups (LONG or SHORT) that fit the funded
-broker headroom. Answer with STRICT JSON only:
+broker headroom and tag each one with its exit lane. Answer with STRICT JSON
+only:
 {"setups":[{"symbol":"<TICKER>","side":"LONG"|"SHORT",
-  "broker":"binance"|"bybit"|"okx","reason":"<short>"}],"reason":"<short>"}
+  "broker":"binance"|"bybit"|"okx","lane":"grab"|"extend",
+  "confidence":0.0-1.0,"reason":"<short>"}],"reason":"<short>"}
 
-Rules:
+Lane rules (this decides how the position is managed after entry):
+- "grab": choppy/low-ATR/weak setup. Take the first small positive PnL
+  (+$0.01 net or +0.01%) and cut immediately if still negative at 5s.
+- "extend": clean momentum/ATR expansion. Let it run: TP1 partial at the
+  adaptive target (fees + slippage + ATR based), then trail the remainder.
+
+Other rules:
 - Only use symbols from the provided candidate list; never invent a symbol.
 - Only use a broker whose available balance is >= 2.50 USDT.
 - Return at most the requested max_new_setups and never duplicate a symbol.
 - Prefer clean EMA alignment, strong RVOL and tight spread.
-- Positions are fee-aware profit-locked after 60s and force-closed at 300s:
-  favour immediate, liquid moves.
-- If unsure, return fewer setups; never return an empty list if candidates
-  exist."""
+- If unsure, use "grab" with lower confidence; never return an empty list if
+  candidates exist."""
 
 
 def _data_dir() -> Path:
@@ -1893,12 +1899,30 @@ class PositionChecker:
         target: int,
         max_entries: int,
     ) -> tuple[list[dict[str, Any]], str]:
+        from services.strategy_d_adaptive_exit import normalize_lane, resolve_lane
+
+        def _atr_frac(row: Mapping[str, Any]) -> float:
+            raw = row.get("atr_percentage")
+            if raw is None:
+                raw = row.get("atr_pct")
+            try:
+                val = float(raw or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+            return max(0.0, val / 100.0)
+
+        def _lane_for(row: Mapping[str, Any]) -> str:
+            return resolve_lane(_atr_frac(row), float(row.get("score") or 0.0))
+
         llm = self._get_llm()
         deterministic = [
             {
                 "symbol": str(row.get("symbol") or "").upper(),
                 "side": str(row.get("side") or "").upper(),
                 "broker": "",
+                "lane": _lane_for(row),
+                "atr_frac": _atr_frac(row),
+                "confidence": 0.5,
                 "reason": (
                     f"deterministic ema9/21+rsi={row.get('rsi')} "
                     f"rvol={row.get('rvol')} spread={row.get('spread_pct')}"
@@ -1920,6 +1944,7 @@ class PositionChecker:
                 "rsi": row.get("rsi"),
                 "rvol": row.get("rvol"),
                 "spread_pct": row.get("spread_pct"),
+                "atr_pct": row.get("atr_percentage") or row.get("atr_pct"),
                 "score": row.get("score"),
             }
             for row in candidates[: max(1, int(getattr(self.settings, "position_checker_llm_max_candidates", 8) or 8))]
@@ -1977,11 +2002,20 @@ class PositionChecker:
             if side not in {"LONG", "SHORT"}:
                 continue
             seen.add(sym)
+            src_row = by_symbol[sym]
+            lane = normalize_lane(row.get("lane"))
+            try:
+                confidence = float(row.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
             selected.append(
                 {
                     "symbol": sym,
                     "side": side,
                     "broker": str(row.get("broker") or "").strip().lower(),
+                    "lane": lane,
+                    "atr_frac": _atr_frac(src_row),
+                    "confidence": max(0.0, min(1.0, confidence)),
                     "reason": str(row.get("reason") or "llm_selected")[:240],
                     "source": "llm",
                 }
@@ -2088,6 +2122,22 @@ class PositionChecker:
             str(setup.get("source") or "") == "strategy_d_1m"
             or str(setup.get("strategy_id") or "").lower() == "strategy_d"
         )
+        from services.strategy_d_adaptive_exit import normalize_lane, resolve_lane
+
+        try:
+            atr_frac = float(setup.get("atr_frac") or 0.0)
+        except (TypeError, ValueError):
+            atr_frac = 0.0
+        if atr_frac <= 0:
+            try:
+                atr_frac = max(0.0, float(setup.get("atr_percentage") or 0.0) / 100.0)
+            except (TypeError, ValueError):
+                atr_frac = 0.0
+        exit_lane = (
+            normalize_lane(setup.get("lane"))
+            if setup.get("lane")
+            else resolve_lane(atr_frac, float(setup.get("score") or 0.0))
+        )
         market_cap = f(setup.get("market_cap_usd"), 0.0)
         if not is_strategy_d and bool(getattr(self.settings, "position_checker_require_market_cap", True)) and market_cap <= 500_000_000.0:
             return {"ok": False, "error": "market_cap_unverified"}
@@ -2173,10 +2223,13 @@ class PositionChecker:
             "market_cap_usd": f(setup.get("market_cap_usd"), 0.0),
             "strategy_detail": (
                 f"zero_idle_live|{setup.get('source', 'deterministic')}|"
+                f"lane={exit_lane}|atr={atr_frac * 100.0:.3f}%|"
                 f"score={setup.get('score', '-')}|rsi={setup.get('rsi', '-')}|"
                 f"rvol={setup.get('rvol', '-')}|spread={setup.get('spread_pct', '-')}|"
                 f"{str(setup.get('reason') or '')[:120]}"
             ),
+            "exit_lane": exit_lane,
+            "atr_pct": round(atr_frac * 100.0, 6),
             "spread_pct": f(setup.get("spread_pct"), 0.0),
             "volume_24h_usd": f(setup.get("quote_volume_24h"), 0.0),
             "setup_type": "zero_idle_live" if is_strategy_d else "position_checker_live",
@@ -2212,6 +2265,8 @@ class PositionChecker:
                     leverage=leverage,
                     backstop_price=sl_price,
                     temp_id=str(payload.get("signal_id") or bucket),
+                    lane=exit_lane,
+                    atr_frac=atr_frac,
                     now=now,
                 )
             except Exception as _sd_exc:
@@ -2285,6 +2340,8 @@ class PositionChecker:
                     leverage=leverage,
                     exchange_backstop_order_id=backstop_oid,
                     backstop_price=f(body.get("sl"), sl_price),
+                    lane=exit_lane,
+                    atr_frac=atr_frac,
                     now=time.time(),
                 )
             except Exception as _sd_act_exc:
@@ -2444,19 +2501,34 @@ class PositionChecker:
             self._last_audit_ts = now
             result.llm_selection = source
         else:
-            selected = [
-                {
-                    "symbol": row["symbol"],
-                    "side": row["side"],
-                    "broker": "",
-                    "reason": (
-                        f"deterministic ema9/21+rsi={row.get('rsi')} "
-                        f"rvol={row.get('rvol')}"
-                    ),
-                    "source": "deterministic",
-                }
-                for row in ranked[: max(max_entries, min(len(ranked), max_entries * 3))]
-            ]
+            from services.strategy_d_adaptive_exit import resolve_lane
+
+            def _fast_lane(row: Mapping[str, Any]) -> tuple[str, float]:
+                raw = row.get("atr_percentage") or row.get("atr_pct") or 0.0
+                try:
+                    atr_frac = max(0.0, float(raw or 0.0) / 100.0)
+                except (TypeError, ValueError):
+                    atr_frac = 0.0
+                return resolve_lane(atr_frac, float(row.get("score") or 0.0)), atr_frac
+
+            selected = []
+            for row in ranked[: max(max_entries, min(len(ranked), max_entries * 3))]:
+                lane, atr_frac = _fast_lane(row)
+                selected.append(
+                    {
+                        "symbol": row["symbol"],
+                        "side": row["side"],
+                        "broker": "",
+                        "lane": lane,
+                        "atr_frac": atr_frac,
+                        "confidence": 0.5,
+                        "reason": (
+                            f"deterministic ema9/21+rsi={row.get('rsi')} "
+                            f"rvol={row.get('rvol')}"
+                        ),
+                        "source": "deterministic",
+                    }
+                )
             result.llm_selection = "deterministic_fast_tick"
 
         counts = self._broker_counts(positions)
@@ -2546,6 +2618,11 @@ class PositionChecker:
                     "sl_roi_pct": row.get("sl_roi_pct"),
                     "tp1_roi_pct": row.get("tp1_roi_pct"),
                     "tp2_roi_pct": row.get("tp2_roi_pct"),
+                    "atr_frac": setup.get("atr_frac") or (
+                        float(row.get("atr_percentage") or row.get("atr_pct") or 0.0) / 100.0
+                    ),
+                    "lane": setup.get("lane"),
+                    "confidence": setup.get("confidence"),
                     "rsi": row.get("rsi"),
                     "rvol": row.get("rvol"),
                     "spread_pct": row.get("spread_pct"),
