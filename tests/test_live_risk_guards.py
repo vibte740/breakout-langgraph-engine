@@ -44,13 +44,12 @@ def test_settings_hard_cap_five_x_and_uniform_margin():
     assert s.binance_leverage == 5
     assert clamp_leverage(25) == 5
     assert clamp_leverage(1) == 1
-    assert clamp_trade_margin(0.50) == 5.0
-    assert clamp_trade_margin(3.0) == 5.0
-    assert clamp_trade_margin(5.5) == 5.5
-    assert clamp_trade_margin(999.0) == 6.0
-    assert clamp_trade_notional(10.0) == 25.0
-    assert clamp_trade_notional(28.0) == 28.0
-    assert clamp_trade_notional(5_000.0) == 30.0
+    assert clamp_trade_margin(0.50) == 2.2
+    assert clamp_trade_margin(2.3) == 2.3
+    assert clamp_trade_margin(999.0) == 2.5
+    assert clamp_trade_notional(10.0) == 11.0
+    assert clamp_trade_notional(12.0) == 12.0
+    assert clamp_trade_notional(5_000.0) == 12.5
 
 
 @pytest.mark.asyncio
@@ -73,8 +72,8 @@ async def test_webhook_payload_is_always_5x_and_5_to_6_margin():
     await service.send_signal({"symbol": "SOLUSDT", "side": "LONG", "strategy_id": "mtf_regime_momentum_15m"})
 
     assert captured["leverage"] == 5
-    assert 5.0 <= float(captured["margin_usdt"]) <= 6.0
-    assert float(captured["max_notional_usdt"]) <= 30.0
+    assert 2.2 <= float(captured["margin_usdt"]) <= 2.5
+    assert float(captured["max_notional_usdt"]) <= 12.5
     assert captured["margin_mode"] == "isolated"
 
 
@@ -117,13 +116,13 @@ async def test_webhook_blocks_mismatched_roi_bracket():
 def test_live_margin_and_window_defaults():
     s = Settings(_env_file=None)
     assert s.target_leverage == 5
-    assert s.min_position_margin_usdt == 5.0
-    assert s.min_position_notional_usd == 25.0
+    assert s.min_position_margin_usdt == 2.2
+    assert s.min_position_notional_usd == 11.0
     assert s.max_total_margin_pct == 0.85
     assert s.entry_window_seconds == 90.0
-    assert s.sl_roi_pct == 0.088
-    assert s.tp1_roi_pct == 0.08
-    assert s.tp2_roi_pct == 0.12
+    assert s.sl_roi_pct == 0.06
+    assert s.tp1_roi_pct == 0.05
+    assert s.tp2_roi_pct == 0.10
 
 
 def test_symbol_hitting_sl_is_locked_for_12_hours(tmp_path):

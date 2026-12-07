@@ -35,9 +35,15 @@ def test_under_30s_always_holds_regardless_of_pnl():
 
 
 def test_30s_and_above_unconditionally_closes_any_strategy_or_pnl():
+    # Under the 45-minute (2700s) rule, positions held < 2700s hold (including 30s).
     for strat in ("strategy_a", "strategy_d", "strategy_e", "mtf_regime_momentum_15m", ""):
+        row_30 = _pos(30.0, 0.50, strategy=strat)
+        if strat == "":
+            row_30.pop("strategy", None)
+        assert evaluate_lifetime_exit(row_30)["should_close"] is False
+
         for net_pnl in (-1.25, 0.0, 0.50):
-            row = _pos(30.0, net_pnl, strategy=strat)
+            row = _pos(2700.0, net_pnl, strategy=strat)
             if strat == "":
                 row.pop("strategy", None)
             decision = evaluate_lifetime_exit(row)
@@ -102,31 +108,31 @@ async def test_position_checker_uses_unconditional_30s_close_rule():
             "broker": "binance",
             "symbol": "T0USDT",
             "side": "LONG",
-            "strategy": "strategy_a",
+            "strategy": "mtf_regime_momentum_15m",
             "qty": 1.0,
             "entry_price": 100.0,
             "mark_price": 100.6,
-            "opened_at": now - 15.0,  # < 30s -> hold
+            "opened_at": now - 30.0,  # 30s -> hold (no 30s force close)
         },
         {
             "broker": "binance",
             "symbol": "T1USDT",
             "side": "LONG",
-            "strategy": "strategy_b",
+            "strategy": "mtf_regime_momentum_15m",
             "qty": 1.0,
             "entry_price": 100.0,
             "mark_price": 100.6,
-            "opened_at": now - 30.0,  # >= 30s positive -> unconditional close
+            "opened_at": now - 2700.0,  # >= 45m positive -> max-hold close
         },
         {
             "broker": "binance",
             "symbol": "T2USDT",
             "side": "LONG",
-            "strategy": "strategy_d",
+            "strategy": "breakout_langgraph_5m",
             "qty": 1.0,
             "entry_price": 100.0,
             "mark_price": 98.5,
-            "opened_at": now - 31.0,  # >= 30s negative -> unconditional close
+            "opened_at": now - 2701.0,  # >= 45m negative -> max-hold close
         },
     ]
 

@@ -704,12 +704,24 @@ class PositionChecker:
                 pos_eval = pos
             held = max(0.0, now - opened)
             peak = self._peak_net_pnl.get(peak_key)
+            _hold_cap = float(
+                getattr(
+                    self.settings,
+                    "guardian_max_hold_seconds",
+                    getattr(
+                        self.settings,
+                        "max_position_hold_seconds",
+                        UNCONDITIONAL_CLOSE_SECONDS,
+                    ),
+                )
+                or UNCONDITIONAL_CLOSE_SECONDS
+            )
             decision = evaluate_lifetime_exit(
                 pos_eval,
                 now=now,
                 fee_pct=fee_pct,
-                first_stage_seconds=UNCONDITIONAL_CLOSE_SECONDS,
-                unconditional_close_seconds=UNCONDITIONAL_CLOSE_SECONDS,
+                first_stage_seconds=_hold_cap,
+                unconditional_close_seconds=_hold_cap,
                 peak_net_pnl_usdt=peak,
                 scalp_only=False,
             )

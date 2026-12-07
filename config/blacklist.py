@@ -15,7 +15,7 @@ from typing import Any
 
 BLOCKED_BLACKLIST = "BLOCKED_BLACKLIST"
 
-HARD_BLACKLIST_BASES: frozenset[str] = frozenset({"SUI", "ADA"})
+HARD_BLACKLIST_BASES: frozenset[str] = frozenset()
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, Any] = {"path": "", "mtime": -1.0, "bases": HARD_BLACKLIST_BASES}

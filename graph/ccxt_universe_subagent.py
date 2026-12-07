@@ -528,8 +528,19 @@ async def _default_fetch_ccxt_exchange_markets(
             if str(mkt.get("quote") or "").upper() != "USDT":
                 continue
             base = str(mkt.get("base") or "").upper()
+            from services.risk_guards import (
+                MAJOR_PERP_WHITELIST_BASES,
+                is_tradfi_or_non_crypto,
+            )
+
             blocked, _ = is_hard_blacklisted(base)
-            if blocked or not base:
+            if blocked or not base or is_tradfi_or_non_crypto(base):
+                continue
+            if (
+                os.getenv("RESTRICT_MAJOR_PERP_UNIVERSE", "true").strip().lower()
+                in {"1", "true", "yes", "on"}
+                and base not in MAJOR_PERP_WHITELIST_BASES
+            ):
                 continue
             last_px = float(tk.get("last") or tk.get("close") or 0.0)
             if last_px <= 0:

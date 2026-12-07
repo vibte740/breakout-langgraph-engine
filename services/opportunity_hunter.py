@@ -876,6 +876,8 @@ class OpportunityHunter:
             from services.risk_guards import (
                 DEFAULT_BLOCKED_SYMBOLS,
                 is_low_cap_memecoin,
+                is_major_perp_whitelisted,
+                is_tradfi_or_non_crypto,
                 normalize_ticker,
             )
 
@@ -884,11 +886,18 @@ class OpportunityHunter:
                 for sym in str(getattr(self.settings, "blocked_symbols", "") or "").split(",")
                 if sym.strip()
             } | {normalize_ticker(sym) for sym in DEFAULT_BLOCKED_SYMBOLS}
+            restrict_majors = bool(
+                getattr(self.settings, "restrict_major_perp_universe", True)
+            )
+            min_cap_req = float(getattr(self.settings, "min_market_cap_usd", 500_000_000.0) or 500_000_000.0)
             self._candidates = [
                 cand
                 for cand in raw_candidates
                 if normalize_ticker(getattr(cand, "perp_ticker", "")) not in blocked
                 and not is_low_cap_memecoin(getattr(cand, "perp_ticker", ""))
+                and not is_tradfi_or_non_crypto(getattr(cand, "perp_ticker", ""))
+                and (not restrict_majors or is_major_perp_whitelisted(getattr(cand, "perp_ticker", "")))
+                and float(getattr(cand, "market_cap_usd", 0.0) or 0.0) > min_cap_req
             ]
             self._candidates_ts = now
         except Exception as exc:
@@ -1230,7 +1239,12 @@ class OpportunityHunter:
                 min_rr = min(min_rr, 1.0)
         except Exception:
             pass
-        blended_rr = levels.tp1_roi_pct / max(levels.sl_roi_pct, 1e-9)
+        if levels.tp2_roi_pct > 0:
+            blended_rr = (0.5 * levels.tp1_roi_pct + 0.5 * levels.tp2_roi_pct) / max(
+                levels.sl_roi_pct, 1e-9
+            )
+        else:
+            blended_rr = levels.tp1_roi_pct / max(levels.sl_roi_pct, 1e-9)
         if blended_rr < min_rr:
             return None
 

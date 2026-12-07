@@ -63,6 +63,7 @@ from services.lifetime_exit import (
     UNCONDITIONAL_CLOSE_SECONDS,
     evaluate_lifetime_exit,
     position_opened_at,
+    _parse_time,
 )
 from services.llm_service import extract_json_object
 
@@ -73,20 +74,20 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 GUARDIAN_TICK_SECONDS = 1.0
-INITIAL_SL_ROI = 0.08          # 8.0% ROI = 1.60% price at 5x
-TP1_ROI = 0.12                 # single 100% TP1 = 12.0% ROI
-TP2_ROI = 0.0                  # zero TP2
+INITIAL_SL_ROI = 0.06          # 6.0% ROI = 1.20% price at 5x
+TP1_ROI = 0.05                 # TP1 = +5.0% ROI (+1.00% price at 5x, 50% size)
+TP2_ROI = 0.10                 # TP2 = +10.0% ROI (+2.00% price at 5x, 50% size)
 ANTI_HUNT_TRIGGER_ROI = -6.0   # enter stop-hunt defence zone
-ANTI_HUNT_TARGET_ROI = -12.0   # ATR SL hard cap (8%-12% ROI band)
+ANTI_HUNT_TARGET_ROI = -12.0   # ATR SL hard cap
 ANTI_HUNT_SECOND_TARGET_ROI = -12.0
 MAX_DYNAMIC_SL_ROI = 0.12      # 12.0% ROI hard cap
 MAX_SL_ROI = MAX_DYNAMIC_SL_ROI
-RESTORE_SL_ROI = -8.0          # restore tighter 8% SL once recovered
-RESTORE_TRIGGER_ROI = -4.0
+RESTORE_SL_ROI = -6.0          # restore tighter 6% SL once recovered
+RESTORE_TRIGGER_ROI = -3.0
 PROFIT_LOCK_TRIGGER_ROI = 8.5
 PROFIT_LOCK_ROI = 4.0
 PROFIT_LOCK_MAX_ROI = 4.0
-BREAKEVEN_ARM_ROI = 5.0
+BREAKEVEN_ARM_ROI = 5.0        # TP1 (+1.0% price / +5.0% ROI @ 5x) moves SL to fee-covered breakeven
 BREAKEVEN_LOCK_ROI = 0.6
 DANGER_AI_ROI = -6.0
 AI_COOLDOWN_SECONDS = 600.0
@@ -566,8 +567,8 @@ class PositionGuardianState:
     last_action: str = "HOLD"
     last_action_ts: float = 0.0
     last_reason: str = ""
-    badge: str = "🛡️ Tracking 30s Cap | SL Only (Manual Close @ 30s)"
-    status: str = "TRACKING_30S_CAP"
+    badge: str = "🛡️ Tracking 45m Cap | SL + TP1/TP2"
+    status: str = "TRACKING_45M_CAP"
     ai_last_ts: float = 0.0
     ai_last_action: str = ""
     widened: bool = False
@@ -723,6 +724,26 @@ def evaluate_position(
             action="HOLD",
             reason=f"ROI {roi:+.2f}% with profit-locking SL already at {sl_roi:+.2f}%",
             badge=f"🔒 Profit Lock | SL +{target:.0f}% ROI",
+        )
+
+    # 3b. Profit-arm breakeven move: once position reaches TP1 (+1.0% price / +5% ROI),
+    # move SL to fee-covered breakeven (+0.6% ROI) immediately.
+    if roi >= BREAKEVEN_ARM_ROI and (sl_roi is None or sl_roi < (BREAKEVEN_LOCK_ROI - 0.10)):
+        target = BREAKEVEN_LOCK_ROI
+        return GuardianDecision(
+            action="TIGHTEN_SL",
+            reason=f"TP1 zone reached ({roi:+.2f}% >= +{BREAKEVEN_ARM_ROI:.1f}% ROI); moving SL to fee-covered breakeven (+{target:.1f}% ROI)",
+            sl_roi_pct=target,
+            sl_price=safe_sl_price(
+                entry_price=position.entry_price,
+                side=position.side,
+                target_roi_pct=target,
+                leverage=position.leverage,
+                mark_price=position.mark_price,
+                tick_size=position.tick_size,
+            ),
+            badge="🔒 TP1 Breakeven Lock | SL moved to breakeven+fees",
+            severity="info",
         )
 
     # 4. Danger / stop-hunt zone.
@@ -1371,8 +1392,19 @@ class LivePositionGuardian:
                         state.first_seen_ts = now
                     state.peak_roi_pct = max(state.peak_roi_pct, pos.roi_pct)
 
-                    # 1s unconditional 30-second lifetime manual-exit rule for EVERY open position:
-                    # poll every 1s; at hold_seconds >= 30s -> TIME_30S_UNCONDITIONAL_EXIT (Manual).
+                    # 45-minute (2700s) hard max-hold safety cap (no 30s force-close).
+                    _hold_cap_sec = float(
+                        getattr(
+                            self.settings,
+                            "guardian_max_hold_seconds",
+                            getattr(
+                                self.settings,
+                                "max_position_hold_seconds",
+                                UNCONDITIONAL_CLOSE_SECONDS,
+                            ),
+                        )
+                        or UNCONDITIONAL_CLOSE_SECONDS
+                    )
                     raw_with_open = {**dict(raw), "mode": pos.mode}
                     if position_opened_at(raw_with_open) <= 0:
                         raw_with_open["opened_at"] = state.first_seen_ts
@@ -1388,8 +1420,8 @@ class LivePositionGuardian:
                             )
                             or DEFAULT_TAKER_FEE_PCT
                         ),
-                        first_stage_seconds=UNCONDITIONAL_CLOSE_SECONDS,
-                        unconditional_close_seconds=UNCONDITIONAL_CLOSE_SECONDS,
+                        first_stage_seconds=_hold_cap_sec,
+                        unconditional_close_seconds=_hold_cap_sec,
                         peak_net_pnl_usdt=exit_peak,
                         scalp_only=False,
                     )
@@ -1730,10 +1762,10 @@ def _status_for(decision: GuardianDecision, state: PositionGuardianState) -> str
     if decision.action == "TIGHTEN_SL":
         return "PROFIT_LOCK" if "Profit" in decision.badge else "REGIME_FLIP"
     if decision.action == "RESTORE_SL":
-        return "TRACKING_30S_CAP"
+        return "TRACKING_45M_CAP"
     if state.widened:
         return "ANTI_HUNT"
-    return "TRACKING_30S_CAP"
+    return "TRACKING_45M_CAP"
 
 
 def _status_for_result(result: dict[str, Any], state: PositionGuardianState) -> str:
@@ -1746,12 +1778,12 @@ def _status_for_result(result: dict[str, Any], state: PositionGuardianState) -> 
     if action in {"TIGHTEN_TO_BREAKEVEN", "EXIT_ON_BOUNCE", "REGIME_FLIP_HARD_EXIT"}:
         return "REGIME_FLIP"
     if action == "RESTORE_SL_TO_8_ROI":
-        return "TRACKING_30S_CAP"
+        return "TRACKING_45M_CAP"
     if action == "HOLD_SL" and str(result.get("zone") or "") == "DANGER":
-        return "ANTI_HUNT" if state.widened else "TRACKING_30S_CAP"
+        return "ANTI_HUNT" if state.widened else "TRACKING_45M_CAP"
     if state.widened:
         return "ANTI_HUNT"
-    return "TRACKING_30S_CAP"
+    return "TRACKING_45M_CAP"
 
 
 

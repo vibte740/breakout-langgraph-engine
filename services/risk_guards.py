@@ -19,8 +19,6 @@ from typing import Iterable
 HARD_MAX_LEVERAGE = 5
 
 DEFAULT_BLOCKED_SYMBOLS = {
-    "SUIUSDT",
-    "ADAUSDT",
     "LIGHTUSDT",
     "BARDUSDT",
     "HANAUSDT",
@@ -42,14 +40,34 @@ LOW_CAP_MEMECOIN_BASES = frozenset({
     "ARIA", "AKE", "AGT", "ICNT", "BLESS", "FIGHT", "BULLA", "HANA",
     "ACT", "WLFI", "VANA", "RIVER", "INIT", "PIEVERSE",
     "LIGHT", "BARD", "XAU", "XAUT", "BLUR",
+    "NAORIS", "ERA", "OPG", "AIN", "LIT", "PUMPFUN",
+    "MUU", "ANT", "XVG", "B2", "ESPORTS", "LAB",
+})
+MAJOR_PERP_WHITELIST_BASES = frozenset({
+    "BTC", "ETH", "SOL", "XRP", "BNB", "LINK", "AVAX", "SUI", "AAVE", "LTC",
+    "ETC", "INJ", "JUP", "WLD", "ARB", "NEAR", "FIL", "XMR", "TRX", "DOGE",
+    "DOT", "ADA",
+})
+TRADFI_AND_NON_CRYPTO_BASES = frozenset({
+    "DELL", "COHR", "DRAM", "ZHIPU", "BABA", "OPENAI", "ANTHROPIC",
+    "NVDA", "TSM", "QCOM", "AAPL", "TSLA", "MSFT", "AMZN", "GOOG", "GOOGL",
+    "META", "AMD", "INTC", "INTW", "IONQ", "SOXL", "SOXS", "SKHYNIX", "SNDK",
+    "KORU", "CXMT", "ZHONGJI", "CSOPSAMSUNG2L", "AXTI", "STRC", "XAU", "XAG",
+    "XAUT", "SPY", "QQQ", "MSTR", "COIN", "CRCL", "HOOD", "PLTR", "SMCI",
+    "ARM", "AVGO", "MU", "NFLX", "ORCL", "IBM", "CSCO", "PUMPFUN", "NAORIS",
+    "BULLA", "ERA", "OPG", "AIN",
+})
+STABLECOIN_BASES = frozenset({
+    "USDT", "USDC", "DAI", "USDS", "USDE", "FDUSD", "TUSD", "BUSD", "PYUSD",
+    "FIGR_HELOC",
 })
 MIN_MARKET_CAP_USD = 500_000_000.0
 MIN_24H_VOLUME_USD = 50_000_000.0
 MAX_SPREAD_PCT = 0.0004  # 0.04% bid-ask spread cap
-MIN_MARGIN_USDT = 5.0
-MAX_MARGIN_USDT = 6.0
-MIN_NOTIONAL_USDT = 25.0
-MAX_NOTIONAL_USDT = 30.0
+MIN_MARGIN_USDT = 2.2
+MAX_MARGIN_USDT = 2.5
+MIN_NOTIONAL_USDT = 11.0
+MAX_NOTIONAL_USDT = 12.5
 MANUAL_CLOSE_MIN_NET_PNL = 0.80
 
 DEFAULT_BLOCKED_HOURS_UTC = "19:00-23:30"
@@ -77,6 +95,17 @@ def base_asset_of(symbol: str) -> str:
     if ticker.endswith("USDT") and len(ticker) > 4:
         return ticker[:-4]
     return ticker
+
+
+def is_tradfi_or_non_crypto(symbol: str) -> bool:
+    """True when symbol belongs to a stock/ETF/commodity/non-crypto/micro-alt exclusion."""
+    base = base_asset_of(symbol)
+    return base in TRADFI_AND_NON_CRYPTO_BASES or base in STABLECOIN_BASES
+
+
+def is_major_perp_whitelisted(symbol: str) -> bool:
+    """True when symbol's base asset is in the 22 high-liquidity major/mid-cap perps."""
+    return base_asset_of(symbol) in MAJOR_PERP_WHITELIST_BASES
 
 
 def is_low_cap_memecoin(symbol: str) -> bool:

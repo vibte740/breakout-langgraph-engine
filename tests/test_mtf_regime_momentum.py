@@ -176,22 +176,22 @@ def test_two_same_side_sls_block_direction_and_require_opposite_bos(tmp_path):
 
 def test_new_roi_profile_and_guardian_cap():
     levels = compute_roi_levels(100.0, "long", 5)
-    assert levels.sl == pytest.approx(98.24)
-    assert levels.tp1 == pytest.approx(101.60)
-    assert levels.tp2 == pytest.approx(102.40)
-    assert levels.sl_price_pct == pytest.approx(0.0176)
+    assert levels.sl == pytest.approx(98.80)
+    assert levels.tp1 == pytest.approx(101.00)
+    assert levels.tp2 == pytest.approx(102.00)
+    assert levels.sl_price_pct == pytest.approx(0.012)
     assert MAX_DYNAMIC_SL_ROI == 0.12
 
 
 def test_uniform_five_to_seven_margin_across_brokers():
-    assert MIN_MARGIN_USDT == 5.0
-    assert MAX_MARGIN_USDT == 6.0
-    assert MIN_NOTIONAL_USDT == 25.0
-    assert MAX_NOTIONAL_USDT == 30.0
-    assert clamp_trade_margin(3.0) == 5.0
-    assert clamp_trade_margin(5.5) == 5.5
-    assert clamp_trade_margin(15.0) == 6.0
-    assert clamp_trade_notional(75.0) == 30.0
+    assert MIN_MARGIN_USDT == 2.2
+    assert MAX_MARGIN_USDT == 2.5
+    assert MIN_NOTIONAL_USDT == 11.0
+    assert MAX_NOTIONAL_USDT == 12.5
+    assert clamp_trade_margin(1.0) == 2.2
+    assert clamp_trade_margin(2.35) == 2.35
+    assert clamp_trade_margin(15.0) == 2.5
+    assert clamp_trade_notional(75.0) == 12.5
 
     settings = Settings(
         _env_file=None,
@@ -200,11 +200,11 @@ def test_uniform_five_to_seven_margin_across_brokers():
         binance_balance_pct=0.28,
         position_balance_pct=0.28,
     )
-    assert settings.max_position_margin_usdt == 6.0
-    assert settings.max_position_notional_usd == 30.0
-    assert settings.sl_roi_pct == 0.088
-    assert settings.tp1_roi_pct == 0.08
-    assert settings.tp2_roi_pct == 0.12
+    assert settings.max_position_margin_usdt == 2.5
+    assert settings.max_position_notional_usd == 12.5
+    assert settings.sl_roi_pct == 0.06
+    assert settings.tp1_roi_pct == 0.05
+    assert settings.tp2_roi_pct == 0.10
 
 
 def test_mtf_regime_handles_missing_15m_volume_ratio_without_attribute_error():

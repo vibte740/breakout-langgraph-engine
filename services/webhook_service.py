@@ -315,13 +315,19 @@ class WebhookService:
         if not self.settings.webhook_url:
             return {"success": False, "error": "Webhook URL not configured"}
 
-        # Purely in-memory trade execution pre-filter (zero I/O; allows reduce_only closes).
+        # Purely in-memory symbol normalization + trade execution pre-filter (allows reduce_only closes).
+        from services.risk_guards import evaluate_symbol_prefilter, normalize_ticker
+
+        if isinstance(payload, dict) and payload.get("symbol"):
+            raw_sym = str(payload.get("symbol") or "").strip()
+            norm_sym = normalize_ticker(raw_sym)
+            if norm_sym and norm_sym != raw_sym.upper():
+                payload = {**payload, "ccxt_symbol": payload.get("ccxt_symbol") or raw_sym, "symbol": norm_sym}
+
         is_reduce_only = bool(payload.get("reduce_only")) or str(
             payload.get("action") or payload.get("side") or ""
         ).strip().lower() in {"close", "exit", "flatten"}
         if not is_reduce_only:
-            from services.risk_guards import evaluate_symbol_prefilter
-
             pf_res = evaluate_symbol_prefilter(
                 str(payload.get("symbol") or payload.get("perp_ticker") or ""),
                 side=str(payload.get("side") or payload.get("direction") or ""),
@@ -489,21 +495,29 @@ class WebhookService:
         leverage = HARD_MAX_LEVERAGE
         policy_margin = float(policy_get("max_margin_usdt", MAX_MARGIN_USDT) or MAX_MARGIN_USDT)
         if is_demo_trainer:
-            # DEMO practice mirrors the live 1:1 $5.00-$6.00 envelope.
-            broker_min_margin = 5.0
-            broker_max_margin = 6.0
+            broker_min_margin = max(
+                1.0, float(getattr(self.settings, "min_position_margin_usdt", 2.2) or 2.2)
+            )
+            broker_max_margin = max(
+                broker_min_margin,
+                float(getattr(self.settings, "max_position_margin_usdt", 2.5) or 2.5),
+            )
         elif is_strategy_d:
-            # Strategy D fixed micro profile: $2.50 margin at 5x isolated ($12.50 notional).
-            broker_min_margin = 2.5
-            broker_max_margin = 6.0
+            # Strategy D fixed micro profile: $2.20-$2.50 margin at 5x isolated.
+            broker_min_margin = 2.2
+            broker_max_margin = 2.5
         elif is_position_checker or is_parallel_scalp:
-            # Parallel scalp & zero-idle lanes: bounded $2.50-$6.00 margin at 5x isolated.
-            broker_min_margin = 2.5
-            broker_max_margin = 6.0
+            broker_min_margin = 2.2
+            broker_max_margin = 2.5
         else:
-            # Uniform LIVE rails: $5.00-$6.00 margin ($25-$30 notional at 5x).
-            broker_min_margin = 5.0
-            broker_max_margin = 6.0
+            # Aligned live small-balance rails: $2.20-$2.50 margin ($11-$12.50 notional at 5x).
+            broker_min_margin = max(
+                1.0, float(getattr(self.settings, "min_position_margin_usdt", 2.2) or 2.2)
+            )
+            broker_max_margin = max(
+                broker_min_margin,
+                float(getattr(self.settings, "max_position_margin_usdt", 2.5) or 2.5),
+            )
         margin_usdt = float(
             payload.get("margin_usdt")
             if (is_demo_trainer or is_parallel_scalp) and payload.get("margin_usdt") is not None
@@ -549,12 +563,12 @@ class WebhookService:
             except (TypeError, ValueError):
                 tp2_price_out = 0.0
             tp2_roi_pct_out = round(
-                float(payload.get("tp2_roi_pct") or policy_get("tp2_roi", 0.12) * 100.0),
+                float(payload.get("tp2_roi_pct") or policy_get("tp2_roi", 0.10) * 100.0),
                 4,
             )
-            single_tp_out = False if (is_strategy_d or payload.get("single_tp") is False) else bool(policy_get("single_tp_only", True))
-            tp1_close_out = float(payload.get("tp1_close_pct") or policy_get("tp1_close_pct", 1.0))
-            tp2_close_out = float(payload.get("tp2_close_pct") or policy_get("tp2_close_pct", 0.0))
+            single_tp_out = False if (tp2_price_out > 0 or is_strategy_d or payload.get("single_tp") is False) else bool(policy_get("single_tp_only", False))
+            tp1_close_out = float(payload.get("tp1_close_pct") or policy_get("tp1_close_pct", 0.5))
+            tp2_close_out = float(payload.get("tp2_close_pct") or policy_get("tp2_close_pct", 0.5))
             if single_tp_out:
                 # Single 100% TP1, zero TP2: never let a stale payload TP2 or
                 # a 60/40 split leak back into the execution bracket.
@@ -634,7 +648,7 @@ class WebhookService:
                 getattr(
                     self.settings,
                     "disable_native_tp_orders",
-                    os.getenv("DISABLE_NATIVE_TP_ORDERS", "true"),
+                    os.getenv("DISABLE_NATIVE_TP_ORDERS", "false"),
                 )
             )
             .strip()

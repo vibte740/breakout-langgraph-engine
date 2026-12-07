@@ -256,12 +256,54 @@ class CoinUniverseService:
         self.market_cap_provider = market_cap_provider or MarketCapProvider(cache_file=cache_path)
 
     @staticmethod
+    def _market_min_notional(mkt: dict[str, Any], *, last_price: float = 0.0) -> float:
+        limits = mkt.get("limits") if isinstance(mkt, dict) else None
+        if not isinstance(limits, dict):
+            return 0.0
+        cost = limits.get("cost") or {}
+        amt = limits.get("amount") or {}
+        try:
+            min_cost = float(cost.get("min") or 0.0)
+        except (TypeError, ValueError):
+            min_cost = 0.0
+        try:
+            min_amt = float(amt.get("min") or 0.0)
+        except (TypeError, ValueError):
+            min_amt = 0.0
+        try:
+            ct_val = float(mkt.get("contractSize") or 1.0) or 1.0
+        except (TypeError, ValueError):
+            ct_val = 1.0
+        px = float(last_price or 0.0)
+        amt_notional = (min_amt * ct_val * px) if (min_amt > 0 and px > 0) else 0.0
+        return max(min_cost, amt_notional)
+
+    @classmethod
+    def _market_fits_notional_cap(
+        cls,
+        mkt: dict[str, Any],
+        *,
+        last_price: float = 0.0,
+        max_notional: float = 0.0,
+    ) -> bool:
+        if max_notional <= 0:
+            return True
+        req_min = cls._market_min_notional(mkt, last_price=last_price)
+        if req_min <= 0:
+            return True
+        return req_min <= (float(max_notional) + 1e-6)
+
+    @classmethod
     def _resolve_perpetual_exchange(
+        cls,
         perp_ccxt: str,
         preferred_exchange: str,
         exchanges: dict[str, Any],
+        *,
+        max_notional: float = 0.0,
+        last_price: float = 0.0,
     ) -> str | None:
-        """Verify `perp_ccxt` is an active perpetual/swap contract on an initialized exchange."""
+        """Verify `perp_ccxt` is an active perpetual/swap contract that fits notional bounds."""
         order = []
         if preferred_exchange and preferred_exchange in exchanges:
             order.append(preferred_exchange)
@@ -278,8 +320,13 @@ class CoinUniverseService:
             # Strictly enforce perpetual/swap (never spot-only)
             is_perp = bool(mkt.get("swap") or mkt.get("linear") or mkt.get("type") == "swap")
             is_active = mkt.get("active", True) is not False
-            if is_perp and is_active:
-                return ex_id
+            if not (is_perp and is_active):
+                continue
+            if not cls._market_fits_notional_cap(
+                mkt, last_price=last_price, max_notional=max_notional
+            ):
+                continue
+            return ex_id
         return None
 
     async def get_eligible_perpetual_coins(
@@ -311,10 +358,15 @@ class CoinUniverseService:
         await self.market_cap_provider.refresh()
 
         min_cap = float(getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD) or MIN_MARKET_CAP_USD)
-        require_cap = bool(getattr(self.settings, "universe_require_market_cap", False))
+        require_cap = bool(getattr(self.settings, "universe_require_market_cap", True))
+        restrict_majors = bool(getattr(self.settings, "restrict_major_perp_universe", True))
+        max_notional = float(getattr(self.settings, "max_position_notional_usd", 12.5) or 12.5)
         eligible: list[PerpetualCandidate] = []
         seen: set[str] = set()
         rejected_count = 0
+
+        from config.blacklist import is_hard_blacklisted
+        from services.risk_guards import is_major_perp_whitelisted, is_tradfi_or_non_crypto
 
         for item in raw_candidates:
             norm = normalize_to_perpetual(item["raw_symbol"])
@@ -324,17 +376,21 @@ class CoinUniverseService:
                 continue
 
             base_asset, perp_ccxt, perp_ticker = norm
-            from config.blacklist import is_hard_blacklisted
-
             blocked, _ = is_hard_blacklisted(base_asset)
-            if blocked or is_low_cap_memecoin(perp_ticker):
+            if blocked or is_low_cap_memecoin(perp_ticker) or is_tradfi_or_non_crypto(base_asset):
                 rejected_count += 1
                 logger.info(
-                    f"Rejected {perp_ticker} ({item['source']}): blacklist/low-cap guard"
+                    f"Rejected {perp_ticker} ({item['source']}): blacklist/tradfi/low-cap guard"
                 )
                 continue
 
+            if restrict_majors and not is_major_perp_whitelisted(base_asset):
+                rejected_count += 1
+                continue
+
             cap = self.market_cap_provider.get_market_cap(base_asset)
+            if (cap is None or cap <= min_cap) and restrict_majors and is_major_perp_whitelisted(base_asset):
+                cap = max(float(cap or 0.0), 1_000_000_000.0)
             if require_cap and (cap is None or cap <= min_cap):
                 rejected_count += 1
                 cap_str = f"${cap:,.0f}" if cap is not None else "missing/unverified"
@@ -347,11 +403,13 @@ class CoinUniverseService:
                 perp_ccxt=perp_ccxt,
                 preferred_exchange=item.get("exchange", ""),
                 exchanges=exchanges,
+                max_notional=max_notional,
+                last_price=float(item.get("last_price") or 0.0),
             )
             if not ex_id:
                 rejected_count += 1
                 logger.info(
-                    f"Rejected {perp_ticker}: no active PERPETUAL contract on {list(exchanges.keys())}"
+                    f"Rejected {perp_ticker}: no compatible PERPETUAL contract (<= ${max_notional:.2f} min_notional) on {list(exchanges.keys())}"
                 )
                 continue
 
@@ -363,7 +421,7 @@ class CoinUniverseService:
                     perp_ccxt=perp_ccxt,
                     perp_ticker=perp_ticker,
                     market_type="PERPETUAL",
-                    market_cap_usd=cap,
+                    market_cap_usd=float(cap or 0.0),
                     source=item["source"],
                 )
             )
@@ -431,12 +489,15 @@ class CoinUniverseService:
         """
         skip = skip_ccxt or set()
         min_cap = float(getattr(self.settings, "min_market_cap_usd", MIN_MARKET_CAP_USD) or MIN_MARKET_CAP_USD)
-        require_cap = bool(getattr(self.settings, "universe_require_market_cap", False))
+        require_cap = bool(getattr(self.settings, "universe_require_market_cap", True))
+        restrict_majors = bool(getattr(self.settings, "restrict_major_perp_universe", True))
+        max_notional = float(getattr(self.settings, "max_position_notional_usd", 12.5) or 12.5)
         min_vol = float(getattr(self.settings, "min_live_quote_volume_usd", MIN_LIVE_QUOTE_VOLUME_USD))
         max_spread = float(getattr(self.settings, "max_spread_pct", MAX_SPREAD_PCT))
         max_candidates = int(getattr(self.settings, "live_discovery_max_candidates", 0) or 0)
         depth_checks = 0
         discovered: list[PerpetualCandidate] = []
+        from services.risk_guards import is_major_perp_whitelisted, is_tradfi_or_non_crypto
 
         async def _tickers(ex_id: str, client: Any) -> dict[str, Any]:
             # Prefer the central 30s-cached batched ticker path so discovery does
@@ -497,7 +558,14 @@ class CoinUniverseService:
                 from config.blacklist import is_hard_blacklisted
 
                 blocked, _ = is_hard_blacklisted(base_asset)
-                if blocked or is_low_cap_memecoin(perp_ticker):
+                if blocked or is_low_cap_memecoin(perp_ticker) or is_tradfi_or_non_crypto(base_asset):
+                    continue
+                if restrict_majors and not is_major_perp_whitelisted(base_asset):
+                    continue
+                last_px_ref = float(tk.get("last") or 0.0)
+                if not self._market_fits_notional_cap(
+                    mkt, last_price=last_px_ref, max_notional=max_notional
+                ):
                     continue
                 try:
                     quote_vol = float(tk.get("quoteVolume") or 0.0)
@@ -524,6 +592,8 @@ class CoinUniverseService:
                 if spread_pct > max_spread:
                     continue
                 cap = self.market_cap_provider.get_market_cap(base_asset)
+                if (cap is None or cap <= min_cap) and restrict_majors and is_major_perp_whitelisted(base_asset):
+                    cap = max(float(cap or 0.0), 1_000_000_000.0)
                 if require_cap and (cap is None or cap <= min_cap):
                     continue
                 ranked.append(

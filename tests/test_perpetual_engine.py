@@ -272,10 +272,10 @@ async def test_execute_trade_node_dispatches_perpetual_and_enforces_cooldown():
     assert sent_payload["symbol"] == "BTCUSDT"
     assert sent_payload["side"] == "LONG"
     assert sent_payload["entry"] == 60100.0
-    # Preferred brackets at 5x: 8.8% SL, 8% TP1 (60%), 12% TP2 runner.
+    # Brackets at 5x: 6.0% SL (-1.2%), 5.0% TP1 (+1.0%, 50%), 10.0% TP2 (+2.0%, 50%).
     assert sent_payload["leverage"] == 5
-    assert 8.0 <= sent_payload["sl_roi_pct"] <= 12.0 + 1e-6
-    assert sent_payload["tp1_roi_pct"] >= 8.0 - 1e-6
+    assert 5.5 <= sent_payload["sl_roi_pct"] <= 12.0 + 1e-6
+    assert sent_payload["tp1_roi_pct"] >= 5.0 - 1e-6
     assert sent_payload["tp2"] > 0
     assert sent_payload["stop_loss"] == pytest.approx(
         60100.0 * (1 - sent_payload["sl_roi_pct"] / 100 / 5), abs=1e-6
@@ -284,8 +284,8 @@ async def test_execute_trade_node_dispatches_perpetual_and_enforces_cooldown():
         60100.0 * (1 + sent_payload["tp1_roi_pct"] / 100 / 5), abs=1e-6
     )
     assert sent_payload["tp2"] > 0
-    assert sent_payload["tp_levels"][0]["close_pct"] == pytest.approx(0.6)
-    assert sent_payload["tp_levels"][1]["close_pct"] == pytest.approx(0.4)
+    assert sent_payload["tp_levels"][0]["close_pct"] == pytest.approx(0.5)
+    assert sent_payload["tp_levels"][1]["close_pct"] == pytest.approx(0.5)
     assert sent_payload["confidence"] == 0.88
     assert "timestamp" in sent_payload
 

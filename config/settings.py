@@ -204,11 +204,11 @@ class Settings(BaseSettings):
         description="Anti-consolidation stagnation timer: close any position held this long with positive ROI (25m)",
     )
     guardian_max_hold_seconds: float = Field(
-        default=30.0,
+        default=2700.0,
         validation_alias=AliasChoices(
             "MAX_POSITION_HOLD_SECONDS", "GUARDIAN_MAX_HOLD_SECONDS"
         ),
-        description="Non-negotiable 30s hard position timeout (values above 30 are clamped)",
+        description="Hard position timeout safety cap (2700s / 45m)",
     )
     guardian_instant_exit_min_roi_pct: float = Field(
         default=0.01,
@@ -222,12 +222,12 @@ class Settings(BaseSettings):
     atr_period: int = Field(default=14, description="ATR calculation period")
     atr_multiplier_sl: float = Field(default=1.35, description="ATR(1m) multiplier for Stop Loss")
     atr_multiplier_tp: float = Field(default=2.8, description="ATR(1m) multiplier for runner TP2")
-    min_risk_reward: float = Field(default=0.90, description="Minimum blended risk:reward ratio (1:1 primary profile)")
+    min_risk_reward: float = Field(default=0.80, description="Minimum blended risk:reward ratio")
     # Deterministic ROI-based brackets (ROI measured on margin, 5x isolated).
-    sl_roi_pct: float = Field(default=0.088, description="Stop-loss ROI fraction (8.8% of margin -> 1.76% price at 5x)")
+    sl_roi_pct: float = Field(default=0.06, description="Stop-loss ROI fraction (6.0% of margin -> 1.20% price at 5x)")
     max_dynamic_sl_roi: float = Field(default=0.12, description="Absolute hard ceiling for ATR SL ROI (12% of margin max)")
-    tp1_roi_pct: float = Field(default=0.08, description="TP1 ROI fraction (8.0% -> 1.60% price at 5x, close 60%)")
-    tp2_roi_pct: float = Field(default=0.12, description="TP2 runner ROI fraction (12.0% -> 2.40% price at 5x, close 40%)")
+    tp1_roi_pct: float = Field(default=0.05, description="TP1 ROI fraction (5.0% -> 1.00% price at 5x, close 50%)")
+    tp2_roi_pct: float = Field(default=0.10, description="TP2 runner ROI fraction (10.0% -> 2.00% price at 5x, close 50%)")
     use_roi_sl_tp: bool = Field(default=True, description="Use deterministic ROI-based SL/TP instead of ATR brackets")
     tp1_r_mult: float = Field(default=1.0, description="TP1 R-multiple target (~1.0R)")
     tp2_r_mult: float = Field(default=1.8, description="TP2 R-multiple target (~1.8R)")
@@ -235,7 +235,7 @@ class Settings(BaseSettings):
     tp1_atr_min_mult: float = Field(default=0.70, description="Minimum ATR(5m) multiple for TP1")
     tp2_atr_min_mult: float = Field(default=1.30, description="Minimum ATR(5m) multiple for TP2")
     tp3_atr_min_mult: float = Field(default=2.10, description="Minimum ATR(5m) multiple for TP3")
-    tp1_close_pct: float = Field(default=0.60, description="Fraction closed at TP1 (60%)")
+    tp1_close_pct: float = Field(default=0.50, description="Fraction closed at TP1 (50%)")
     tp2_close_pct: float = Field(default=0.40, description="Fraction closed at TP2 runner (40%)")
     tp3_close_pct: float = Field(default=0.0, description="TP3 disabled for LangGraph")
     sl_min_pct: float = Field(default=0.0035, description="Minimum SL distance as fraction of entry (0.35%)")
@@ -262,16 +262,16 @@ class Settings(BaseSettings):
     # Position Sizing: uniform $5-$7 margin ($25-$35 notional) at 5x isolated.
     # Balance-pct sizing is bounded by these hard limits so a winner and a loser
     # always carry the same dollar weight on Binance, Bybit and OKX.
-    max_position_notional_usd: float = Field(default=30.0, description="Hard cap per-position notional in USD ($30 at 5x = $6 margin)")
-    min_position_notional_usd: float = Field(default=25.0, description="Minimum per-position notional in USD ($25 at 5x = $5 margin)")
-    min_position_margin_usdt: float = Field(default=5.0, description="Minimum initial margin per position in USDT")
-    max_position_margin_usdt: float = Field(default=6.0, description="Maximum initial margin per position in USDT")
+    max_position_notional_usd: float = Field(default=12.5, description="Hard cap per-position notional in USD ($12.50 at 5x = $2.50 margin)")
+    min_position_notional_usd: float = Field(default=11.0, description="Minimum per-position notional in USD ($11.00 at 5x = $2.20 margin)")
+    min_position_margin_usdt: float = Field(default=2.2, description="Minimum initial margin per position in USDT")
+    max_position_margin_usdt: float = Field(default=2.5, description="Maximum initial margin per position in USDT")
     okx_min_margin_usdt: float = Field(
-        default=3.5,
+        default=2.2,
         description="OKX-specific minimum live margin floor (small-balance venue)",
     )
     okx_max_margin_usdt: float = Field(
-        default=3.8,
+        default=2.5,
         description="OKX-specific maximum live margin per position",
     )
     okx_max_open_positions: int = Field(
@@ -390,9 +390,10 @@ class Settings(BaseSettings):
     top_trending_limit: int = Field(default=20, description="Number of trending coins to monitor")
     min_24h_volume_usd: float = Field(default=50_000_000, description="Minimum 24h quote volume in USD ($50M)")
     min_market_cap_usd: float = Field(default=500_000_000.0, description="Market cap used for ranking; enforcement is controlled by universe_require_market_cap")
-    universe_require_market_cap: bool = Field(default=False, description="Hard-reject coins below min_market_cap_usd (default: liquidity/spread only)")
-    max_concurrent_positions: int = Field(default=6, description="Max concurrent open positions across all broker/mode slots")
-    min_open_positions: int = Field(default=5, description="Always-on floor for concurrent open positions (zero-idle routing)")
+    universe_require_market_cap: bool = Field(default=True, description="Hard-reject coins below min_market_cap_usd or TradFi/unverified tokens")
+    restrict_major_perp_universe: bool = Field(default=True, description="Restrict scanning to verified high-liquidity major/mid-cap USDT perps")
+    max_concurrent_positions: int = Field(default=2, description="Max concurrent open positions across all broker/mode slots")
+    min_open_positions: int = Field(default=2, description="Target concurrent open positions")
     position_checker_loop_interval_seconds: float = Field(default=12.0, description="Monitor loop cadence while the book is at/above min_open_positions")
     position_checker_cycle_timeout_seconds: float = Field(default=90.0, description="Hard timeout for one position_checker cycle so the loop can never stall")
     position_checker_scan_timeout_seconds: float = Field(default=20.0, description="Hard timeout for the concurrent live-candidate scan")
@@ -419,34 +420,34 @@ class Settings(BaseSettings):
     position_checker_enabled: bool = Field(default=True, description="Enable the zero-idle position_checker graph node")
     position_checker_interval_seconds: float = Field(default=1.0, description="Background position_checker cadence (seconds)")
     position_checker_audit_seconds: float = Field(default=60.0, description="LLM audit/recovery pass cadence (seconds)")
-    position_checker_target_positions: int = Field(default=6, description="Zero-idle target concurrent live positions (5-6)")
+    position_checker_target_positions: int = Field(default=2, description="Zero-idle target concurrent live positions")
     position_checker_max_scan: int = Field(default=12, description="Max scanner candidates evaluated per flat-book recovery")
     position_checker_scan_concurrency: int = Field(default=10, description="Concurrent candidate evaluations in position_checker")
     position_checker_scan_batch_size: int = Field(default=25, description="Broad universe symbols scanned per tick (rotating)")
     position_checker_entry_cooldown_seconds: float = Field(default=15.0, description="Minimum seconds between flat-book recovery dispatches")
     position_checker_symbol_cooldown_seconds: float = Field(default=120.0, description="Per-symbol re-entry cooldown inside position_checker")
     position_checker_max_dispatch_attempts: int = Field(default=3, description="Max deterministic entry attempts before LLM diagnosis")
-    position_checker_max_entries_per_cycle: int = Field(default=5, description="Max new positions opened per position_checker cycle")
+    position_checker_max_entries_per_cycle: int = Field(default=2, description="Max new positions opened per position_checker cycle")
     position_checker_only_priority_universe: bool = Field(default=True, description="Restrict direct-scan DB candidates to the configured liquid universe")
     position_checker_live_universe: str = Field(
         default=(
-            "SOLUSDT,ETHUSDT,XRPUSDT,DOGEUSDT,WLDUSDT,STRKUSDT,ZECUSDT,HYPEUSDT,"
-            "SUIUSDT,ONDOUSDT,LINKUSDT,AVAXUSDT,ARBUSDT,NEARUSDT,HBARUSDT,TAOUSDT,"
-            "DOTUSDT,QNTUSDT"
+            "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,LINKUSDT,AVAXUSDT,SUIUSDT,"
+            "AAVEUSDT,LTCUSDT,ETCUSDT,INJUSDT,JUPUSDT,WLDUSDT,ARBUSDT,NEARUSDT,"
+            "FILUSDT,XMRUSDT,TRXUSDT,DOGEUSDT,DOTUSDT,ADAUSDT"
         ),
         description="Liquid symbols scanned directly when the ready-order queue is empty",
     )
     position_checker_min_rvol: float = Field(default=0.70, description="Zero-idle live-scan minimum RVOL (recovery gate)")
     position_checker_max_spread_pct: float = Field(default=0.0015, description="Zero-idle live-scan maximum spread fraction (0.15%)")
-    position_checker_min_margin_usdt: float = Field(default=2.5, description="Minimum live margin per direct position (5x isolated)")
+    position_checker_min_margin_usdt: float = Field(default=2.2, description="Minimum live margin per direct position (5x isolated)")
     position_checker_min_notional_usdt: float = Field(default=5.0, description="Minimum notional for a direct live position")
     position_checker_require_market_cap: bool = Field(default=True, description="Require a verified >$500M market cap for direct live entries")
     position_checker_direct_reject_cooldown_seconds: float = Field(default=90.0, description="Seconds to skip a direct-scan symbol after a rejected dispatch")
     position_checker_llm_max_candidates: int = Field(default=8, description="Top live candidates sent to the LLM selector")
-    position_checker_profit_lock_seconds: float = Field(default=30.0, description="Unconditional manual market close timeout (30s)")
-    position_checker_profit_lock_min_net_pnl_usdt: float = Field(default=0.0, description="Legacy field retained for settings compatibility (unused in 30s unconditional exit)")
-    position_checker_safety_max_seconds: float = Field(default=30.0, description="Unconditional 30s manual market close hold cap (seconds)")
-    disable_native_tp_orders: bool = Field(default=True, description="Attach protective SL only; skip native TP1/TP2 orders so 1s manual exits control closing")
+    position_checker_profit_lock_seconds: float = Field(default=2700.0, description="45-minute max hold safety cap")
+    position_checker_profit_lock_min_net_pnl_usdt: float = Field(default=0.0, description="Legacy field retained for settings compatibility")
+    position_checker_safety_max_seconds: float = Field(default=2700.0, description="45-minute manual market close safety hold cap (seconds)")
+    disable_native_tp_orders: bool = Field(default=False, description="When false, attach native reduce_only SL + TP1/TP2 orders")
     fast_momentum_entry_enabled: bool = Field(default=True, description="Approve 1m directional momentum entries immediately across strategy_a..e")
     position_checker_fee_pct: float = Field(default=0.055, description="Taker fee percent per side for net-profit locking")
     position_checker_sync_execution: bool = Field(default=True, description="Dispatch direct orders with POST /webhook/{broker}?sync=true")
@@ -546,7 +547,7 @@ class Settings(BaseSettings):
     hunter_max_scan_candidates: int = Field(default=30, description="Candidates evaluated per hunter tick (rotating across the full universe)")
     hunter_flat_tick_seconds: float = Field(default=5.0, description="Fast aggressive scan tick interval while flat (0 open positions)")
     hunter_flat_max_scan_candidates: int = Field(default=60, description="Expanded rotating scan breadth while flat (0 open positions)")
-    hunter_min_rr: float = Field(default=0.90, description="Minimum blended risk:reward ratio for autonomous supervisor execution")
+    hunter_min_rr: float = Field(default=0.80, description="Minimum blended risk:reward ratio for autonomous supervisor execution")
     hunter_scan_concurrency: int = Field(default=10, description="Concurrent candidate evaluations per hunter tick")
     hunter_symbol_cooldown_seconds: float = Field(default=600.0, description="Do not re-enter the same hunter symbol within this window")
     target_positions_per_broker: int = Field(default=4, description="Hunter target open positions per broker (Binance/Bybit fallback)")
@@ -732,12 +733,12 @@ class Settings(BaseSettings):
     @field_validator("guardian_max_hold_seconds")
     @classmethod
     def _clamp_hard_hold_cap(cls, value: float) -> float:
-        """The hard timeout is non-negotiable: never allow more than 60s."""
+        """Clamp max hold safety timeout within [1s, 2700s (45m)]."""
         try:
             number = float(value)
         except (TypeError, ValueError):
-            return 60.0
-        return max(1.0, min(60.0, number))
+            return 2700.0
+        return max(1.0, min(2700.0, number))
 
     @field_validator("breakout_lookback", "atr_period", "top_trending_limit")
     @classmethod

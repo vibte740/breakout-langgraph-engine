@@ -26,7 +26,7 @@ from services.strategy_brain_db import (
 # --------------------------------------------------------------------------- #
 def test_settings_enforce_the_60s_hard_ceiling():
     s = Settings(_env_file=None)
-    assert s.guardian_max_hold_seconds == 60.0
+    assert s.guardian_max_hold_seconds == 2700.0
     assert s.guardian_instant_exit_min_roi_pct == 0.01
     assert s.guardian_allow_live_market_close is True
     assert SCALP_MAX_HOLD_SECONDS == 60.0
@@ -34,7 +34,7 @@ def test_settings_enforce_the_60s_hard_ceiling():
 
 def test_values_above_60s_clamp_to_60():
     s = Settings(_env_file=None, guardian_max_hold_seconds=9999.0)
-    assert s.guardian_max_hold_seconds == 60.0
+    assert s.guardian_max_hold_seconds == 2700.0
 
 
 # --------------------------------------------------------------------------- #

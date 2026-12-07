@@ -534,7 +534,12 @@ async def evaluate_breakout_node(state: CoinMonitorState) -> Command:
                     signal.take_profit_2 = levels.tp2_price
                     signal.take_profit_3 = 0.0
                     signal.breakeven_price = signal.entry_price
-                    signal.risk_reward = levels.tp1_roi_pct / levels.sl_roi_pct
+                    if levels.tp2_roi_pct > 0:
+                        signal.risk_reward = (
+                            0.5 * levels.tp1_roi_pct + 0.5 * levels.tp2_roi_pct
+                        ) / max(levels.sl_roi_pct, 1e-9)
+                    else:
+                        signal.risk_reward = levels.tp1_roi_pct / max(levels.sl_roi_pct, 1e-9)
                 except Exception as roi_exc:
                     status_reason = "atr_sl_tp_error"
                     gate_logger.bind(symbol=symbol, reason="atr_sl_tp_error").warning(
@@ -1458,7 +1463,12 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
                 signal.take_profit_2 = atr_levels.tp2_price
                 signal.take_profit_3 = 0.0
                 signal.breakeven_price = signal.entry_price
-                signal.risk_reward = atr_levels.tp1_roi_pct / atr_levels.sl_roi_pct
+                if atr_levels.tp2_roi_pct > 0:
+                    signal.risk_reward = (
+                        0.5 * atr_levels.tp1_roi_pct + 0.5 * atr_levels.tp2_roi_pct
+                    ) / max(atr_levels.sl_roi_pct, 1e-9)
+                else:
+                    signal.risk_reward = atr_levels.tp1_roi_pct / max(atr_levels.sl_roi_pct, 1e-9)
                 if atr_levels.sl_price_pct >= (0.90 / max(1.0, lev)):
                     raise ValueError("sl_distance_exceeds_liquidation_safety")
                 if float(signal.risk_reward) < float(getattr(settings, "min_risk_reward", 1.5)) - 1e-9:
@@ -1733,12 +1743,27 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
             stop_loss=signal.stop_loss,
         )
 
-        # Uniform LIVE+DEMO sizing envelope: $5.00-$6.00 margin, $25-$30
-        # notional at 5x isolated on every broker.
+        # Small-balance LIVE+DEMO sizing envelope: $2.20-$2.50 margin ($11-$12.50
+        # notional at 5x isolated) unless overridden in Settings.
         target_lev_cap = max(1, int(getattr(settings, "target_leverage", 5)))
-        broker_min_margin = 5.0
-        broker_max_margin = 6.0
-        broker_min_notional = 25.0
+        broker_min_margin = max(
+            1.0, float(getattr(settings, "min_position_margin_usdt", 2.2) or 2.2)
+        )
+        broker_max_margin = max(
+            broker_min_margin,
+            float(getattr(settings, "max_position_margin_usdt", 2.5) or 2.5),
+        )
+        broker_min_notional = max(
+            broker_min_margin * target_lev_cap,
+            float(
+                getattr(
+                    settings,
+                    "min_position_notional_usd",
+                    broker_min_margin * target_lev_cap,
+                )
+                or (broker_min_margin * target_lev_cap)
+            ),
+        )
 
         # Optional per-position notional cap (disabled by default: the receiver's
         # 25%-of-target-balance sizing is authoritative).
@@ -1963,15 +1988,24 @@ async def execute_trade_node(state: CoinMonitorState) -> Command:
         # Signal already carries 5m-calibrated TP1; keep it when set so callers
         # (and tests) get the level that was validated at detection time.
         tp1_px = signal.take_profit_1 or signal.take_profit or tiers.tp1
-        try:
-            from services.strategy_policy import policy_get
+        if os.getenv("MTF_FIXED_SL_TP_ENABLED", "true").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            single_tp = False
+            tp1_close, tp2_close = 0.50, 0.50
+        else:
+            try:
+                from services.strategy_policy import policy_get
 
-            single_tp = bool(policy_get("single_tp_only", True))
-            tp1_close = float(policy_get("tp1_close_pct", 0.60) or 0.60)
-            tp2_close = float(policy_get("tp2_close_pct", 0.40) or 0.40)
-        except Exception:
-            single_tp = True
-            tp1_close, tp2_close = 1.0, 0.0
+                single_tp = bool(policy_get("single_tp_only", False))
+                tp1_close = float(policy_get("tp1_close_pct", 0.50) or 0.50)
+                tp2_close = float(policy_get("tp2_close_pct", 0.50) or 0.50)
+            except Exception:
+                single_tp = False
+                tp1_close, tp2_close = 0.50, 0.50
         if single_tp:
             tp2_px = 0.0
             tp3_px = 0.0

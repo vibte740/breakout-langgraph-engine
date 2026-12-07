@@ -24,10 +24,10 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 import math
 
-SL_ROI_PCT = 0.088
+SL_ROI_PCT = 0.06
 MAX_SL_ROI = 0.12
-TP1_ROI_PCT = 0.08
-TP2_ROI_PCT = 0.12
+TP1_ROI_PCT = 0.05
+TP2_ROI_PCT = 0.10
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 from typing import Any
 
 from services.strategy_policy import load_policy, policy_get
@@ -117,9 +118,11 @@ def atr_calibrated_levels(
     tick_size: float = 0.0,
     min_risk_reward: float = 0.0,
 ) -> AtrRiskLevels | None:
-    """Deterministic ATR stop 8%-12% ROI and single 100% TP1 at 12% ROI.
+    """Calibrate SL (-1.2% / -6% ROI), TP1 (+1.0% / +5% ROI), TP2 (+2.0% / +10% ROI).
 
-    TP2 is disabled under ``single_tp_only`` (zero price and zero allocation).
+    Defaults to the explicit 5x-normalized swing targets when
+    ``MTF_FIXED_SL_TP_ENABLED`` is true (default), while preserving policy
+    overrides when disabled.
     """
     entry = _f(entry_price)
     lev = _f(leverage, 5.0) or 5.0
@@ -127,24 +130,33 @@ def atr_calibrated_levels(
         return None
     atr_pct = _f(atr_pct_15m)
     atr_frac = (atr_pct / 100.0) if atr_pct > 0 else 0.012
-    multiplier = float(policy_get("sl_atr_multiplier", 1.8) or 1.8)
-    sl_roi_min = float(policy_get("sl_roi_min", 0.08) or 0.08)
-    sl_roi_max = float(policy_get("sl_roi_max", 0.12) or 0.12)
-    tp1_roi_target = float(policy_get("tp1_roi", 0.12) or 0.12)
-    single_tp_only = bool(policy_get("single_tp_only", True))
-    tp2_roi_target = 0.0 if single_tp_only else float(
-        policy_get("tp2_roi", 0.0) or 0.0
-    )
-    sl_pct = min(
-        sl_roi_max / lev,
-        max(sl_roi_min / lev, multiplier * atr_frac),
-    )
-    # Single 100% TP1 at 12% ROI; TP2 is zero under the active profile.
-    tp_pct = min(0.036, max(0.0, tp1_roi_target / lev))
-    tp2_pct = 0.0 if single_tp_only else min(0.048, max(0.0, tp2_roi_target / lev))
-    # Keep R:R >= min_risk_reward (0.90) without pushing the stop below 8%.
-    if min_risk_reward > 0 and tp_pct > 0:
-        sl_pct = max(sl_roi_min / lev, min(sl_pct, tp_pct / min_risk_reward))
+    fixed_bracket = os.getenv("MTF_FIXED_SL_TP_ENABLED", "true").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if fixed_bracket:
+        sl_pct = 0.012
+        tp_pct = 0.010
+        tp2_pct = 0.020
+    else:
+        multiplier = float(policy_get("sl_atr_multiplier", 1.8) or 1.8)
+        sl_roi_min = float(policy_get("sl_roi_min", 0.06) or 0.06)
+        sl_roi_max = float(policy_get("sl_roi_max", 0.12) or 0.12)
+        tp1_roi_target = float(policy_get("tp1_roi", 0.05) or 0.05)
+        single_tp_only = bool(policy_get("single_tp_only", False))
+        tp2_roi_target = 0.0 if single_tp_only else float(
+            policy_get("tp2_roi", 0.10) or 0.10
+        )
+        sl_pct = min(
+            sl_roi_max / lev,
+            max(sl_roi_min / lev, multiplier * atr_frac),
+        )
+        tp_pct = min(0.036, max(0.0, tp1_roi_target / lev))
+        tp2_pct = 0.0 if single_tp_only else min(0.048, max(0.0, tp2_roi_target / lev))
+        if min_risk_reward > 0 and tp_pct > 0:
+            sl_pct = max(sl_roi_min / lev, min(sl_pct, tp_pct / min_risk_reward))
     long = _is_long(direction)
     sl_raw = entry * (1.0 - sl_pct) if long else entry * (1.0 + sl_pct)
     tp_raw = entry * (1.0 + tp_pct) if long else entry * (1.0 - tp_pct)
