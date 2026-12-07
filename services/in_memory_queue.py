@@ -113,6 +113,7 @@ class InMemoryExecutionQueue:
         )
 
         payload = dict(item)
+        is_sd = False
         if is_strategy_d_exclusive_enabled():
             allowed, err = is_strategy_d_allowed(
                 payload.get("strategy_id"),
@@ -123,12 +124,18 @@ class InMemoryExecutionQueue:
                 self.discarded_total += 1
                 self.last_discard_reason = err
                 return False, err
+            is_sd = True
+        else:
+            is_sd = str(payload.get("strategy_id") or "").strip().lower() == "strategy_d"
 
         broker = str(payload.get("broker") or payload.get("exchange") or "").strip().lower()
         symbol = normalize_symbol(payload.get("symbol") or payload.get("perp_ticker") or "")
         idem = str(payload.get("idempotency_key") or payload.get("signal_id") or "").strip()
+        # Strategy D: one symbol = one open/in-flight position globally, even
+        # when different brokers list the same base asset.
+        claim_broker = "*" if is_sd else broker
 
-        claimed, reason = await self.try_claim(broker, symbol, idempotency_key=idem)
+        claimed, reason = await self.try_claim(claim_broker, symbol, idempotency_key=idem)
         if not claimed:
             self.discarded_total += 1
             self.last_discard_reason = reason
@@ -136,11 +143,19 @@ class InMemoryExecutionQueue:
 
         q = self._get_queue()
         try:
-            q.put_nowait({**payload, "_mem_broker": broker, "_mem_symbol": symbol, "_mem_idem": idem})
+            q.put_nowait(
+                {
+                    **payload,
+                    "_mem_broker": broker,
+                    "_mem_claim_broker": claim_broker,
+                    "_mem_symbol": symbol,
+                    "_mem_idem": idem,
+                }
+            )
             self.enqueued_total += 1
             return True, "OK"
         except asyncio.QueueFull:
-            self.release(broker, symbol, release_idempotency_key=idem)
+            self.release(claim_broker, symbol, release_idempotency_key=idem)
             self.discarded_total += 1
             self.last_discard_reason = "queue_full"
             return False, "queue_full"
@@ -158,6 +173,7 @@ class InMemoryExecutionQueue:
         q = self._get_queue()
         queued_item = await q.get()
         broker = queued_item.get("_mem_broker", item.get("broker") or item.get("exchange"))
+        claim_broker = queued_item.get("_mem_claim_broker", broker)
         symbol = queued_item.get("_mem_symbol", item.get("symbol") or item.get("perp_ticker"))
         idem = queued_item.get("_mem_idem", "")
         try:
@@ -165,12 +181,12 @@ class InMemoryExecutionQueue:
             self.executed_total += 1
             if isinstance(res, dict) and not res.get("ok") and not res.get("success"):
                 # Failed before exchange acceptance: allow retry on next fresh signal
-                self.release(broker, symbol, release_idempotency_key=idem)
+                self.release(claim_broker, symbol, release_idempotency_key=idem)
             else:
-                self.release(broker, symbol)
+                self.release(claim_broker, symbol)
             return res
         except Exception:
-            self.release(broker, symbol, release_idempotency_key=idem)
+            self.release(claim_broker, symbol, release_idempotency_key=idem)
             raise
         finally:
             q.task_done()
@@ -185,6 +201,7 @@ class InMemoryExecutionQueue:
         while not q.empty():
             queued_item = q.get_nowait()
             broker = queued_item.get("_mem_broker", "")
+            claim_broker = queued_item.get("_mem_claim_broker", broker)
             symbol = queued_item.get("_mem_symbol", "")
             idem = queued_item.get("_mem_idem", "")
             try:
@@ -192,7 +209,7 @@ class InMemoryExecutionQueue:
                 self.executed_total += 1
                 results.append(res)
             finally:
-                self.release(broker, symbol, release_idempotency_key=idem if idem and False else "")
+                self.release(claim_broker, symbol, release_idempotency_key=idem if idem and False else "")
                 q.task_done()
         return results
 

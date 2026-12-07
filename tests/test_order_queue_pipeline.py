@@ -437,9 +437,12 @@ async def test_zero_idle_direct_live_scan_fills_target(tmp_path):
     assert top["strategy_id"] == "POSITION_CHECKER"
     assert top["immediate_sync"] is True
     assert top["leverage"] == 5
-    # Prices are intentionally omitted: the receiver derives exact tick-rounded
-    # SL/TP from entry + ROI defaults (7.5% / 8.0%) so the strict guard passes.
-    assert "tp1" not in top and "stop_loss" not in top
+    # Every entry now carries its explicit reduce-only SL + TP prices.
+    assert float(top["stop_loss"]) > 0
+    assert float(top["tp1"]) > 0
+    if top["side"] == "LONG":
+        assert float(top["stop_loss"]) < float(top["entry"])
+        assert float(top["tp1"]) > float(top["entry"])
     assert top["single_tp"] is True
     assert top["sl_roi_pct"] == 7.5
     assert top["tp1_roi_pct"] == 8.0

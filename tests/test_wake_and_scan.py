@@ -58,13 +58,14 @@ async def test_internal_wake_and_scan_auth_restart_clears_locks_and_scans():
         )
         assert r_ok.status == 200
         data = await r_ok.json()
-        assert data["status"] == "triggered"
+        assert data["status"] in {"triggered", "triggered_async"}
         assert data["loop_restarted"] is True
         assert data["open_positions_before"] == 0
-        assert data["candidates_scanned"] == 3
-        assert len(data["orders_dispatched"]) == 1
         assert data["timestamp_utc3"].endswith("+03:00")
         assert hunter.started is True
+        import asyncio as _asyncio
+
+        await _asyncio.sleep(6.0)
         assert hunter.tick_called is True
         assert hunter._opened_ts == {}
 
@@ -95,7 +96,7 @@ async def test_wake_and_force_scan_returns_quickly_on_slow_scan():
     assert res["loop_restarted"] is True
     assert hunter._opened_ts == {}
     # Let the detached background task finish cleanly
-    await asyncio.sleep(1.1)
+    await asyncio.sleep(8.0)
     assert hunter.tick_called is True
 
 

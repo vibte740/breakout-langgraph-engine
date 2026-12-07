@@ -50,20 +50,20 @@ REQUIRED_OUTPUT_KEYS = {
 def _make_trend_candles(
     *,
     direction: str = "LONG",
-    bars: int = 45,
+    bars: int = 120,
     base_ts_ms: int = 1_796_500_000_000,
     include_unfinished_tail: bool = True,
     last_body_ratio: float = 0.85,
     last_rvol_mult: float = 2.2,
-    step_pct: float = 0.0009,
+    step_pct: float = 0.0018,
 ) -> tuple[list[list[float]], float]:
-    """Build deterministic 1m OHLCV candles that align EMA9/21, RSI7, VWAP, ADX7."""
+    """Build deterministic 1m OHLCV candles in the Sweet-Spot Quality Zone."""
     rows: list[list[float]] = []
     px = 100.0
     sign = 1.0 if direction == "LONG" else -1.0
-    # Realistic stair-stepped trend with balanced pullbacks so RSI7 stays ~63-68 (or ~32-37)
-    # and price tracks cleanly near EMA9 without triggering anti-chase overextension.
-    pattern = (0.0012, -0.0007, 0.0011, -0.0007, 0.0009)
+    # Balanced stair-step trend keeps RSI7 ~63-65 LONG (or ~35-37 SHORT),
+    # cleanly inside the 44-66 / 34-56 sweet-spot ranges.
+    pattern = (0.0009, -0.0010, 0.0009, -0.0010, 0.0008)
     for i in range(bars):
         ts = base_ts_ms + i * 60_000
         if i < 16:
@@ -173,12 +173,24 @@ def test_hard_rejections_override_score() -> None:
     assert s_wide.signal_status == SIGNAL_NO_TRADE
     assert "excessive_spread" in s_wide.rejection_reason
 
-    # 4. Low orderbook depth rejected
+    # 4. orderbook_depth_usd=None MUST NOT reject; explicit < $500 rejects low_orderbook_liquidity
+    s_none_liq = evaluate_strategy_d_signal(
+        "SOLUSDT", rows, spread_pct=0.0002, spread_confirmed=True, orderbook_depth_usd=None, quote_volume_24h_usd=10_000_000.0, now_ts=now_ts
+    )
+    assert s_none_liq.signal_status in {SIGNAL_LONG, SIGNAL_STRONG_LONG}
+
     s_liq = evaluate_strategy_d_signal(
-        "SOLUSDT", rows, spread_pct=0.0002, spread_confirmed=True, orderbook_depth_usd=5_000.0, now_ts=now_ts
+        "SOLUSDT", rows, spread_pct=0.0002, spread_confirmed=True, orderbook_depth_usd=200.0, now_ts=now_ts
     )
     assert s_liq.signal_status == SIGNAL_NO_TRADE
     assert "low_orderbook_liquidity" in s_liq.rejection_reason
+
+    # Missing spread with >=$5M 24h volume defaults to 0.02% cleanly
+    s_default_spread = evaluate_strategy_d_signal(
+        "SOLUSDT", rows, spread_pct=None, spread_confirmed=False, orderbook_depth_usd=None, quote_volume_24h_usd=10_000_000.0, now_ts=now_ts
+    )
+    assert s_default_spread.signal_status in {SIGNAL_LONG, SIGNAL_STRONG_LONG}
+    assert s_default_spread.spread_percentage == 0.02
 
     # 5. Stale candle rejected
     s_stale = evaluate_strategy_d_signal(
@@ -202,26 +214,150 @@ def test_hard_rejections_override_score() -> None:
     assert "existing_position_open" in s_open.rejection_reason
 
 
-def test_rvol_only_and_neutral_rsi_rejected() -> None:
-    # Flat sideways market with RSI ~50 and huge RVOL spike -> must NOT enter
+def _make_exhausted_candles(direction: str, bars: int = 40) -> tuple[list[list[float]], float]:
+    """Monotonic run that pushes RSI7 to an exhausted extreme (100 or 0)."""
+    rows: list[list[float]] = []
+    px = 100.0
+    sign = 1.0 if direction == "LONG" else -1.0
+    base_ts = 1_796_500_000_000
+    for i in range(bars):
+        op = px
+        cl = op * (1.0 + sign * 0.004)
+        hi = max(op, cl) * 1.0002
+        lo = min(op, cl) * 0.9998
+        px = cl
+        rows.append(
+            [
+                base_ts + i * 60_000,
+                round(op, 6),
+                round(hi, 6),
+                round(lo, 6),
+                round(cl, 6),
+                1000.0 * (2.2 if i == bars - 1 else 1.0),
+            ]
+        )
+    now_ts = (rows[-1][0] + 60_000) / 1000.0 + 5.0
+    return rows, now_ts
+
+
+def test_sweet_spot_gates_reject_exhausted_rsi_dead_volume_and_wide_spread() -> None:
+    # Exhausted oversold shorts (RSI < 34) and overbought longs (RSI > 66)
+    for direction, fragment in (("SHORT", "rsi7_out_of_short_range"), ("LONG", "rsi7_out_of_long_range")):
+        rows, now_ts = _make_exhausted_candles(direction)
+        sig = evaluate_strategy_d_signal(
+            "UNIUSDT",
+            rows,
+            spread_pct=0.0002,
+            spread_confirmed=True,
+            orderbook_depth_usd=None,
+            quote_volume_24h_usd=20_000_000.0,
+            now_ts=now_ts,
+        )
+        assert sig.signal_status == SIGNAL_NO_TRADE
+        assert fragment in sig.rejection_reason
+
+    # Dead volume: RVOL below 0.95
+    low_rows, low_now = _make_trend_candles(direction="LONG", last_rvol_mult=0.50)
+    low_sig = evaluate_strategy_d_signal(
+        "SOLUSDT",
+        low_rows,
+        spread_pct=0.0002,
+        spread_confirmed=True,
+        orderbook_depth_usd=None,
+        quote_volume_24h_usd=20_000_000.0,
+        now_ts=low_now,
+    )
+    assert low_sig.signal_status == SIGNAL_NO_TRADE
+    assert "dead_volume_rvol" in low_sig.rejection_reason
+
+    # Wide spread: any spread above 0.06% must be rejected
+    wide_rows, wide_now = _make_trend_candles(direction="LONG")
+    wide_sig = evaluate_strategy_d_signal(
+        "SOLUSDT",
+        wide_rows,
+        spread_pct=0.0007,
+        spread_confirmed=True,
+        orderbook_depth_usd=None,
+        quote_volume_24h_usd=20_000_000.0,
+        now_ts=wide_now,
+    )
+    assert wide_sig.signal_status == SIGNAL_NO_TRADE
+    assert "excessive_spread" in wide_sig.rejection_reason
+
+    # Counter-trend 5m: a 1m LONG setup must be blocked when 5m closes below EMA20.
+    long_rows, long_now = _make_trend_candles(direction="LONG")
+    bearish_5m, _ = _make_trend_candles(direction="SHORT")
+    trend_sig = evaluate_strategy_d_signal(
+        "SOLUSDT",
+        long_rows,
+        ohlcv_5m=bearish_5m,
+        spread_pct=0.0002,
+        spread_confirmed=True,
+        orderbook_depth_usd=None,
+        quote_volume_24h_usd=20_000_000.0,
+        now_ts=long_now,
+    )
+    assert trend_sig.signal_status == SIGNAL_NO_TRADE
+    assert "counter_trend_5m_long" in trend_sig.rejection_reason
+
+    # Weak candle body
+    weak_rows, weak_now = _make_trend_candles(direction="LONG", last_body_ratio=0.20)
+    weak_sig = evaluate_strategy_d_signal(
+        "SOLUSDT",
+        weak_rows,
+        spread_pct=0.0002,
+        spread_confirmed=True,
+        orderbook_depth_usd=None,
+        quote_volume_24h_usd=20_000_000.0,
+        now_ts=weak_now,
+    )
+    assert weak_sig.signal_status == SIGNAL_NO_TRADE
+    assert "weak_candle_body" in weak_sig.rejection_reason
+
+
+def test_flat_low_atr_chop_rejected_and_relaxed_long_short_approved() -> None:
+    # Flat low-volatility choppy market must NOT trade
     base_ts = 1_796_500_000_000
     rows = []
     for i in range(40):
-        op = 100.0 + (0.01 if i % 2 == 0 else -0.01)
-        cl = 100.0 + (-0.01 if i % 2 == 0 else 0.01)
-        vol = 9000.0 if i == 39 else 1000.0
-        rows.append([base_ts + i * 60_000, op, max(op, cl) + 0.02, min(op, cl) - 0.02, cl, vol])
+        op = 100.0
+        cl = 100.001 if i % 2 == 0 else 99.999
+        rows.append([base_ts + i * 60_000, op, 100.005, 99.995, cl, 1000.0])
     now_ts = (rows[-1][0] + 60_000) / 1000.0
     sig = evaluate_strategy_d_signal(
         "BTCUSDT",
         rows,
         spread_pct=0.0001,
         spread_confirmed=True,
-        orderbook_depth_usd=500_000.0,
+        orderbook_depth_usd=None,
+        quote_volume_24h_usd=50_000_000.0,
         already_closed=True,
         now_ts=now_ts,
     )
     assert sig.signal_status == SIGNAL_NO_TRADE
+
+    # Sweet-spot thresholds (body_ratio>=0.35, rvol>=0.95, spread<=0.06%,
+    # depth=None) approve BOTH LONG & SHORT.
+    for d in ("LONG", "SHORT"):
+        c_rows, c_now = _make_trend_candles(
+            direction=d,
+            include_unfinished_tail=True,
+            last_body_ratio=0.50,
+            last_rvol_mult=1.30,
+        )
+        ok_sig = evaluate_strategy_d_signal(
+            "AVAXUSDT",
+            c_rows,
+            spread_pct=0.0004,
+            spread_confirmed=True,
+            orderbook_depth_usd=None,
+            quote_volume_24h_usd=12_000_000.0,
+            now_ts=c_now,
+        )
+        assert ok_sig.direction == d
+        assert ok_sig.is_executable is True
+        assert ok_sig.signal_score >= 55.0
+        assert ok_sig.rvol20 is not None and ok_sig.rvol20 >= 0.95
 
 
 def test_exit_engine_tp1_be_trailing_stagnation_reversal_and_10m_cap() -> None:

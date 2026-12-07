@@ -33,6 +33,7 @@ from graph.nodes import (
     position_checker_node,
     order_list_node,
     manage_positions_node,
+    strategy_d_session_monitor_node,
 )
 from models.state import CoinMonitorState, create_initial_state
 from graph.nodes_micro_scalp import (
@@ -307,6 +308,7 @@ def create_breakout_workflow() -> StateGraph:
     workflow.add_node("position_checker", position_checker_node)
     workflow.add_node("order_list", order_list_node)
     workflow.add_node("manage_positions", manage_positions_node)
+    workflow.add_node("strategy_d_session_monitor", strategy_d_session_monitor_node)
 
     # Define edges
     workflow.set_entry_point("position_checker")
@@ -322,7 +324,8 @@ def create_breakout_workflow() -> StateGraph:
         },
     )
     workflow.add_edge("order_list", "hourly_scanner")
-    workflow.add_edge("manage_positions", END)
+    workflow.add_edge("manage_positions", "strategy_d_session_monitor")
+    workflow.add_edge("strategy_d_session_monitor", END)
 
     # Route after hourly scanner
     workflow.add_conditional_edges(
@@ -645,6 +648,49 @@ class BreakoutEngine:
                     continue
 
         fast_task = asyncio.create_task(_fast_profit_floor_loop(), name="profit-floor-1s")
+
+        async def _strategy_d_session_loop() -> None:
+            """Every 1s: reconcile/monitor StrategyDSessionManager positions."""
+            from services.live_position_guardian import ReceiverGateway
+            from services.strategy_d_session_manager import get_strategy_d_session_manager
+
+            mgr = get_strategy_d_session_manager()
+            gw = ReceiverGateway(settings=settings)
+            reconciled = False
+            try:
+                while not stop_event.is_set():
+                    try:
+                        if not reconciled:
+                            try:
+                                live_pos = list(await gw.list_live_positions())
+                            except Exception as rec_exc:
+                                logger.warning("STRATEGY_D_STARTUP_RECONCILE_RETRY | %s", rec_exc)
+                            else:
+                                summary = mgr.reconcile_on_startup(live_pos)
+                                reconciled = True
+                                logger.info(
+                                    "STRATEGY_D_STARTUP_RECONCILED | active=%d adopted=%d closed=%d",
+                                    summary["active"],
+                                    summary["adopted"],
+                                    summary["closed"],
+                                )
+                        await strategy_d_session_monitor_node(
+                            create_initial_state([]), gateway=gw
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(f"Strategy D 1s session monitor error: {exc}")
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue
+            finally:
+                await gw.close()
+
+        sd_session_task = asyncio.create_task(
+            _strategy_d_session_loop(), name="strategy-d-session-monitor"
+        )
 
         # Always-on live position guardian (3s anti-stop-hunt / regime-flip /
         # profit-lock sub-agent). It reads live positions from the receiver and
@@ -1217,6 +1263,8 @@ class BreakoutEngine:
             stop_event.set()
             fast_task.cancel()
             await asyncio.gather(fast_task, return_exceptions=True)
+            sd_session_task.cancel()
+            await asyncio.gather(sd_session_task, return_exceptions=True)
             if guardian is not None:
                 try:
                     await guardian.stop()

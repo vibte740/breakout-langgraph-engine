@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from loguru import logger
 
@@ -396,6 +396,7 @@ class PositionChecker:
         self._strategy_d_logged_candles: dict[tuple[str, int], float] = {}
         self._strategy_d_peak_prices: dict[str, float] = {}
         self._strategy_d_shadow_ts: float = 0.0
+        self._strategy_d_protect_ts: float = 0.0
         self._exit_locks: dict[str, asyncio.Lock] = {}
         self._adaptive_states: dict[str, Any] = {}
         self._adaptive_shadow_logged: set[tuple[str, str]] = set()
@@ -565,6 +566,86 @@ class PositionChecker:
                 counts[broker] += 1
         return counts
 
+    async def _ensure_strategy_d_exchange_brackets(
+        self,
+        positions: Sequence[Mapping[str, Any]],
+        gateway: Any,
+        now: float,
+        result: CheckerResult,
+    ) -> None:
+        """Ensure every Strategy D position has native reduce-only SL + TP.
+
+        Runs on the same 1s-3s checker tick as the session manager. The receiver
+        endpoint retries SL/TP three times and emergency-closes on SL failure.
+        """
+        if gateway is None or now - self._strategy_d_protect_ts < 3.0:
+            return
+        method = getattr(gateway, "attach_strategy_d_protection", None)
+        if not callable(method):
+            return
+        self._strategy_d_protect_ts = now
+        for pos in positions:
+            blob = " ".join(
+                str(pos.get(k) or "").lower()
+                for k in ("strategy", "strategy_id", "strategy_detail", "source", "session_id")
+            )
+            broker = str(pos.get("broker") or "").strip().lower()
+            sym = str(pos.get("symbol") or "").strip().upper()
+            side = str(pos.get("side") or "").strip().upper()
+            if not broker or not sym or side not in {"LONG", "SHORT"}:
+                continue
+            is_sd = "strategy_d" in blob
+            if not is_sd:
+                try:
+                    from services.strategy_d_session_manager import (
+                        get_strategy_d_session_manager,
+                    )
+
+                    is_sd = get_strategy_d_session_manager().has_active_session(
+                        broker, sym
+                    )
+                except Exception:
+                    is_sd = False
+            if not is_sd:
+                continue
+            sl = float(pos.get("stop_loss") or pos.get("current_sl") or 0.0)
+            tp_count = int(pos.get("tp_count") or 0)
+            tp = float(pos.get("take_profit") or 0.0)
+            if sl > 0 and (tp_count > 0 or tp > 0):
+                continue
+            try:
+                res = await method(
+                    broker=broker,
+                    symbol=sym,
+                    side=side,
+                    mode=str(pos.get("mode") or "live"),
+                    reason="position_checker_self_heal",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "POSITION_CHECKER_HEAL_FAILED | %s | %s | error=%s",
+                    broker, sym, exc,
+                )
+                continue
+            if res.get("closed"):
+                result.rejections.append(
+                    f"strategy_d_emergency_closed:{sym}:{res.get('reason')}"
+                )
+                logger.critical(
+                    "POSITION_CHECKER_HEALED | %s | %s | EMERGENCY_CLOSE reason=%s",
+                    broker, sym, res.get("reason"),
+                )
+            elif res.get("sl_verified") and res.get("tp_verified"):
+                logger.critical(
+                    "POSITION_CHECKER_HEALED | %s | %s | Attached Missing SL=%s & TP=%s",
+                    broker, sym, res.get("new_sl"), res.get("tp"),
+                )
+            elif res.get("sl_verified"):
+                logger.warning(
+                    "POSITION_CHECKER_HEAL_PARTIAL | %s | %s | SL active, TP retry pending",
+                    broker, sym,
+                )
+
     # -- Tier 1a: unconditional lifetime + net-PnL exit rule -------------
     async def _enforce_exits(
         self, positions: list[dict[str, Any]], result: CheckerResult
@@ -612,6 +693,7 @@ class PositionChecker:
         now = self.clock()
         survivors: list[dict[str, Any]] = []
         gateway = await self._ensure_gateway()
+        await self._ensure_strategy_d_exchange_brackets(positions, gateway, now, result)
         for pos in positions:
             held = _held_seconds(pos, now)
             sym = str(pos.get("symbol") or "").upper()
@@ -619,49 +701,19 @@ class PositionChecker:
             peak_key = f"{broker}:{sym}:{str(pos.get('side') or '').upper()}"
             strat_blob = " ".join(
                 str(pos.get(k) or "").lower()
-                for k in ("strategy", "strategy_id", "strategy_detail")
+                for k in ("strategy", "strategy_id", "strategy_detail", "source", "session_id")
             )
-            if "strategy_d" in strat_blob:
-                from services.strategy_d_scalper import (
-                    config_from_settings as _sd_cfg_fn,
-                    evaluate_strategy_d_exit,
-                )
+            try:
+                from services.strategy_d_session_manager import get_strategy_d_session_manager
 
-                sd_cfg = _sd_cfg_fn(self.settings)
-                opened_at = now - held if held > 0 else now
-                entry_px = f(pos.get("entry_price") or pos.get("avg_price"))
-                mark_px = f(pos.get("mark_price") or pos.get("last_price") or entry_px)
-                qty_val = abs(f(pos.get("qty") or pos.get("size") or pos.get("contracts")))
-                rows_1m: list[Any] | None = None
-                try:
-                    ms = await self._ensure_market_service()
-                    if ms is not None:
-                        rows_1m = await asyncio.wait_for(
-                            ms.fetch_ohlcv(sym, "1m", 40), timeout=2.5
-                        )
-                except Exception:
-                    rows_1m = None
-                sd_res = evaluate_strategy_d_exit(
-                    side=str(pos.get("side") or "LONG"),
-                    entry_price=entry_px,
-                    mark_price=mark_px,
-                    qty=qty_val,
-                    opened_at=opened_at,
-                    now_ts=now,
-                    closed_candles_1m=rows_1m,
-                    already_closed=False,
-                    peak_price=self._strategy_d_peak_prices.get(peak_key),
-                    config=sd_cfg,
-                )
-                if sd_res.get("peak_price") is not None:
-                    self._strategy_d_peak_prices[peak_key] = float(sd_res["peak_price"])
-                if not sd_res.get("should_close"):
-                    survivors.append(pos)
-                    continue
-                reason = str(sd_res.get("reason") or "STRATEGY_D_EXIT")
-                net_pnl = sd_res.get("net_pnl_usdt")
-                if net_pnl is not None and float(net_pnl) < 0:
-                    self._strategy_d_sl_cooldown_ts[sym] = now
+                _sd_mgr = get_strategy_d_session_manager()
+                _sd_owned = _sd_mgr.has_active_session(broker, sym)
+            except Exception:
+                _sd_owned = False
+            if _sd_owned or "strategy_d" in strat_blob:
+                # StrategyDSessionManager + tiny_profit own all Strategy D exits.
+                survivors.append(pos)
+                continue
             elif bool(getattr(self.settings, "adaptive_position_checker_enabled", False)):
                 ad_decision, ad_state = await self._evaluate_adaptive_for_position(pos, now)
                 if not ad_decision.get("should_close"):
@@ -1430,8 +1482,9 @@ class PositionChecker:
             )
             async with sem:
                 try:
-                    rows_1m, tob = await asyncio.gather(
-                        market_service.fetch_ohlcv(symbol, "1m", 80, exchange_id=preferred_broker or None),
+                    rows_1m, rows_5m, tob = await asyncio.gather(
+                        market_service.fetch_ohlcv(symbol, "1m", 120, exchange_id=preferred_broker or None),
+                        market_service.fetch_ohlcv(symbol, "5m", 80, exchange_id=preferred_broker or None),
                         market_service.fetch_top_of_book(symbol, exchange_id=preferred_broker or None),
                         return_exceptions=True,
                     )
@@ -1459,10 +1512,29 @@ class PositionChecker:
                     if tob.get("spread_pct") is not None:
                         spread_val = float(tob["spread_pct"])
                     resolved_ex = str(tob.get("exchange") or preferred_broker).lower()
+                quote_vol_24h = f(item.get("quote_volume_24h"), 0.0)
                 if spread_val is None:
                     db_spread_pct = f(item.get("spread_pct"), 0.0)
                     if db_spread_pct > 0:
                         spread_val = db_spread_pct / 100.0
+                if spread_val is None and hasattr(market_service, "fetch_order_book"):
+                    try:
+                        ob = await asyncio.wait_for(
+                            market_service.fetch_order_book(
+                                symbol, exchange_id=preferred_broker or None, limit=5
+                            ),
+                            timeout=2.0,
+                        )
+                        if isinstance(ob, dict):
+                            bids = ob.get("bids") or []
+                            asks = ob.get("asks") or []
+                            if bids and asks and float(bids[0][0]) > 0 and float(asks[0][0]) > 0:
+                                mid_px = (float(bids[0][0]) + float(asks[0][0])) / 2.0
+                                spread_val = (float(asks[0][0]) - float(bids[0][0])) / mid_px
+                    except Exception:
+                        pass
+                if spread_val is None and quote_vol_24h >= 5_000_000.0:
+                    spread_val = 0.0002
 
                 depth_usd: float | None = None
                 try:
@@ -1488,14 +1560,28 @@ class PositionChecker:
                     self._strategy_d_seen_candles.get((b, symbol), 0) == last_closed_ts_ms and last_closed_ts_ms > 0
                     for b in BROKERS
                 )
-                in_cd = (now - self._strategy_d_sl_cooldown_ts.get(symbol, 0.0)) < cfg.loss_cooldown_seconds
+                in_cd = (
+                    now - self._strategy_d_sl_cooldown_ts.get(symbol, 0.0)
+                ) < cfg.loss_cooldown_seconds
+                try:
+                    from services.strategy_d_session_manager import (
+                        get_strategy_d_session_manager,
+                    )
+
+                    in_cd = in_cd or get_strategy_d_session_manager().is_symbol_cooling_down(
+                        symbol, now
+                    )
+                except Exception:
+                    pass
                 sig = evaluate_strategy_d_signal(
                     symbol,
                     rows_1m,
+                    ohlcv_5m=rows_5m if not isinstance(rows_5m, BaseException) else None,
                     spread_pct=spread_val,
                     spread_confirmed=(spread_val is not None),
                     spread_is_fraction=True,
                     orderbook_depth_usd=depth_usd,
+                    quote_volume_24h_usd=quote_vol_24h or None,
                     has_open_position=(symbol in open_syms),
                     is_duplicate_candle=dup,
                     in_loss_cooldown=in_cd,
@@ -1573,6 +1659,7 @@ class PositionChecker:
                     "atr_percentage": sig.atr_percentage,
                     "candle_strength": sig.candle_strength,
                     "spread_pct": round((sig.spread_percentage or 0.0) / 100.0, 6),
+                    "quote_volume_24h": quote_vol_24h,
                     "score": sig.signal_score,
                     "signal_status": sig.signal_status,
                     "stop_loss": sig.stop_loss,
@@ -2024,20 +2111,22 @@ class PositionChecker:
             int(getattr(self.settings, "order_list_leverage", 5) or 5),
         )
         if is_strategy_d:
-            sl_roi = max(0.5, f(setup.get("sl_roi_pct"), 3.0))
-            tp1_roi = max(0.5, f(setup.get("tp1_roi_pct"), 2.5))
-            tp2_roi = max(0.5, f(setup.get("tp2_roi_pct"), 4.5))
-            move_sl = (sl_roi / 100.0) / leverage
-            move_tp1 = (tp1_roi / 100.0) / leverage
-            move_tp2 = (tp2_roi / 100.0) / leverage
-            if side == "LONG":
-                sl_price = entry_price * (1.0 - move_sl)
-                tp1_price = entry_price * (1.0 + move_tp1)
-                tp2_price = entry_price * (1.0 + move_tp2)
-            else:
-                sl_price = entry_price * (1.0 + move_sl)
-                tp1_price = entry_price * (1.0 - move_tp1)
-                tp2_price = entry_price * (1.0 - move_tp2)
+            from services.tiny_profit import protective_stop_price, take_profit_price
+
+            # Zero naked positions: every Strategy D entry carries BOTH a wide
+            # catastrophe reduce-only SL and a native reduce-only TP.
+            sl_price = protective_stop_price(entry_price, side)
+            tp1_price = take_profit_price(entry_price, side)
+            sl_roi = round(
+                abs(entry_price - sl_price) / entry_price * leverage * 100.0,
+                4,
+            )
+            tp1_roi = round(
+                abs(tp1_price - entry_price) / entry_price * leverage * 100.0,
+                4,
+            )
+            tp2_roi = 0.0
+            tp2_price = 0.0
         else:
             sl_roi = max(1.0, f(getattr(self.settings, "order_list_sl_roi_pct", 7.5), 7.5))
             tp1_roi = max(1.0, f(getattr(self.settings, "order_list_tp1_roi_pct", 8.0), 8.0))
@@ -2073,9 +2162,10 @@ class PositionChecker:
             "sl_roi_pct": sl_roi,
             "tp1_roi_pct": tp1_roi,
             "tp2_roi_pct": tp2_roi,
-            "single_tp": not is_strategy_d,
-            "tp1_close_pct": 0.50 if is_strategy_d else 1.0,
-            "tp2_close_pct": 0.50 if is_strategy_d else 0.0,
+            "single_tp": True,
+            "backstop_only": False,
+            "tp1_close_pct": 1.0,
+            "tp2_close_pct": 0.0,
             "leverage": leverage,
             "margin_mode": "isolated",
             "strategy": "STRATEGY_D" if is_strategy_d else "POSITION_CHECKER",
@@ -2087,6 +2177,8 @@ class PositionChecker:
                 f"rvol={setup.get('rvol', '-')}|spread={setup.get('spread_pct', '-')}|"
                 f"{str(setup.get('reason') or '')[:120]}"
             ),
+            "spread_pct": f(setup.get("spread_pct"), 0.0),
+            "volume_24h_usd": f(setup.get("quote_volume_24h"), 0.0),
             "setup_type": "zero_idle_live" if is_strategy_d else "position_checker_live",
             "origin": "lg",
             "mode": "LIVE",
@@ -2103,10 +2195,33 @@ class PositionChecker:
             "confidence": round(min(0.99, max(0.5, f(setup.get("score"), 72.0) / 100.0)), 3) if is_strategy_d else 0.72,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now)),
         }
+        sd_mgr = None
+        pending_session = None
         if is_strategy_d:
             self._strategy_d_seen_candles[(broker, symbol)] = candle_ts_ms
+            try:
+                from services.strategy_d_session_manager import get_strategy_d_session_manager
+
+                sd_mgr = get_strategy_d_session_manager()
+                pending_session = sd_mgr.begin_pending_entry(
+                    broker=broker,
+                    symbol=symbol,
+                    side=side,
+                    entry_price=entry_price,
+                    margin_usdt=f(payload.get("max_margin_usdt"), 2.5),
+                    leverage=leverage,
+                    backstop_price=sl_price,
+                    temp_id=str(payload.get("signal_id") or bucket),
+                    now=now,
+                )
+            except Exception as _sd_exc:
+                logger.warning("STRATEGY_D_PENDING_SESSION_FAILED: %s", _sd_exc)
+                sd_mgr = None
+                pending_session = None
         webhook = await self._ensure_webhook()
         if webhook is None:
+            if sd_mgr is not None and pending_session is not None:
+                sd_mgr.fail_pending_entry(pending_session["session_id"], "webhook_unavailable")
             return {"ok": False, "error": "webhook_unavailable"}
 
         from services.in_memory_queue import get_in_memory_execution_queue
@@ -2122,29 +2237,63 @@ class PositionChecker:
         mem_queue = get_in_memory_execution_queue()
         result = await mem_queue.execute_now(payload, _send_direct)
         if result.get("skipped") and not result.get("response"):
+            if sd_mgr is not None and pending_session is not None:
+                sd_mgr.fail_pending_entry(
+                    pending_session["session_id"], str(result.get("error") or "in_flight")
+                )
             return {"ok": False, "skipped": True, "error": str(result.get("error") or "in_flight")}
         body = result.get("response") if isinstance(result.get("response"), dict) else {}
         status = str(body.get("status") or "").lower()
         accepted = {"ok", "executed", "partial_brackets", "accepted", "dry_run"}
         if not result.get("success"):
+            err_msg = str(result.get("error") or "webhook_rejected")
+            if sd_mgr is not None and pending_session is not None:
+                sd_mgr.fail_pending_entry(pending_session["session_id"], err_msg)
             return {
                 "ok": False,
-                "error": str(result.get("error") or "webhook_rejected"),
+                "error": err_msg,
                 "status": status,
                 "body": body,
             }
         if status and status not in accepted:
+            err_msg = str(body.get("error") or body.get("detail") or status)
+            if sd_mgr is not None and pending_session is not None:
+                sd_mgr.fail_pending_entry(pending_session["session_id"], err_msg)
             return {
                 "ok": False,
-                "error": str(body.get("error") or body.get("detail") or status),
+                "error": err_msg,
                 "status": status,
                 "body": body,
             }
+        filled_entry = f(body.get("entry"), entry_price)
+        order_id = str(body.get("entry_order_id") or body.get("order_id") or body.get("orderId") or "")
+        if sd_mgr is not None and pending_session is not None:
+            try:
+                margin_used = f(body.get("margin_usdt"), f(payload.get("max_margin_usdt"), 2.5))
+                notional_used = f(body.get("notional"), round(margin_used * leverage, 4))
+                qty_filled = f(body.get("filled_qty") or body.get("qty"), 0.0)
+                if qty_filled <= 0 and filled_entry > 0:
+                    qty_filled = notional_used / filled_entry
+                backstop_oid = str(body.get("sl_algo_id") or body.get("sl_order_id") or "")
+                sd_mgr.activate_session(
+                    pending_session_id=pending_session["session_id"],
+                    entry_order_id=order_id,
+                    entry_price=filled_entry,
+                    qty=qty_filled,
+                    margin_usdt=margin_used,
+                    notional_usdt=notional_used,
+                    leverage=leverage,
+                    exchange_backstop_order_id=backstop_oid,
+                    backstop_price=f(body.get("sl"), sl_price),
+                    now=time.time(),
+                )
+            except Exception as _sd_act_exc:
+                logger.warning("STRATEGY_D_ACTIVATE_SESSION_FAILED: %s", _sd_act_exc)
         return {
             "ok": True,
             "status": status or "accepted",
-            "entry_price": f(body.get("entry"), entry_price),
-            "order_id": body.get("order_id") or body.get("orderId"),
+            "entry_price": filled_entry,
+            "order_id": order_id or None,
             "body": body,
         }
 
@@ -2311,6 +2460,20 @@ class PositionChecker:
             result.llm_selection = "deterministic_fast_tick"
 
         counts = self._broker_counts(positions)
+        # Hard per-broker per-side exposure cap (default 2) on top of the
+        # global ``1 symbol = 1 open position`` dedupe below.
+        try:
+            from services.tiny_profit import TinyProfitConfig
+
+            max_per_side = max(1, int(TinyProfitConfig().max_per_side))
+        except Exception:
+            max_per_side = 2
+        side_counts: dict[tuple[str, str], int] = {}
+        for pos in positions:
+            b = str(pos.get("broker") or "").strip().lower()
+            sd = str(pos.get("side") or "").strip().upper()
+            if b and sd in {"LONG", "SHORT"}:
+                side_counts[(b, sd)] = side_counts.get((b, sd), 0) + 1
         existing = _open_symbol_set(positions)
         # Snapshot lag can hide a just-opened symbol for a cycle; keep a short
         # local lock so the same symbol is never opened on a second broker.
@@ -2341,6 +2504,14 @@ class PositionChecker:
                 if annotate:
                     result.rejections.append(f"no_funded_broker:{sym}")
                 return False
+            setup_side = str(setup.get("side") or "").strip().upper()
+            if side_counts.get((broker, setup_side), 0) >= max_per_side:
+                if annotate:
+                    result.rejections.append(
+                        f"max_per_side_reached:{sym}:{broker}:{setup_side}:"
+                        f"{side_counts[(broker, setup_side)]}>={max_per_side}"
+                    )
+                return False
             available = 0.0
             bal = balances.get(broker) if isinstance(balances, Mapping) else None
             if isinstance(bal, Mapping):
@@ -2362,6 +2533,7 @@ class PositionChecker:
                 return False
             existing.add(sym)
             counts[broker] = int(counts.get(broker, 0) or 0) + 1
+            side_counts[(broker, setup_side)] = side_counts.get((broker, setup_side), 0) + 1
             planned.append(
                 {
                     **setup,

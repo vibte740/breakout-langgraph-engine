@@ -582,6 +582,67 @@ class TelemetryHub:
                 }
             )
 
+        # Merge active Strategy D Per-Position Session State Manager rows
+        sd_sessions: list[dict[str, Any]] = []
+        try:
+            from services.strategy_d_session_manager import get_strategy_d_session_manager
+
+            sd_sessions = get_strategy_d_session_manager().list_active_sessions()
+        except Exception:
+            sd_sessions = []
+        if not sd_sessions:
+            sd_db = data_dir / "strategy_d_sessions.sqlite"
+            if sd_db.exists():
+                sd_sessions = _read_rows(
+                    sd_db,
+                    "SELECT * FROM strategy_d_sessions WHERE status != 'CLOSED' ORDER BY opened_at DESC",
+                )
+
+        pos_by_key = {
+            (str(p.get("broker") or "").upper(), str(p.get("symbol") or "").upper(), str(p.get("side") or "").upper()): p
+            for p in positions
+        }
+        for sess in sd_sessions:
+            b = str(sess.get("broker") or "").upper()
+            sym = str(sess.get("symbol") or "").upper()
+            side = str(sess.get("side") or "").upper()
+            sd_entry = {
+                "session_id": sess.get("session_id"),
+                "broker": b,
+                "symbol": sym,
+                "side": side,
+                "strategy": "STRATEGY_D",
+                "strategy_id": "strategy_d",
+                "strategy_label": "STRATEGY_D",
+                "status": sess.get("status") or "ARMED_OPEN",
+                "hold_seconds": round(_num(sess.get("hold_seconds")), 1),
+                "hold_s": round(_num(sess.get("hold_seconds")), 1),
+                "entry": _num(sess.get("entry_price")),
+                "mark": _num(sess.get("current_price")),
+                "unrealized_pnl": round(_num(sess.get("net_pnl_usdt")), 4),
+                "gross_pnl_usdt": round(_num(sess.get("gross_pnl_usdt")), 4),
+                "fees_usdt": round(_num(sess.get("fees_usdt")), 4),
+                "net_pnl_usdt": round(_num(sess.get("net_pnl_usdt")), 4),
+                "net_pnl_pct": round(_num(sess.get("net_pnl_pct")), 4),
+                "npnl_pct": round(_num(sess.get("net_pnl_pct")), 4),
+                "peak_net_pnl_pct": round(_num(sess.get("peak_net_pnl_pct")), 4),
+                "peak_npnl_pct": round(_num(sess.get("peak_net_pnl_pct")), 4),
+                "trough_net_pnl_pct": round(_num(sess.get("trough_net_pnl_pct")), 4),
+                "trail_floor_pct": round(_num(sess.get("trail_floor_pct")), 4),
+                "maker_since": _num(sess.get("maker_since")),
+                "backstop_price": _num(sess.get("backstop_price")),
+                "sl": _num(sess.get("backstop_price")),
+                "tp": None,
+                "exchange_backstop_order_id": sess.get("exchange_backstop_order_id") or "",
+                "maker_exit_order_id": sess.get("maker_exit_order_id") or "",
+            }
+            existing_pos = pos_by_key.get((b, sym, side))
+            if existing_pos is not None:
+                existing_pos.update(sd_entry)
+            else:
+                positions.append(sd_entry)
+                pos_by_key[(b, sym, side)] = sd_entry
+
         stale = bool(since_tick is not None and since_tick > 15)
         if positions:
             loop_status = "MANAGING_POSITIONS"
@@ -672,6 +733,7 @@ class TelemetryHub:
             },
             "scans": evaluations,
             "positions": positions,
+            "strategy_d_sessions": sd_sessions,
             "order_list": order_queue,
             "position_checker": checker_block,
             "guardian": {

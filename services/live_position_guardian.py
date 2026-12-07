@@ -567,6 +567,24 @@ class PositionGuardianState:
     first_seen_ts: float = 0.0
 
 
+def _is_strategy_d_position(raw: dict[str, Any], broker: str, symbol: str) -> bool:
+    """Return True if a live position belongs exclusively to StrategyDSessionManager."""
+    blob = " ".join(
+        str(raw.get(k) or "")
+        for k in ("strategy", "strategy_id", "strategy_detail", "source", "session_id")
+    ).lower()
+    if "strategy_d" in blob:
+        return True
+    try:
+        from services.strategy_d_session_manager import get_strategy_d_session_manager
+
+        if get_strategy_d_session_manager().has_active_session(broker, symbol):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def evaluate_position(
     position: LivePosition,
     *,
@@ -944,6 +962,34 @@ class ReceiverGateway:
             )
         return await self._post("/internal/guardian/apply", payload)
 
+    async def attach_strategy_d_protection(
+        self,
+        *,
+        broker: str,
+        symbol: str,
+        side: str,
+        mode: str = "live",
+        reason: str = "position_checker_self_heal",
+    ) -> dict[str, Any]:
+        """Ensure a Strategy D position has native reduce-only SL + TP.
+
+        The receiver performs up to 3 SL/TP retries and emergency-closes the
+        position if the catastrophe SL still cannot be verified.
+        """
+        return await self._post(
+            "/internal/guardian/apply",
+            {
+                "broker": str(broker or "").strip().lower(),
+                "symbol": str(symbol or "").strip().upper(),
+                "side": str(side or "").strip().upper(),
+                "mode": "demo" if str(mode or "live").strip().lower() == "demo" else "live",
+                "action": "ATTACH_STRATEGY_D_PROTECTION",
+                "strategy_d": True,
+                "strategy_id": "strategy_d",
+                "reason": reason,
+            },
+        )
+
     async def flip_position(
         self,
         *,
@@ -1299,6 +1345,8 @@ class LivePositionGuardian:
                 try:
                     pos = LivePosition.from_raw(raw)
                     if not pos.broker or not pos.symbol or pos.qty <= 0:
+                        continue
+                    if _is_strategy_d_position(dict(raw), pos.broker, pos.symbol):
                         continue
                     key = pos.key
                     seen.add(key)

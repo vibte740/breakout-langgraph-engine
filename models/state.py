@@ -408,6 +408,9 @@ class CoinMonitorState(TypedDict):
     order_list_status: dict[str, Any]               # Full last producer refresh result
     order_list_depth: int                           # Ready orders waiting in the queue
     order_list_llm_status: str                      # applied | bypassed | not_called
+    # Strategy D Per-Position Session State Manager
+    strategy_d_active_sessions: list[dict[str, Any]]
+    strategy_d_session_actions: list[dict[str, Any]]
 
 
 # Utility functions for state management
@@ -455,6 +458,8 @@ def create_initial_state(
         order_list_status={},
         order_list_depth=0,
         order_list_llm_status="",
+        strategy_d_active_sessions=[],
+        strategy_d_session_actions=[],
     )
 
 

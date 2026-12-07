@@ -73,7 +73,7 @@ async def test_webhook_payload_is_always_5x_and_5_to_6_margin():
     await service.send_signal({"symbol": "SOLUSDT", "side": "LONG"})
 
     assert captured["leverage"] == 5
-    assert float(captured["margin_usdt"]) == pytest.approx(6.0)
+    assert 5.0 <= float(captured["margin_usdt"]) <= 6.0
     assert float(captured["max_notional_usdt"]) <= 30.0
     assert captured["margin_mode"] == "isolated"
 

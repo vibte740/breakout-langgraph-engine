@@ -14,11 +14,42 @@ def _disable_wall_clock_session_guards(monkeypatch):
     monkeypatch.setenv("TRADING_HOURS_ENABLED", "false")
     monkeypatch.setenv("TRADING_HOURS_GUARD_ENABLED", "false")
     monkeypatch.setenv("FUNDING_GUARD_ENABLED", "false")
+    # Tests must be hermetic from the live Strategy D exclusive lockdown;
+    # Strategy D-specific tests opt in explicitly via monkeypatch.setenv.
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "false")
+    monkeypatch.setenv("STRATEGY_D_LIVE_EXECUTION_ENABLED", "false")
     from config.settings import get_settings
 
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_strategy_d_sessions(tmp_path, monkeypatch):
+    """Prevent Strategy D session cooldowns/positions leaking across tests."""
+    import json
+
+    control_path = tmp_path / "trading_control.json"
+    control_path.write_text(
+        json.dumps({"halted": False, "reason": "", "source": "test"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TRADING_CONTROL_FILE", str(control_path))
+    monkeypatch.setenv(
+        "STRATEGY_D_SESSIONS_DB", str(tmp_path / "strategy_d_sessions.sqlite")
+    )
+    monkeypatch.setenv(
+        "TINY_PROFIT_JOURNAL_CSV", str(tmp_path / "tiny_profit_journal.csv")
+    )
+    from services.in_memory_queue import reset_in_memory_execution_queue
+    from services.strategy_d_session_manager import reset_strategy_d_session_manager
+
+    reset_strategy_d_session_manager()
+    reset_in_memory_execution_queue()
+    yield
+    reset_strategy_d_session_manager()
+    reset_in_memory_execution_queue()
 
 
 @pytest.fixture(autouse=True)

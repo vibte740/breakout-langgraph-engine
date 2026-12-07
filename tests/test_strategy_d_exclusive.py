@@ -414,11 +414,15 @@ async def test_strategy_d_scan_records_evaluations_and_dispatches(tmp_path: Path
     import services.live_status_service as lss
     import services.scalping_db as sdb
     from services.strategy_d_scalper import STRATEGY_D_ID
+    from services.strategy_d_session_manager import reset_strategy_d_session_manager
 
     monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "true")
     monkeypatch.setenv("ENGINE_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("STRATEGY_BRAIN_DB", str(tmp_path / "brain.sqlite"))
+    monkeypatch.setenv("STRATEGY_D_SESSIONS_DB", str(tmp_path / "sd_sessions.sqlite"))
+    monkeypatch.setenv("TINY_PROFIT_JOURNAL_CSV", str(tmp_path / "tiny_profit_journal.csv"))
     monkeypatch.setattr(sdb, "SCALPING_DB_PATH", tmp_path / "scalping.sqlite")
+    reset_strategy_d_session_manager()
     lss.reset_cycle()
 
     # Populate 2 dynamic Strategy D coins in scalping DB

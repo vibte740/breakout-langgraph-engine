@@ -329,37 +329,12 @@ async def test_halted_node_blocks_redis_enqueue_but_healthy_node_proceeds(
 # --------------------------------------------------------------------------- #
 # 4. Cross-node (broker, symbol) dedupe
 # --------------------------------------------------------------------------- #
-class _FakeRedis:
-    def __init__(self):
-        self.kv: dict[str, str] = {}
-        self.streams: list[tuple[str, dict]] = []
-
-    async def ping(self):
-        return True
-
-    async def set(self, key, val, ex=None, nx=False):
-        if nx and key in self.kv:
-            return False
-        self.kv[key] = val
-        return True
-
-    async def xadd(self, stream, fields, maxlen=None, approximate=False):
-        self.streams.append((stream, fields))
-        return f"1-{len(self.streams)}"
-
-
 @pytest.mark.asyncio
 async def test_producer_dedupes_same_broker_symbol_across_nodes(monkeypatch):
-    fake = _FakeRedis()
-    producer = RedisQueueProducer.__new__(RedisQueueProducer)
-    producer.url = "redis://fake"
-    producer._client = fake
-    producer._lock = asyncio.Lock()
+    from services.in_memory_queue import reset_in_memory_execution_queue
 
-    async def _fake_redis(self):
-        return fake
-
-    monkeypatch.setattr(RedisQueueProducer, "_redis", _fake_redis)
+    reset_in_memory_execution_queue()
+    producer = RedisQueueProducer()
 
     kw = dict(
         broker="bybit", symbol="BTCUSDT", side="LONG", strategy_id=SID_OK,
@@ -370,13 +345,9 @@ async def test_producer_dedupes_same_broker_symbol_across_nodes(monkeypatch):
     assert first["enqueued"] is True
     second = await producer.enqueue_signal(**kw)  # competing node, same ticker
     assert second["enqueued"] is False
-    assert second["reason"] == "duplicate_broker_symbol_lock"
-    assert len(fake.streams) == 1  # exactly one XADD
-    fields = fake.streams[0][1]
-    payload = json.loads(fields["payload"])
-    assert payload["origin"] == "lg" and payload["mode"] == "LIVE"
-    assert payload["idempotency_key"].startswith("lg:bybit:BTCUSDT:LONG:")
-    assert float(fields["expires_at_ts"]) > float(fields["enqueued_at"])  # 180s TTL
+    assert second["reason"] == "duplicate_in_flight"
+    assert first["queue_mode"] == "in-memory"
+    assert first["idempotency_key"].startswith("lg:bybit:BTCUSDT:LONG:")
 
 
 # --------------------------------------------------------------------------- #

@@ -21,7 +21,7 @@ def test_build_redis_queue_envelope_deterministic_key_and_utc3():
     env1 = build_redis_queue_envelope(p, broker="okx", now_utc=dt)
     env2 = build_redis_queue_envelope(p, broker="okx", now_utc=dt)
 
-    assert env1["queue_mode"] == "redis"
+    assert env1["queue_mode"] == "in-memory"
     assert env1["idempotency_key"] == env2["idempotency_key"]
     assert env1["idempotency_key"].startswith("lg:okx:SOL:SHORT:")
     assert env1["enqueued_at_utc3"].endswith("+03:00")
@@ -74,7 +74,7 @@ async def test_webhook_service_rejects_duplicate_idempotency_key(monkeypatch):
         r1 = await svc.send_signal(dict(base_payload))
         assert r1["success"] is True
         assert len(sent_payloads) == 1
-        assert sent_payloads[0]["queue_mode"] == "redis"
+        assert sent_payloads[0]["queue_mode"] == "in-memory"
         assert sent_payloads[0]["idempotency_key"].startswith("lg:okx:SOL:SHORT:")
 
         # Duplicate submission with identical candle bucket / idempotency key is rejected cleanly

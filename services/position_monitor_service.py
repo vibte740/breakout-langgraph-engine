@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import logging
+import os
 from pathlib import Path
 import time
 from typing import Any, Awaitable, Callable
@@ -40,6 +41,29 @@ def _strictly_tighter_sl(current_sl: float, candidate_sl: float, direction: str)
     if direction == "long":
         return candidate_sl > current_sl
     return candidate_sl < current_sl
+
+
+def _is_strategy_d_owned(lp: dict[str, Any], broker: str, symbol: str) -> bool:
+    """Return True when a live position is owned by Strategy D's session manager."""
+    for key in ("strategy_id", "strategy", "strategy_detail", "session_id"):
+        if "strategy_d" in str(lp.get(key) or "").lower():
+            return True
+    if os.getenv("STRATEGY_D_EXCLUSIVE_ENABLED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+        "enabled",
+    }:
+        return True
+    try:
+        from services.strategy_d_session_manager import get_strategy_d_session_manager
+
+        if get_strategy_d_session_manager().has_active_session(broker, symbol):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 @dataclass
@@ -675,6 +699,8 @@ class PositionMonitorService:
                 continue
             key = f"{broker}:{symbol}"
             live_keys.add(key)
+            if _is_strategy_d_owned(lp, broker, symbol):
+                continue
             side = str(lp.get("side") or "").lower()
             entry = float(lp.get("entry_price") or 0.0)
             qty = float(lp.get("qty") or 0.0)
@@ -765,7 +791,7 @@ class PositionMonitorService:
                     now_ts=now,
                 )
 
-            if protect:
+            if protect and not _is_strategy_d_owned(lp, broker, symbol):
                 has_sl = float(lp.get("stop_loss") or 0.0) > 0 or bool(pos.sl_order_id)
                 has_tp = (
                     float(lp.get("take_profit") or 0.0) > 0
@@ -845,6 +871,8 @@ class PositionMonitorService:
             side = str(lp.get("side") or "long")
             if not broker or not symbol or entry <= 0:
                 continue
+            if _is_strategy_d_owned(lp, broker, symbol):
+                continue
             try:
                 levels = compute_roi_levels(
                     entry,
@@ -892,6 +920,8 @@ class PositionMonitorService:
     ) -> bool:
         """Attach a missing reduceOnly SL/TP leg to a live position."""
         broker = pos.exchange
+        if _is_strategy_d_owned(lp, broker, pos.symbol):
+            return False
         # OKX native brackets are placed/verified by the execution receiver
         # (posSide-aware); the generic ccxt reduceOnly path is rejected there.
         if str(broker).lower() == "okx":
@@ -1020,6 +1050,8 @@ class PositionMonitorService:
                 continue
             key = f"{broker}:{symbol}"
             live_keys.add(key)
+            if _is_strategy_d_owned(lp, broker, symbol):
+                continue
 
             is_long = side == "long"
             if "unrealized_pnl" in lp and lp.get("unrealized_pnl") is not None:

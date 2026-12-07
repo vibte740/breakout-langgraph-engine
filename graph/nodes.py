@@ -2482,3 +2482,45 @@ async def order_list_node(state: CoinMonitorState) -> CoinMonitorState:
     new_state["order_list_depth"] = int(payload.get("depth") or 0)
     new_state["order_list_llm_status"] = str(payload.get("llm_status") or "")
     return new_state
+
+
+async def strategy_d_session_monitor_node(
+    state: CoinMonitorState, *, gateway: Any | None = None
+) -> CoinMonitorState:
+    """Tick StrategyDSessionManager across all active Strategy D sessions."""
+    import time as _t
+
+    from services.live_position_guardian import ReceiverGateway
+    from services.market_service import get_market_service
+    from services.strategy_d_session_manager import get_strategy_d_session_manager
+
+    settings = get_settings()
+    mgr = get_strategy_d_session_manager()
+    owns_gateway = gateway is None
+    gw = gateway if gateway is not None else ReceiverGateway(settings=settings)
+    live_positions: list[dict[str, Any]] | None = None
+    try:
+        try:
+            live_positions = list(await gw.list_live_positions())
+        except Exception as exc:
+            logger.warning("STRATEGY_D_SESSION_LIVE_FETCH_ERROR: %s", exc)
+            live_positions = None
+    finally:
+        if owns_gateway:
+            await gw.close()
+
+    actions: list[dict[str, Any]] = []
+    try:
+        ms = await get_market_service()
+        actions = await mgr.tick_all(
+            _t.time(),
+            market_service=ms,
+            live_positions=live_positions,
+        )
+    except Exception as exc:
+        logger.warning("STRATEGY_D_SESSION_MONITOR_NODE_ERROR: %s", exc)
+
+    new_state = state.copy()
+    new_state["strategy_d_active_sessions"] = mgr.list_active_sessions()
+    new_state["strategy_d_session_actions"] = actions
+    return new_state

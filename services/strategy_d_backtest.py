@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 from services.strategy_d_scalper import (
     ClosedCandle,
     StrategyDConfig,
+    _resample_closed_1m_to_5m,
     evaluate_strategy_d_exit,
     evaluate_strategy_d_signal,
 )
@@ -236,9 +237,17 @@ def run_strategy_d_backtest(
             close_ts_ms = bar.ts_ms + 60_000
             dup = close_ts_ms in seen_signal_candles
             in_cd = (bar_ts_sec - last_sl_ts) < cfg.loss_cooldown_seconds
+            window_5m = _resample_closed_1m_to_5m(
+                candles[max(0, i - 119) : i + 1]
+            )
+            rows_5m = [
+                [c.ts_ms, c.open, c.high, c.low, c.close, c.volume]
+                for c in window_5m
+            ]
             sig = evaluate_strategy_d_signal(
                 sym,
                 window_rows,
+                ohlcv_5m=rows_5m or None,
                 spread_pct=sym_spread,
                 spread_confirmed=(sym_spread is not None),
                 spread_is_fraction=spread_is_fraction,

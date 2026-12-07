@@ -143,6 +143,23 @@ async def test_engine_in_memory_execution_queue_fifo_dedup_and_strategy_d_gate(m
     assert dup.get("error") == "duplicate_in_flight"
     assert called == 0
 
+    # Global symbol dedupe: the same asset on a different broker must also be
+    # blocked while the first position/order is in flight.
+    cross_broker = await q.execute_now(
+        {
+            "broker": "binance",
+            "symbol": "ETH/USDT:USDT",
+            "side": "LONG",
+            "strategy": "STRATEGY_D",
+            "strategy_id": "strategy_d",
+            "source": "strategy_d_1m",
+        },
+        _exec,
+    )
+    assert cross_broker["ok"] is False
+    assert cross_broker.get("error") == "duplicate_in_flight"
+    assert called == 0
+
     gate.set()
     res1 = await t1
     assert res1["ok"] is True
@@ -234,3 +251,51 @@ async def test_receiver_in_memory_queue_and_drop_on_insufficient_margin(monkeypa
     finally:
         if str(RECEIVER_ROOT) in sys.path:
             sys.path.remove(str(RECEIVER_ROOT))
+
+
+@pytest.mark.asyncio
+async def test_relaxed_strategy_d_depth_none_approves_and_executes_in_memory(monkeypatch):
+    monkeypatch.setenv("STRATEGY_D_EXCLUSIVE_ENABLED", "true")
+    from services.in_memory_queue import InMemoryExecutionQueue, reset_in_memory_execution_queue
+    from services.strategy_d_scalper import evaluate_strategy_d_signal
+    from tests.test_strategy_d_scalper import _make_trend_candles
+
+    reset_in_memory_execution_queue()
+    rows, now_ts = _make_trend_candles(
+        direction="LONG",
+        include_unfinished_tail=True,
+        last_body_ratio=0.50,
+        last_rvol_mult=1.30,
+    )
+    sig = evaluate_strategy_d_signal(
+        "IOTAUSDT",
+        rows,
+        spread_pct=None,
+        spread_confirmed=False,
+        orderbook_depth_usd=None,
+        quote_volume_24h_usd=15_000_000.0,
+        now_ts=now_ts,
+    )
+    assert sig.is_executable is True
+    assert sig.signal_score >= 55.0
+
+    q = InMemoryExecutionQueue()
+    dispatched: list[str] = []
+
+    async def _exec(p: dict[str, Any]) -> dict[str, Any]:
+        dispatched.append(str(p.get("symbol")))
+        return {"ok": True, "symbol": p.get("symbol")}
+
+    res = await q.execute_now(
+        {
+            "broker": "bybit",
+            "symbol": sig.symbol,
+            "side": sig.direction,
+            "strategy": "STRATEGY_D",
+            "strategy_id": "strategy_d",
+            "source": "strategy_d_1m",
+        },
+        _exec,
+    )
+    assert res["ok"] is True
+    assert dispatched == ["IOTAUSDT"]

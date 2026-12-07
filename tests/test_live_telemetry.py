@@ -76,7 +76,7 @@ async def test_live_telemetry_snapshot_is_comprehensive_and_authenticated(teleme
         assert data["execution_mode"] in {"LIVE", "DEMO"}
         assert data["loop_status"] in {"SCANNING", "MANAGING_POSITIONS", "IDLE"}
         assert data["strategy"]["active_strategy_id"].startswith("strategy_")
-        assert set(data["strategy"]["slots"]) == {"A", "B", "C"}
+        assert set(data["strategy"]["slots"]) == {"A", "B", "C", "D"}
         assert isinstance(data["strategy"]["empty_scan_cycles"], int)
         assert "timestamp_utc3" in data["strategy"]["last_switch"]
         assert isinstance(data["universe"]["total_subscribed_symbols"], int)
